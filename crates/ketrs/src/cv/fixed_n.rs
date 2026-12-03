@@ -48,7 +48,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// Precomputed table of `D(m, k) = C(m + k - 1, k)` (number of `m`-mode states
 /// with `k` photons).
 #[derive(Clone, Debug)]
-struct DimTable {
+pub(crate) struct DimTable {
     max_m: usize,
     max_n: usize,
     /// `table[m * (max_n + 1) + k] = D(m, k)`.
@@ -56,7 +56,7 @@ struct DimTable {
 }
 
 impl DimTable {
-    fn new(max_m: usize, max_n: usize) -> Result<Self, Error> {
+    pub(crate) fn new(max_m: usize, max_n: usize) -> Result<Self, Error> {
         let stride = max_n.checked_add(1).ok_or_else(|| {
             Error::InvalidArgument(format!("photon count {max_n} overflows usize"))
         })?;
@@ -91,7 +91,7 @@ impl DimTable {
     }
 
     #[inline(always)]
-    fn dim(&self, m: usize, k: usize) -> usize {
+    pub(crate) fn dim(&self, m: usize, k: usize) -> usize {
         debug_assert!(m <= self.max_m && k <= self.max_n);
         self.table[m * (self.max_n + 1) + k]
     }
@@ -1109,7 +1109,7 @@ fn slos_step(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn pattern_index(dims: &DimTable, pattern: &[usize]) -> usize {
+pub(crate) fn pattern_index(dims: &DimTable, pattern: &[usize]) -> usize {
     let m = pattern.len();
     let mut rem: usize = pattern.iter().sum();
     let mut idx = 0usize;
@@ -1324,7 +1324,7 @@ pub(crate) fn givens_decompose(u: &[C64], k: usize) -> (Vec<GivensOp>, Vec<f64>)
     (gates, diag_phases)
 }
 
-fn visit_mode_occ(
+pub(crate) fn visit_mode_occ(
     m: usize,
     n: usize,
     target: usize,
@@ -1350,7 +1350,7 @@ fn visit_mode_occ(
     }
 }
 
-fn apply_diagonal_one_mode(
+pub(crate) fn apply_diagonal_one_mode(
     m: usize,
     n: usize,
     target: usize,
@@ -1392,7 +1392,7 @@ fn apply_diagonal_one_mode(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_cross_kerr_rec(
+pub(crate) fn apply_cross_kerr_rec(
     m: usize,
     n: usize,
     lo: usize,

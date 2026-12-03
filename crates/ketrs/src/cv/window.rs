@@ -11,7 +11,11 @@
 
 use super::arg::Arg;
 use super::circuit::{Measurement, ModeCircuit, ModeOp};
-use super::fixed_n::{build_two_mode_blocks, givens_decompose};
+use super::fixed_n::{
+    DimTable, FixedNFockState, apply_cross_kerr_rec, apply_diagonal_one_mode,
+    build_two_mode_blocks, build_two_mode_blocks_into, givens_decompose, pattern_index,
+    visit_mode_occ,
+};
 use super::fock::{
     HeterodyneScratch, HomodyneScratch, PackedDiffBlocks, PackedSumBlocks, PrecompiledQuadProduct2,
     QUAD_DENSE_MAX_CUTOFF, QuadBases, QuadScratch, apply_amp_kraus_precompiled,
@@ -127,6 +131,12 @@ impl WindowSampler {
         // (zero Fock-cutoff truncation, O(S) per beam splitter).
         if let Some(markov_plan) = CompiledMarkovPlan::try_compile(circuit)? {
             return markov_plan.sample(shots, rng);
+        }
+
+        // Fast path 2: exact fixed-N active sector for multi-loop number-conserving
+        // Fock circuits (including pure photon loss & dephasing, zero cutoff error).
+        if let Some(fixed_n_plan) = CompiledFixedNWindowPlan::try_compile(circuit)? {
+            return fixed_n_plan.sample(shots, rng);
         }
 
         let input_amps: Vec<Vec<C64>> = circuit
@@ -972,6 +982,1168 @@ impl CompiledMarkovPlan {
                 .collect()
         } else {
             let mut ws = MarkovWorkspace::new(self);
+            let mut out = Vec::with_capacity(shots);
+            for _ in 0..shots {
+                let mut local_rng = StdRng::seed_from_u64(rng.random());
+                out.push(self.run_shot(&mut ws, &mut local_rng)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast path 2: Exact fixed-N active sector for multi-loop Fock circuits
+// ---------------------------------------------------------------------------
+
+/// Maximum active photon number for which static 2-mode unitary blocks are
+/// precomputed at compile time (larger active sectors build blocks on demand).
+const FIXED_N_PRECOMP_MAX_N: usize = 16;
+
+/// Initial `DimTable` photon capacity per worker workspace (grows on demand).
+const FIXED_N_INIT_MAX_N: usize = 16;
+
+struct PrecompTwoMode {
+    u2: [C64; 4],
+    blocks: Vec<Vec<C64>>,
+}
+
+enum FixedNOp {
+    AppendFock(usize),
+    RotationStatic {
+        slot: u32,
+        phi: f64,
+    },
+    RotationDynamic {
+        slot: u32,
+        phi: Arg,
+    },
+    KerrStatic {
+        slot: u32,
+        kappa: f64,
+    },
+    KerrDynamic {
+        slot: u32,
+        kappa: Arg,
+    },
+    CrossKerrStatic {
+        slot_a: u32,
+        slot_b: u32,
+        kappa: f64,
+    },
+    CrossKerrDynamic {
+        slot_a: u32,
+        slot_b: u32,
+        kappa: Arg,
+    },
+    TwoModeStatic {
+        slot_a: u32,
+        slot_b: u32,
+        block_idx: u32,
+    },
+    BeamSplitterDynamic {
+        slot_a: u32,
+        slot_b: u32,
+        theta: Arg,
+        phi: Arg,
+    },
+    ChannelLoss {
+        slot: u32,
+        eta: f64,
+    },
+    ChannelDephasing {
+        slot: u32,
+        sigma: f64,
+    },
+    MeasurePnr {
+        slot: u32,
+        threshold: bool,
+    },
+    Retire {
+        slot: u32,
+    },
+}
+
+struct CompiledFixedNWindowPlan {
+    max_w: usize,
+    init_max_n: usize,
+    n_results: usize,
+    two_mode_ops: Vec<PrecompTwoMode>,
+    ops: Vec<FixedNOp>,
+}
+
+struct FixedNWindowWorkspace {
+    max_w: usize,
+    max_n: usize,
+    dims: DimTable,
+    sqrt_t: Vec<f64>,
+    log_fact: Vec<f64>,
+    amps: Vec<C64>,
+    scratch: Vec<C64>,
+    phases: Vec<C64>,
+    probs: Vec<f64>,
+    jump_probs: Vec<f64>,
+    kraus_coeffs: Vec<f64>,
+    dyn_blocks: Vec<Vec<C64>>,
+    other_modes: Vec<usize>,
+    pat: Vec<usize>,
+    buf_in: Vec<C64>,
+    idxs: Vec<usize>,
+}
+
+impl FixedNWindowWorkspace {
+    fn new(plan: &CompiledFixedNWindowPlan) -> Result<Self, Error> {
+        let max_w = plan.max_w;
+        let max_n = plan.init_max_n;
+        let dims = DimTable::new(max_w, max_n)?;
+        let sqrt_t: Vec<f64> = (0..=max_n).map(|k| (k as f64).sqrt()).collect();
+        let mut log_fact = vec![0.0f64; max_n + 1];
+        for i in 1..=max_n {
+            log_fact[i] = log_fact[i - 1] + (i as f64).ln();
+        }
+        let init_len = dims.dim(max_w.min(2), max_n.min(4)).max(1);
+        let zero = C64::new(0.0, 0.0);
+        Ok(FixedNWindowWorkspace {
+            max_w,
+            max_n,
+            dims,
+            sqrt_t,
+            log_fact,
+            amps: vec![zero; init_len],
+            scratch: vec![zero; init_len],
+            phases: vec![zero; max_n + 1],
+            probs: vec![0.0; max_n + 1],
+            jump_probs: vec![0.0; max_n + 1],
+            kraus_coeffs: vec![0.0; max_n + 1],
+            dyn_blocks: Vec::new(),
+            other_modes: Vec::with_capacity(max_w),
+            pat: vec![0usize; max_w],
+            buf_in: vec![zero; max_n + 1],
+            idxs: vec![0usize; max_n + 1],
+        })
+    }
+
+    fn ensure_capacity(&mut self, w: usize, n: usize) -> Result<(), Error> {
+        if n > self.max_n {
+            let doubled = n.saturating_mul(2);
+            let target_n = if FixedNFockState::basis_dim(self.max_w, doubled) <= 65_536 {
+                doubled
+            } else {
+                n
+            };
+            self.dims = DimTable::new(self.max_w, target_n)?;
+            let old_len = self.sqrt_t.len();
+            self.sqrt_t.reserve(target_n + 1 - old_len);
+            self.log_fact.reserve(target_n + 1 - old_len);
+            for k in old_len..=target_n {
+                self.sqrt_t.push((k as f64).sqrt());
+                let prev = self.log_fact[k - 1];
+                self.log_fact.push(prev + (k as f64).ln());
+            }
+            let zero = C64::new(0.0, 0.0);
+            self.phases.resize(target_n + 1, zero);
+            self.probs.resize(target_n + 1, 0.0);
+            self.jump_probs.resize(target_n + 1, 0.0);
+            self.kraus_coeffs.resize(target_n + 1, 0.0);
+            self.buf_in.resize(target_n + 1, zero);
+            self.idxs.resize(target_n + 1, 0);
+            self.max_n = target_n;
+        }
+        let needed = self.dims.dim(w, n);
+        let bytes = needed.checked_mul(2 * std::mem::size_of::<C64>());
+        if bytes.is_none_or(|b| b > isize::MAX as usize) {
+            return Err(Error::InvalidArgument(format!(
+                "WindowSampler fixed-N active sector C({w}+{n}-1, {n}) = {needed} exceeds addressable memory"
+            )));
+        }
+        if self.amps.len() < needed {
+            let zero = C64::new(0.0, 0.0);
+            self.amps.resize(needed, zero);
+            self.scratch.resize(needed, zero);
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_two_mode_blocks_fixed_n(
+    w: usize,
+    n: usize,
+    a: usize,
+    b: usize,
+    dims: &DimTable,
+    blocks: &[Vec<C64>],
+    amps: &mut [C64],
+    scratch: &mut [C64],
+    other_modes: &mut Vec<usize>,
+    pat: &mut [usize],
+    buf_in: &mut [C64],
+    idxs: &mut [usize],
+) {
+    if n == 0 {
+        return;
+    }
+    let zero = C64::new(0.0, 0.0);
+    if w == 2 {
+        let block = &blocks[n];
+        let s1 = n + 1;
+        for out_k in 0..s1 {
+            let dst_idx = if a == 0 { n - out_k } else { out_k };
+            let mut acc = zero;
+            let row = out_k * s1;
+            for in_k in 0..s1 {
+                let src_idx = if a == 0 { n - in_k } else { in_k };
+                acc += block[row + in_k] * amps[src_idx];
+            }
+            scratch[dst_idx] = acc;
+        }
+        amps[..s1].copy_from_slice(&scratch[..s1]);
+        return;
+    }
+
+    other_modes.clear();
+    for i in 0..w {
+        if i != a && i != b {
+            other_modes.push(i);
+        }
+    }
+    pat[..w].fill(0);
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_other(
+        pos: usize,
+        other_modes: &[usize],
+        rem_budget: usize,
+        a: usize,
+        b: usize,
+        pat: &mut [usize],
+        dims: &DimTable,
+        blocks: &[Vec<C64>],
+        amps: &mut [C64],
+        buf_in: &mut [C64],
+        idxs: &mut [usize],
+    ) {
+        if pos == other_modes.len() {
+            let s = rem_budget;
+            if s == 0 {
+                return;
+            }
+            let s1 = s + 1;
+            for k in 0..s1 {
+                pat[a] = k;
+                pat[b] = s - k;
+                let idx = pattern_index(dims, pat);
+                idxs[k] = idx;
+                buf_in[k] = amps[idx];
+            }
+            let block = &blocks[s];
+            for out_k in 0..s1 {
+                let row = out_k * s1;
+                let mut acc = C64::new(0.0, 0.0);
+                for in_k in 0..s1 {
+                    acc += block[row + in_k] * buf_in[in_k];
+                }
+                amps[idxs[out_k]] = acc;
+            }
+            return;
+        }
+        let mode = other_modes[pos];
+        for occ in 0..=rem_budget {
+            pat[mode] = occ;
+            walk_other(
+                pos + 1,
+                other_modes,
+                rem_budget - occ,
+                a,
+                b,
+                pat,
+                dims,
+                blocks,
+                amps,
+                buf_in,
+                idxs,
+            );
+        }
+        pat[mode] = 0;
+    }
+
+    walk_other(
+        0,
+        other_modes,
+        n,
+        a,
+        b,
+        &mut pat[..w],
+        dims,
+        blocks,
+        amps,
+        buf_in,
+        idxs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_and_drop_fixed_n(
+    m: usize,
+    n: usize,
+    target: usize,
+    outcome: usize,
+    inv_norm: f64,
+    dims: &DimTable,
+    src: &[C64],
+    dst: &mut [C64],
+    dst_cursor: &mut usize,
+) {
+    if m == 1 {
+        if n == outcome {
+            dst[*dst_cursor] = src[0] * inv_norm;
+            *dst_cursor += 1;
+        }
+        return;
+    }
+    let cur_mode = m - 1;
+    if cur_mode == target {
+        let off = dims.dim(m, n) - dims.dim(m, n - outcome);
+        let len = dims.dim(m - 1, n - outcome);
+        let src_blk = &src[off..off + len];
+        let dst_blk = &mut dst[*dst_cursor..*dst_cursor + len];
+        for (y, &x) in dst_blk.iter_mut().zip(src_blk) {
+            *y = x * inv_norm;
+        }
+        *dst_cursor += len;
+    } else {
+        let mut off = 0usize;
+        for p in 0..=n {
+            let len = dims.dim(m - 1, n - p);
+            if n - p >= outcome {
+                project_and_drop_fixed_n(
+                    m - 1,
+                    n - p,
+                    target,
+                    outcome,
+                    inv_norm,
+                    dims,
+                    &src[off..off + len],
+                    dst,
+                    dst_cursor,
+                );
+            }
+            off += len;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_loss_kraus_fixed_n(
+    m: usize,
+    n: usize,
+    target: usize,
+    loss_l: usize,
+    scaled_coeffs: &[f64],
+    dims: &DimTable,
+    src: &[C64],
+    dst: &mut [C64],
+    dst_cursor: &mut usize,
+) {
+    if m == 1 {
+        if n >= loss_l {
+            dst[*dst_cursor] = src[0] * scaled_coeffs[n - loss_l];
+            *dst_cursor += 1;
+        }
+        return;
+    }
+    let cur_mode = m - 1;
+    if cur_mode == target {
+        let mut off = dims.dim(m, n) - dims.dim(m, n - loss_l);
+        for p in loss_l..=n {
+            let len = dims.dim(m - 1, n - p);
+            let sc = scaled_coeffs[p - loss_l];
+            let dst_blk = &mut dst[*dst_cursor..*dst_cursor + len];
+            if sc == 0.0 {
+                dst_blk.fill(C64::new(0.0, 0.0));
+            } else {
+                let src_blk = &src[off..off + len];
+                for (y, &x) in dst_blk.iter_mut().zip(src_blk) {
+                    *y = x * sc;
+                }
+            }
+            *dst_cursor += len;
+            off += len;
+        }
+    } else {
+        let mut off = 0usize;
+        for p in 0..=n {
+            let len = dims.dim(m - 1, n - p);
+            if n - p >= loss_l {
+                apply_loss_kraus_fixed_n(
+                    m - 1,
+                    n - p,
+                    target,
+                    loss_l,
+                    scaled_coeffs,
+                    dims,
+                    &src[off..off + len],
+                    dst,
+                    dst_cursor,
+                );
+            }
+            off += len;
+        }
+    }
+}
+
+impl CompiledFixedNWindowPlan {
+    /// Detect and compile an exact fixed-`N` active-sector window plan.
+    ///
+    /// Eligible when every input is a definite Fock state, every gate conserves
+    /// total photon number (`Rotation`, `Kerr`, `BeamSplitter`, `CrossKerr`,
+    /// `Passive`), every noise channel is pure photon loss (`Loss`,
+    /// `ThermalLoss { mean_photons: 0.0 }`) or `Dephasing`, and every
+    /// measurement is `PhotonCount` or `Threshold`.
+    fn try_compile(circuit: &ModeCircuit) -> Result<Option<Self>, Error> {
+        let m = circuit.n_modes();
+        let mut init_counts = Vec::with_capacity(m);
+        let mut total_input_n = 0usize;
+        for s in circuit.inputs() {
+            match *s {
+                ModeState::Vacuum | ModeState::Thermal { mean_photons: 0.0 } => {
+                    init_counts.push(0usize);
+                }
+                ModeState::Fock(n) => {
+                    init_counts.push(n);
+                    total_input_n = total_input_n.saturating_add(n);
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let circuit_ops = circuit.ops();
+        let last_use = compute_last_use(m, circuit_ops);
+        let precomp_max_n = total_input_n.min(FIXED_N_PRECOMP_MAX_N);
+
+        let mut two_mode_ops: Vec<PrecompTwoMode> = Vec::new();
+        let mut two_mode_cache: HashMap<[u64; 8], u32> = HashMap::new();
+        let mut get_two_mode = |u2: [C64; 4]| -> u32 {
+            let key: [u64; 8] = std::array::from_fn(|idx| {
+                let z = u2[idx / 2];
+                norm_f64_bits(if idx % 2 == 0 { z.re } else { z.im })
+            });
+            *two_mode_cache.entry(key).or_insert_with(|| {
+                let idx = two_mode_ops.len() as u32;
+                let blocks = build_two_mode_blocks(&u2, precomp_max_n);
+                two_mode_ops.push(PrecompTwoMode { u2, blocks });
+                idx
+            })
+        };
+
+        let mut active_modes: Vec<usize> = Vec::new();
+        let mut ever_initialized = vec![false; m];
+        let mut max_w = 0usize;
+        let mut ops: Vec<FixedNOp> = Vec::with_capacity(circuit_ops.len() * 2);
+
+        for (step, op) in circuit_ops.iter().enumerate() {
+            let op_modes = op.modes();
+            for &mode in &op_modes {
+                if !active_modes.contains(&mode) {
+                    let count = if !ever_initialized[mode] {
+                        ever_initialized[mode] = true;
+                        init_counts[mode]
+                    } else {
+                        0
+                    };
+                    ops.push(FixedNOp::AppendFock(count));
+                    active_modes.push(mode);
+                    max_w = max_w.max(active_modes.len());
+                }
+            }
+
+            match op {
+                ModeOp::Gate { gate, mode } => {
+                    let slot = slot_of(&active_modes, *mode) as u32;
+                    match *gate {
+                        ModeGate::Rotation { phi } => {
+                            if let Some(v) = phi.value() {
+                                if v != 0.0 {
+                                    ops.push(FixedNOp::RotationStatic { slot, phi: v });
+                                }
+                            } else {
+                                ops.push(FixedNOp::RotationDynamic { slot, phi });
+                            }
+                        }
+                        ModeGate::Kerr { kappa } => {
+                            if let Some(v) = kappa.value() {
+                                if v != 0.0 {
+                                    ops.push(FixedNOp::KerrStatic { slot, kappa: v });
+                                }
+                            } else {
+                                ops.push(FixedNOp::KerrDynamic { slot, kappa });
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ModeOp::TwoModeGate { gate, modes } => {
+                    if modes[0] == modes[1] {
+                        return Err(Error::InvalidArgument(format!(
+                            "mode {} used more than once",
+                            modes[0]
+                        )));
+                    }
+                    let slot_a = slot_of(&active_modes, modes[0]) as u32;
+                    let slot_b = slot_of(&active_modes, modes[1]) as u32;
+                    match *gate {
+                        TwoModeGate::BeamSplitter { theta, phi } => {
+                            if let (Some(tv), Some(pv)) = (theta.value(), phi.value()) {
+                                if tv != 0.0 {
+                                    let t = C64::new(tv.cos(), 0.0);
+                                    let r = C64::from_polar(tv.sin(), pv);
+                                    let u2 = [t, -r.conj(), r, t];
+                                    let block_idx = get_two_mode(u2);
+                                    ops.push(FixedNOp::TwoModeStatic {
+                                        slot_a,
+                                        slot_b,
+                                        block_idx,
+                                    });
+                                }
+                            } else {
+                                ops.push(FixedNOp::BeamSplitterDynamic {
+                                    slot_a,
+                                    slot_b,
+                                    theta,
+                                    phi,
+                                });
+                            }
+                        }
+                        TwoModeGate::CrossKerr { kappa } => {
+                            if let Some(kv) = kappa.value() {
+                                if kv != 0.0 {
+                                    ops.push(FixedNOp::CrossKerrStatic {
+                                        slot_a,
+                                        slot_b,
+                                        kappa: kv,
+                                    });
+                                }
+                            } else {
+                                ops.push(FixedNOp::CrossKerrDynamic {
+                                    slot_a,
+                                    slot_b,
+                                    kappa,
+                                });
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ModeOp::Passive { modes, matrix } => {
+                    let k = modes.len();
+                    if matrix.len() != k * k {
+                        return Err(Error::InvalidArgument(format!(
+                            "passive block on {k} modes needs {} entries, got {}",
+                            k * k,
+                            matrix.len()
+                        )));
+                    }
+                    for (i, &gm) in modes.iter().enumerate() {
+                        if modes[..i].contains(&gm) {
+                            return Err(Error::InvalidArgument(format!(
+                                "mode {gm} used more than once"
+                            )));
+                        }
+                    }
+                    let local_modes: Vec<u32> = modes
+                        .iter()
+                        .map(|&gm| slot_of(&active_modes, gm) as u32)
+                        .collect();
+                    if k == 1 {
+                        let phi = matrix[0].arg();
+                        if phi != 0.0 {
+                            ops.push(FixedNOp::RotationStatic {
+                                slot: local_modes[0],
+                                phi,
+                            });
+                        }
+                    } else if k == 2 {
+                        let u2 = [matrix[0], matrix[1], matrix[2], matrix[3]];
+                        let block_idx = get_two_mode(u2);
+                        ops.push(FixedNOp::TwoModeStatic {
+                            slot_a: local_modes[0],
+                            slot_b: local_modes[1],
+                            block_idx,
+                        });
+                    } else if k >= 3 {
+                        let (givens_ops, diag_phases) = givens_decompose(matrix, k);
+                        for (i, &phi) in diag_phases.iter().enumerate() {
+                            if phi.abs() > 1e-15 {
+                                ops.push(FixedNOp::RotationStatic {
+                                    slot: local_modes[i],
+                                    phi,
+                                });
+                            }
+                        }
+                        for (i, j, u2) in givens_ops.into_iter().rev() {
+                            let block_idx = get_two_mode(u2);
+                            ops.push(FixedNOp::TwoModeStatic {
+                                slot_a: local_modes[i],
+                                slot_b: local_modes[j],
+                                block_idx,
+                            });
+                        }
+                    }
+                }
+                ModeOp::Channel { channel, mode } => {
+                    channel.validate()?;
+                    let slot = slot_of(&active_modes, *mode) as u32;
+                    match *channel {
+                        CvChannel::Loss { eta }
+                        | CvChannel::ThermalLoss {
+                            eta,
+                            mean_photons: 0.0,
+                        } => {
+                            if eta < 1.0 {
+                                ops.push(FixedNOp::ChannelLoss { slot, eta });
+                            }
+                        }
+                        CvChannel::Dephasing { sigma } => {
+                            if sigma > 0.0 {
+                                ops.push(FixedNOp::ChannelDephasing { slot, sigma });
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ModeOp::Measure {
+                    mode, measurement, ..
+                } => {
+                    let threshold = match *measurement {
+                        Measurement::PhotonCount => false,
+                        Measurement::Threshold => true,
+                        _ => return Ok(None),
+                    };
+                    let slot = slot_of(&active_modes, *mode);
+                    ops.push(FixedNOp::MeasurePnr {
+                        slot: slot as u32,
+                        threshold,
+                    });
+                    active_modes.remove(slot);
+                    continue;
+                }
+            }
+
+            for &gm in &op_modes {
+                if last_use[gm] == Some(step)
+                    && let Some(slot) = active_modes.iter().position(|&x| x == gm)
+                {
+                    ops.push(FixedNOp::Retire { slot: slot as u32 });
+                    active_modes.remove(slot);
+                }
+            }
+        }
+
+        let init_max_n = total_input_n.min(FIXED_N_INIT_MAX_N);
+        // Validate initial DimTable construction up front.
+        let _ = DimTable::new(max_w, init_max_n)?;
+
+        Ok(Some(CompiledFixedNWindowPlan {
+            max_w,
+            init_max_n,
+            n_results: circuit.n_results(),
+            two_mode_ops,
+            ops,
+        }))
+    }
+
+    fn run_shot(
+        &self,
+        ws: &mut FixedNWindowWorkspace,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f64>, Error> {
+        let zero = C64::new(0.0, 0.0);
+        let one = C64::new(1.0, 0.0);
+        ws.amps[0] = one;
+        let mut cur_w = 0usize;
+        let mut cur_n = 0usize;
+        let mut results = Vec::with_capacity(self.n_results);
+
+        for op in &self.ops {
+            match *op {
+                FixedNOp::AppendFock(k) => {
+                    if cur_w == 0 {
+                        cur_w = 1;
+                        cur_n = k;
+                        ws.ensure_capacity(1, k)?;
+                        ws.amps[0] = one;
+                    } else {
+                        let old_len = ws.dims.dim(cur_w, cur_n);
+                        let new_w = cur_w + 1;
+                        let new_n = cur_n.checked_add(k).ok_or_else(|| {
+                            Error::InvalidArgument("active photon count overflows usize".into())
+                        })?;
+                        ws.ensure_capacity(new_w, new_n)?;
+                        let new_len = ws.dims.dim(new_w, new_n);
+                        if k == 0 {
+                            ws.amps[old_len..new_len].fill(zero);
+                        } else {
+                            let offset = new_len - ws.dims.dim(new_w, cur_n);
+                            ws.amps.copy_within(0..old_len, offset);
+                            ws.amps[..offset].fill(zero);
+                            ws.amps[offset + old_len..new_len].fill(zero);
+                        }
+                        cur_w = new_w;
+                        cur_n = new_n;
+                    }
+                }
+                FixedNOp::RotationStatic { slot, phi } => {
+                    if cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, phi * (n as f64));
+                        }
+                        apply_diagonal_one_mode(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.phases[..=cur_n],
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::RotationDynamic { slot, phi } => {
+                    let v = phi.evaluate(&results)?;
+                    if v != 0.0 && cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, v * (n as f64));
+                        }
+                        apply_diagonal_one_mode(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.phases[..=cur_n],
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::KerrStatic { slot, kappa } => {
+                    if cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, kappa * ((n * n) as f64));
+                        }
+                        apply_diagonal_one_mode(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.phases[..=cur_n],
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::KerrDynamic { slot, kappa } => {
+                    let v = kappa.evaluate(&results)?;
+                    if v != 0.0 && cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, v * ((n * n) as f64));
+                        }
+                        apply_diagonal_one_mode(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.phases[..=cur_n],
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::CrossKerrStatic {
+                    slot_a,
+                    slot_b,
+                    kappa,
+                } => {
+                    if cur_n >= 2 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        let (lo, hi) = if slot_a < slot_b {
+                            (slot_a as usize, slot_b as usize)
+                        } else {
+                            (slot_b as usize, slot_a as usize)
+                        };
+                        apply_cross_kerr_rec(
+                            cur_w,
+                            cur_n,
+                            lo,
+                            hi,
+                            0,
+                            kappa,
+                            &ws.dims,
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::CrossKerrDynamic {
+                    slot_a,
+                    slot_b,
+                    kappa,
+                } => {
+                    let v = kappa.evaluate(&results)?;
+                    if v != 0.0 && cur_n >= 2 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        let (lo, hi) = if slot_a < slot_b {
+                            (slot_a as usize, slot_b as usize)
+                        } else {
+                            (slot_b as usize, slot_a as usize)
+                        };
+                        apply_cross_kerr_rec(
+                            cur_w,
+                            cur_n,
+                            lo,
+                            hi,
+                            0,
+                            v,
+                            &ws.dims,
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::TwoModeStatic {
+                    slot_a,
+                    slot_b,
+                    block_idx,
+                } => {
+                    if cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        let op_data = &self.two_mode_ops[block_idx as usize];
+                        let blocks: &[Vec<C64>] = if cur_n < op_data.blocks.len() {
+                            &op_data.blocks
+                        } else {
+                            build_two_mode_blocks_into(
+                                &op_data.u2,
+                                cur_n,
+                                &mut ws.dyn_blocks,
+                                &ws.sqrt_t,
+                            );
+                            &ws.dyn_blocks
+                        };
+                        apply_two_mode_blocks_fixed_n(
+                            cur_w,
+                            cur_n,
+                            slot_a as usize,
+                            slot_b as usize,
+                            &ws.dims,
+                            blocks,
+                            &mut ws.amps[..cur_len],
+                            &mut ws.scratch[..cur_len],
+                            &mut ws.other_modes,
+                            &mut ws.pat,
+                            &mut ws.buf_in,
+                            &mut ws.idxs,
+                        );
+                    }
+                }
+                FixedNOp::BeamSplitterDynamic {
+                    slot_a,
+                    slot_b,
+                    theta,
+                    phi,
+                } => {
+                    let tv = theta.evaluate(&results)?;
+                    let pv = phi.evaluate(&results)?;
+                    if tv != 0.0 && cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        let t = C64::new(tv.cos(), 0.0);
+                        let r = C64::from_polar(tv.sin(), pv);
+                        let u2 = [t, -r.conj(), r, t];
+                        build_two_mode_blocks_into(&u2, cur_n, &mut ws.dyn_blocks, &ws.sqrt_t);
+                        apply_two_mode_blocks_fixed_n(
+                            cur_w,
+                            cur_n,
+                            slot_a as usize,
+                            slot_b as usize,
+                            &ws.dims,
+                            &ws.dyn_blocks,
+                            &mut ws.amps[..cur_len],
+                            &mut ws.scratch[..cur_len],
+                            &mut ws.other_modes,
+                            &mut ws.pat,
+                            &mut ws.buf_in,
+                            &mut ws.idxs,
+                        );
+                    }
+                }
+                FixedNOp::ChannelDephasing { slot, sigma } => {
+                    let z: f64 = StandardNormal.sample(rng);
+                    let phi = sigma * z;
+                    if phi != 0.0 && cur_n > 0 {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, phi * (n as f64));
+                        }
+                        apply_diagonal_one_mode(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.phases[..=cur_n],
+                            &mut ws.amps[..cur_len],
+                        );
+                    }
+                }
+                FixedNOp::ChannelLoss { slot, eta } => {
+                    if cur_n == 0 || eta >= 1.0 {
+                        continue;
+                    }
+                    if cur_w == 1 {
+                        // Single active mode in definite Fock state |cur_n⟩.
+                        cur_n = sample_binomial(cur_n, eta, rng);
+                        continue;
+                    }
+                    let cur_len = ws.dims.dim(cur_w, cur_n);
+                    ws.probs[..=cur_n].fill(0.0);
+                    visit_mode_occ(
+                        cur_w,
+                        cur_n,
+                        slot as usize,
+                        &ws.dims,
+                        &ws.amps[..cur_len],
+                        &mut |occ, slice| {
+                            ws.probs[occ] += slice.iter().map(|z| z.norm_sqr()).sum::<f64>();
+                        },
+                    );
+                    let log_eta = if eta > 0.0 {
+                        eta.ln()
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let log_loss = (1.0 - eta).ln();
+                    let mut total_jp = 0.0;
+                    for l in 0..=cur_n {
+                        let p_l = if eta == 0.0 {
+                            ws.probs[l]
+                        } else {
+                            let mut acc = 0.0;
+                            for m in l..=cur_n {
+                                let pm = ws.probs[m];
+                                if pm > 0.0 {
+                                    let r = m - l;
+                                    let log_b = ws.log_fact[m] - ws.log_fact[r] - ws.log_fact[l];
+                                    acc += pm
+                                        * (log_b + (r as f64) * log_eta + (l as f64) * log_loss)
+                                            .exp();
+                                }
+                            }
+                            acc
+                        };
+                        ws.jump_probs[l] = p_l;
+                        total_jp += p_l;
+                    }
+                    let u = rng.random::<f64>() * total_jp;
+                    let last_nz = ws.jump_probs[..=cur_n]
+                        .iter()
+                        .rposition(|&p| p > 0.0)
+                        .unwrap_or(0);
+                    let mut loss_l = last_nz;
+                    let mut cum = 0.0;
+                    for (l, &p) in ws.jump_probs[..=cur_n].iter().enumerate() {
+                        cum += p;
+                        if u < cum {
+                            loss_l = l;
+                            break;
+                        }
+                    }
+                    let p_chosen = ws.jump_probs[loss_l];
+                    let inv_norm = if p_chosen > 0.0 {
+                        1.0 / p_chosen.sqrt()
+                    } else {
+                        0.0
+                    };
+                    let next_n = cur_n - loss_l;
+                    for r in 0..=next_n {
+                        ws.kraus_coeffs[r] = if eta == 0.0 {
+                            if r == 0 { inv_norm } else { 0.0 }
+                        } else {
+                            let m = r + loss_l;
+                            let log_b = ws.log_fact[m] - ws.log_fact[r] - ws.log_fact[loss_l];
+                            (0.5 * (log_b + (r as f64) * log_eta + (loss_l as f64) * log_loss))
+                                .exp()
+                                * inv_norm
+                        };
+                    }
+                    let next_len = ws.dims.dim(cur_w, next_n);
+                    let mut cursor = 0usize;
+                    apply_loss_kraus_fixed_n(
+                        cur_w,
+                        cur_n,
+                        slot as usize,
+                        loss_l,
+                        &ws.kraus_coeffs[..=next_n],
+                        &ws.dims,
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        &mut cursor,
+                    );
+                    debug_assert_eq!(cursor, next_len);
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    cur_n = next_n;
+                }
+                FixedNOp::MeasurePnr { slot, threshold } => {
+                    let k = if cur_w == 1 {
+                        let out_k = cur_n;
+                        cur_w = 0;
+                        cur_n = 0;
+                        ws.amps[0] = one;
+                        out_k
+                    } else if cur_n == 0 {
+                        cur_w -= 1;
+                        0
+                    } else {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        ws.probs[..=cur_n].fill(0.0);
+                        visit_mode_occ(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.amps[..cur_len],
+                            &mut |occ, slice| {
+                                ws.probs[occ] += slice.iter().map(|z| z.norm_sqr()).sum::<f64>();
+                            },
+                        );
+                        let total: f64 = ws.probs[..=cur_n].iter().sum();
+                        let u = rng.random::<f64>() * total;
+                        let last_nz = ws.probs[..=cur_n]
+                            .iter()
+                            .rposition(|&p| p > 0.0)
+                            .unwrap_or(0);
+                        let mut outcome = last_nz;
+                        let mut cum = 0.0;
+                        for (occ, &p) in ws.probs[..=cur_n].iter().enumerate() {
+                            cum += p;
+                            if u < cum {
+                                outcome = occ;
+                                break;
+                            }
+                        }
+                        let inv_norm = if ws.probs[outcome] > 0.0 {
+                            1.0 / ws.probs[outcome].sqrt()
+                        } else {
+                            0.0
+                        };
+                        let next_w = cur_w - 1;
+                        let next_n = cur_n - outcome;
+                        let next_len = ws.dims.dim(next_w, next_n);
+                        let mut cursor = 0usize;
+                        project_and_drop_fixed_n(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            outcome,
+                            inv_norm,
+                            &ws.dims,
+                            &ws.amps[..cur_len],
+                            &mut ws.scratch[..next_len],
+                            &mut cursor,
+                        );
+                        debug_assert_eq!(cursor, next_len);
+                        std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                        cur_w = next_w;
+                        cur_n = next_n;
+                        outcome
+                    };
+                    results.push(if threshold {
+                        if k > 0 { 1.0 } else { 0.0 }
+                    } else {
+                        k as f64
+                    });
+                }
+                FixedNOp::Retire { slot } => {
+                    if cur_w == 1 {
+                        cur_w = 0;
+                        cur_n = 0;
+                        ws.amps[0] = one;
+                    } else if cur_n == 0 {
+                        cur_w -= 1;
+                    } else {
+                        let cur_len = ws.dims.dim(cur_w, cur_n);
+                        ws.probs[..=cur_n].fill(0.0);
+                        visit_mode_occ(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            &ws.dims,
+                            &ws.amps[..cur_len],
+                            &mut |occ, slice| {
+                                ws.probs[occ] += slice.iter().map(|z| z.norm_sqr()).sum::<f64>();
+                            },
+                        );
+                        let total: f64 = ws.probs[..=cur_n].iter().sum();
+                        let u = rng.random::<f64>() * total;
+                        let last_nz = ws.probs[..=cur_n]
+                            .iter()
+                            .rposition(|&p| p > 0.0)
+                            .unwrap_or(0);
+                        let mut outcome = last_nz;
+                        let mut cum = 0.0;
+                        for (occ, &p) in ws.probs[..=cur_n].iter().enumerate() {
+                            cum += p;
+                            if u < cum {
+                                outcome = occ;
+                                break;
+                            }
+                        }
+                        let inv_norm = if ws.probs[outcome] > 0.0 {
+                            1.0 / ws.probs[outcome].sqrt()
+                        } else {
+                            0.0
+                        };
+                        let next_w = cur_w - 1;
+                        let next_n = cur_n - outcome;
+                        let next_len = ws.dims.dim(next_w, next_n);
+                        let mut cursor = 0usize;
+                        project_and_drop_fixed_n(
+                            cur_w,
+                            cur_n,
+                            slot as usize,
+                            outcome,
+                            inv_norm,
+                            &ws.dims,
+                            &ws.amps[..cur_len],
+                            &mut ws.scratch[..next_len],
+                            &mut cursor,
+                        );
+                        debug_assert_eq!(cursor, next_len);
+                        std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                        cur_w = next_w;
+                        cur_n = next_n;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn sample<R: Rng + ?Sized>(&self, shots: usize, rng: &mut R) -> Result<Vec<Vec<f64>>, Error> {
+        if shots >= WINDOW_PAR_MIN_SHOTS {
+            let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
+            let min_len = (shots / (4 * rayon::current_num_threads())).max(1);
+            seeds
+                .into_par_iter()
+                .with_min_len(min_len)
+                .map_init(
+                    || FixedNWindowWorkspace::new(self),
+                    |ws_res, seed| {
+                        let ws = match ws_res {
+                            Ok(w) => w,
+                            Err(e) => return Err(e.clone()),
+                        };
+                        let mut local_rng = StdRng::seed_from_u64(seed);
+                        self.run_shot(ws, &mut local_rng)
+                    },
+                )
+                .collect()
+        } else {
+            let mut ws = FixedNWindowWorkspace::new(self)?;
             let mut out = Vec::with_capacity(shots);
             for _ in 0..shots {
                 let mut local_rng = StdRng::seed_from_u64(rng.random());
@@ -2936,8 +4108,12 @@ mod tests {
         assert!(res_ch.iter().all(|r| r[0] == 0.0));
 
         // Workspace size overflow (`usize` overflow AND `isize::MAX` byte limit)
-        // returns Err instead of panicking.
+        // in the dense cutoff Fock path returns Err instead of panicking.
+        // Use a Coherent input on mode 0 so the circuit stays on the dense path.
         let mut c_big = ModeCircuit::new(20);
+        c_big
+            .set_input(0, ModeState::Coherent { r: 0.3, phi: 0.0 })
+            .unwrap();
         for i in 0..19 {
             c_big.beam_splitter(0.5, 0.0, i, i + 1);
         }
@@ -2950,6 +4126,9 @@ mod tests {
         // 4^29 = 2^58 fits in usize and 2 * 16 * 2^58 = 2^63 fits in usize
         // without overflow, but exceeds isize::MAX (2^63 - 1).
         let mut c_oom = ModeCircuit::new(29);
+        c_oom
+            .set_input(0, ModeState::Coherent { r: 0.3, phi: 0.0 })
+            .unwrap();
         for i in 0..28 {
             c_oom.beam_splitter(0.5, 0.0, i, i + 1);
         }
@@ -3284,5 +4463,220 @@ mod tests {
                 "threshold-FF col {col}: markov={mw:.4} vs fock={mf:.4}"
             );
         }
+    }
+
+    #[test]
+    fn fixed_n_window_multi_loop_matches_exact_fixed_n_and_no_cutoff_error() {
+        // Multi-loop TBI (loops = [1, 2]) on 6 modes with interleaved measurements:
+        // loop 1 couples (i, i+1), loop 2 couples (i, i+2). Mode i is measured as
+        // soon as its loop-2 BS finishes -> peak active window width W = 4!
+        let m = 6;
+        let mut c_unitary = ModeCircuit::new(m);
+        let mut c_stream = ModeCircuit::new(m);
+        for i in 0..m {
+            let n_in = if i % 2 == 0 { 1 } else { 0 };
+            if n_in > 0 {
+                c_unitary.set_input(i, ModeState::Fock(n_in)).unwrap();
+                c_stream.set_input(i, ModeState::Fock(n_in)).unwrap();
+            }
+        }
+        // Build unitary circuit loop-by-loop.
+        for i in 0..(m - 1) {
+            let th = 0.4 + 0.15 * (i as f64);
+            let ph = 0.2 - 0.1 * (i as f64);
+            c_unitary.beam_splitter(th, ph, i, i + 1);
+        }
+        for i in 0..(m - 2) {
+            let th = 0.55 + 0.12 * (i as f64);
+            let ph = -0.3 + 0.17 * (i as f64);
+            c_unitary.beam_splitter(th, ph, i, i + 2);
+        }
+        // Build equivalent causally interleaved streaming circuit:
+        // Mode i finishes loop-1 BS(i, i+1) once i+1 enters; then loop-2 BS(i-2, i)
+        // can run once i has finished loop-1 BS(i, i+1) and i-2 finished loop-1 BS(i-2, i-1).
+        for i in 0..(m - 1) {
+            let th1 = 0.4 + 0.15 * (i as f64);
+            let ph1 = 0.2 - 0.1 * (i as f64);
+            c_stream.beam_splitter(th1, ph1, i, i + 1);
+            if i >= 2 {
+                let j = i - 2;
+                let th2 = 0.55 + 0.12 * (j as f64);
+                let ph2 = -0.3 + 0.17 * (j as f64);
+                c_stream.beam_splitter(th2, ph2, j, j + 2);
+                c_stream.measure_photons(j);
+            }
+        }
+        // Final loop-2 BS on (m - 3, m - 1) and remaining measurements.
+        {
+            let j = m - 3;
+            let th2 = 0.55 + 0.12 * (j as f64);
+            let ph2 = -0.3 + 0.17 * (j as f64);
+            c_stream.beam_splitter(th2, ph2, j, j + 2);
+            c_stream.measure_photons(j);
+        }
+        c_stream.measure_photons(m - 2);
+        c_stream.measure_photons(m - 1);
+
+        assert_eq!(WindowSampler::max_window_width(&c_stream), 4);
+        assert!(
+            CompiledMarkovPlan::try_compile(&c_stream)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_stream)
+                .unwrap()
+                .is_some()
+        );
+
+        let exact = FixedNFockState::from_circuit(&c_unitary).unwrap();
+        let shots = 25_000;
+        let mut rng = StdRng::seed_from_u64(2027);
+        // Even with cutoff = 2 (< total 3 photons!), FixedN window path is exact!
+        let samples = WindowSampler::sample(&c_stream, 2, shots, &mut rng).unwrap();
+        let mut counts: HashMap<Vec<usize>, usize> = HashMap::new();
+        for row in samples {
+            let pat: Vec<usize> = row.into_iter().map(|x| x as usize).collect();
+            assert_eq!(pat.iter().sum::<usize>(), 3);
+            *counts.entry(pat).or_insert(0) += 1;
+        }
+        let mut tvd = 0.0;
+        for pat in exact.basis() {
+            let p_exact = exact.probability(&pat).unwrap();
+            let p_emp = (*counts.get(&pat).unwrap_or(&0) as f64) / (shots as f64);
+            tvd += (p_emp - p_exact).abs();
+        }
+        tvd *= 0.5;
+        assert!(tvd < 0.02, "multi-loop FixedN window TVD={tvd}");
+    }
+
+    #[test]
+    fn fixed_n_window_kerr_passive_loss_dephasing_and_feedforward_match_exact() {
+        use crate::cv::{CvChannel, FockDensityMatrix, FockState};
+
+        // 1. 3-mode number-conserving circuit with Kerr, CrossKerr, Rotation,
+        //    3-mode Passive block, Loss, and Dephasing vs FockDensityMatrix.
+        let mut c = ModeCircuit::new(3);
+        c.set_input(0, ModeState::Fock(2)).unwrap();
+        c.set_input(1, ModeState::Fock(1)).unwrap();
+        c.set_input(2, ModeState::Fock(1)).unwrap();
+        c.beam_splitter(0.6, 0.2, 0, 1)
+            .kerr(0.35, 0)
+            .cross_kerr(-0.4, 0, 2)
+            .beam_splitter(0.5, -0.3, 1, 2)
+            .rotation(0.4, 2);
+        let s3 = 1.0 / 3.0f64.sqrt();
+        let w = C64::from_polar(1.0, std::f64::consts::TAU / 3.0);
+        let dft3 = vec![
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            w * s3,
+            w * w * s3,
+            C64::new(s3, 0.0),
+            w * w * s3,
+            w * s3,
+        ];
+        c.passive(&[0, 1, 2], dft3).unwrap();
+        c.apply_channel(CvChannel::Loss { eta: 0.75 }, 0).unwrap();
+        c.apply_channel(CvChannel::Dephasing { sigma: 0.4 }, 1)
+            .unwrap();
+        c.beam_splitter(0.45, 0.1, 0, 2);
+        c.apply_channel(CvChannel::Loss { eta: 0.85 }, 2).unwrap();
+
+        let d = 5;
+        let dm = FockDensityMatrix::from_circuit(&c, d).unwrap();
+        assert!(dm.truncation_error() < 1e-12);
+
+        let mut c_meas = c.clone();
+        c_meas.measure_photons(0);
+        c_meas.measure_photons(1);
+        c_meas.measure_photons(2);
+        assert!(CompiledMarkovPlan::try_compile(&c_meas).unwrap().is_none());
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_meas)
+                .unwrap()
+                .is_some()
+        );
+
+        let shots = 25_000;
+        let mut rng = StdRng::seed_from_u64(404);
+        // Cutoff = 2 proves FixedN path ignores cutoff and has zero truncation!
+        let samples = WindowSampler::sample(&c_meas, 2, shots, &mut rng).unwrap();
+        let mut counts: HashMap<[usize; 3], usize> = HashMap::new();
+        for row in samples {
+            *counts
+                .entry([row[0] as usize, row[1] as usize, row[2] as usize])
+                .or_insert(0) += 1;
+        }
+        let mut tvd = 0.0;
+        for n0 in 0..d {
+            for n1 in 0..d {
+                for n2 in 0..d {
+                    let p_exact = dm.probability(&[n0, n1, n2]).unwrap();
+                    let p_emp = (*counts.get(&[n0, n1, n2]).unwrap_or(&0) as f64) / shots as f64;
+                    tvd += (p_emp - p_exact).abs();
+                }
+            }
+        }
+        tvd *= 0.5;
+        assert!(tvd < 0.02, "FixedN window noisy/Kerr/Passive TVD={tvd}");
+
+        // 2. Dynamic feed-forward + threshold + complete loss (eta = 0) vs FockState.
+        let mut c_ff = ModeCircuit::new(3);
+        c_ff.set_input(0, ModeState::Fock(2)).unwrap();
+        c_ff.set_input(1, ModeState::Fock(1)).unwrap();
+        c_ff.set_input(2, ModeState::Fock(1)).unwrap();
+        c_ff.beam_splitter(0.6, 0.2, 0, 1);
+        c_ff.beam_splitter(0.5, -0.1, 1, 2);
+        let m0 = c_ff.measure_threshold(0);
+        c_ff.rotation(0.3 * m0, 1)
+            .kerr(0.2 * m0, 1)
+            .cross_kerr(0.15 * m0, 1, 2)
+            .beam_splitter(0.4 * m0 + 0.25, 0.1 * m0, 1, 2);
+        c_ff.measure_photons(1);
+        c_ff.measure_photons(2);
+        assert!(CompiledMarkovPlan::try_compile(&c_ff).unwrap().is_none());
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_ff)
+                .unwrap()
+                .is_some()
+        );
+
+        let ff_shots = 8_000;
+        let mut rw = StdRng::seed_from_u64(71);
+        let mut rf = StdRng::seed_from_u64(72);
+        let sw = WindowSampler::sample(&c_ff, 2, ff_shots, &mut rw).unwrap();
+        let sf = FockState::sample(&c_ff, 6, ff_shots, &mut rf).unwrap();
+        for col in 0..3 {
+            let mw: f64 = sw.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            let mf: f64 = sf.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            assert!(
+                (mw - mf).abs() < 0.06,
+                "FixedN FF col {col}: window={mw:.4} vs fock={mf:.4}"
+            );
+        }
+
+        // 3. Complete loss (eta = 0) on an entangled mode in a 3-mode FixedN sector
+        //    leaves that mode with 0 photons while preserving remaining mode norms.
+        let mut c_zero_eta = ModeCircuit::new(3);
+        c_zero_eta.set_input(0, ModeState::Fock(2)).unwrap();
+        c_zero_eta.set_input(1, ModeState::Fock(1)).unwrap();
+        c_zero_eta.beam_splitter(0.6, 0.0, 0, 1);
+        c_zero_eta.beam_splitter(0.7, 0.0, 1, 2);
+        c_zero_eta
+            .apply_channel(CvChannel::Loss { eta: 0.0 }, 1)
+            .unwrap();
+        c_zero_eta.measure_photons(0);
+        c_zero_eta.measure_photons(1);
+        c_zero_eta.measure_photons(2);
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_zero_eta)
+                .unwrap()
+                .is_some()
+        );
+        let sz = WindowSampler::sample(&c_zero_eta, 2, 100, &mut rw).unwrap();
+        assert!(sz.iter().all(|r| r[1] == 0.0 && r[0] + r[2] <= 3.0));
     }
 }
