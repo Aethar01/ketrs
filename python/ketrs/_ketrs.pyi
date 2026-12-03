@@ -1780,6 +1780,21 @@ def hafnian_repeated(
     """Compute the hafnian (or loop hafnian) of a symmetric matrix with repeated rows/columns."""
     ...
 
+def loop_hafnian_batch(
+    matrix: ComplexMatrix,
+    fixed_repeats: Sequence[int],
+    cutoff: int,
+    diag: ComplexVector | None = None,
+) -> NDArray[np.complex128]:
+    """Compute batched loop hafnians for repeat counts `0..=cutoff` on the last mode.
+
+    `matrix` must be `m × m` (`m >= 1`) and symmetric, with `len(fixed_repeats) == m - 1`
+    giving repeat counts for modes `0..m - 1`. Loop weights default to `np.diag(matrix)`
+    when `diag` is `None`. Returns a `complex128` array of shape `(cutoff + 1,)` where
+    `out[nk] == hafnian_repeated(matrix, [*fixed_repeats, nk], loop=True, diag=diag)`.
+    """
+    ...
+
 def torontonian(matrix: ComplexMatrix) -> complex:
     """Compute the torontonian of a `2m × 2m` matrix in `xxpp` ordering."""
     ...

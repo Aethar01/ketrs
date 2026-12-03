@@ -9,6 +9,11 @@
 //! - Repeated-entry hafnian & loop hafnian: automatically selects between the
 //!   compressed Glynn finite-difference trace algorithm (on the smaller
 //!   `m × m` compressed matrix) and the expanded Schur-complement algorithm.
+//! - Batched loop hafnian: computes `lhaf([fixed..., nk])` for all
+//!   `nk = 0..=cutoff` on the last mode via a single compressed Glynn pass
+//!   over the fixed modes combined with a polynomial Hermite recurrence, with
+//!   a 1-mode Hermite fast path and Schur fallback for small cutoffs on large
+//!   unrepeated inputs.
 //! - Torontonian and Gaussian threshold probabilities: recursive `2 × 2`
 //!   block Cholesky update (Bulmer et al. 2022) in `O(m² 2ᵐ)`, parallelised
 //!   with rayon, with a general complex fallback for non-Hermitian inputs.
@@ -27,6 +32,17 @@ const SCHUR_PAR_MIN_PAIRS: usize = 7;
 /// splits top levels across rayon tasks.
 const TOR_PAR_MIN_MODES: usize = 10;
 
+/// Maximum supported `cutoff` and fixed-photon count for [`loop_hafnian_batch`]
+/// to prevent allocation panics on invalid inputs.
+const MAX_BATCH_PHOTONS: usize = 1 << 20;
+
+/// Minimum `half_grid` count to parallelise [`compressed_glynn_batch`].
+const BATCH_PAR_MIN_GRID: usize = 64;
+
+/// Minimum estimated work (`half_grid * per_point`) to parallelise
+/// [`compressed_glynn_batch`] across rayon threads.
+const BATCH_PAR_MIN_WORK: u128 = 200_000;
+
 /// Scalar trait unifying real (`f64`) and complex (`C64`) hafnian kernels.
 trait HafScalar:
     Copy
@@ -42,6 +58,7 @@ trait HafScalar:
 {
     fn zero() -> Self;
     fn one() -> Self;
+    fn is_zero(self) -> bool;
     fn scale_f64(self, k: f64) -> Self;
     fn into_c64(self) -> C64;
 }
@@ -54,6 +71,10 @@ impl HafScalar for f64 {
     #[inline(always)]
     fn one() -> Self {
         1.0
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0.0
     }
     #[inline(always)]
     fn scale_f64(self, k: f64) -> Self {
@@ -73,6 +94,10 @@ impl HafScalar for C64 {
     #[inline(always)]
     fn one() -> Self {
         C64::new(1.0, 0.0)
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self.re == 0.0 && self.im == 0.0
     }
     #[inline(always)]
     fn scale_f64(self, k: f64) -> Self {
@@ -247,6 +272,137 @@ pub fn loop_hafnian_repeated(
     }
 }
 
+/// Batched loop hafnian of an `m × m` row-major symmetric matrix with loop
+/// weights `diag` (length `m`), fixed repeat counts `fixed_repeats` (length
+/// `m - 1`) for modes `0..m - 1`, and repeat count `nk = 0..=cutoff` for the
+/// last mode `m - 1`.
+///
+/// `matrix[i * m + j]` is the edge weight between distinct copies of modes `i`
+/// and `j` (including `i == j` when repeated); `diag[i]` is the loop weight on
+/// each copy of mode `i`.
+///
+/// Returns a `Vec<C64>` of length `cutoff + 1` whose `nk`-th entry equals
+/// `loop_hafnian_repeated(matrix, diag, &[fixed_repeats..., nk])`. Uses a
+/// 1-mode Hermite recurrence when `fixed_repeats` sums to 0, a single-pass
+/// compressed Glynn polynomial Hermite algorithm for general cutoffs, or
+/// per-`nk` Schur evaluation when that is cheaper.
+pub fn loop_hafnian_batch(
+    matrix: &[C64],
+    diag: &[C64],
+    fixed_repeats: &[usize],
+    cutoff: usize,
+) -> Result<Vec<C64>, Error> {
+    let m = fixed_repeats.len() + 1;
+    let expected = m.checked_mul(m).ok_or_else(|| {
+        Error::InvalidArgument("loop_hafnian_batch matrix dimension overflow".into())
+    })?;
+    if matrix.len() != expected {
+        return Err(Error::InvalidArgument(format!(
+            "loop_hafnian_batch expects {m}×{m} ({expected}) entries, got {}",
+            matrix.len()
+        )));
+    }
+    if diag.len() != m {
+        return Err(Error::InvalidArgument(format!(
+            "loop_hafnian_batch expects {m} diagonal entries, got {}",
+            diag.len()
+        )));
+    }
+    if cutoff > MAX_BATCH_PHOTONS || cutoff.checked_add(1).is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "loop_hafnian_batch cutoff {cutoff} exceeds maximum {MAX_BATCH_PHOTONS}"
+        )));
+    }
+    for (idx, &a) in matrix.iter().enumerate() {
+        if !a.re.is_finite() || !a.im.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "loop_hafnian_batch requires finite entries, got A[{},{}] = {a}",
+                idx / m,
+                idx % m
+            )));
+        }
+    }
+    for (i, &d_i) in diag.iter().enumerate() {
+        if !d_i.re.is_finite() || !d_i.im.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "loop_hafnian_batch requires finite diagonal entries, got diag[{i}] = {d_i}"
+            )));
+        }
+    }
+    check_symmetric(matrix, m)?;
+    let r_fix = fixed_repeats
+        .iter()
+        .try_fold(0usize, |acc, &r| acc.checked_add(r))
+        .ok_or_else(|| Error::InvalidArgument("loop_hafnian_batch repeat sum overflow".into()))?;
+    if r_fix > MAX_BATCH_PHOTONS || r_fix.checked_add(cutoff).is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "loop_hafnian_batch fixed repeat sum {r_fix} exceeds maximum {MAX_BATCH_PHOTONS}"
+        )));
+    }
+
+    if is_all_real(matrix) && is_all_real(diag) {
+        let a: Vec<f64> = matrix.iter().map(|z| z.re).collect();
+        let d: Vec<f64> = diag.iter().map(|z| z.re).collect();
+        Ok(
+            batch_dispatch::<f64, false>(&a, &d, fixed_repeats, r_fix, cutoff, true)
+                .into_iter()
+                .map(HafScalar::into_c64)
+                .collect(),
+        )
+    } else {
+        Ok(batch_dispatch::<C64, false>(
+            matrix,
+            diag,
+            fixed_repeats,
+            r_fix,
+            cutoff,
+            true,
+        ))
+    }
+}
+
+/// Internal unchecked batched loop hafnian returning `lhaf([fixed..., nk]) / sqrt(nk!)`
+/// for `nk = 0..=cutoff`. Used by `sample_gbs_pnr` to prevent intermediate
+/// Hermite overflow at large cutoffs and avoid redundant validation.
+pub(crate) fn loop_hafnian_batch_normalized_unchecked(
+    matrix: &[C64],
+    diag: &[C64],
+    fixed_repeats: &[usize],
+    cutoff: usize,
+    allow_parallel: bool,
+) -> Vec<C64> {
+    let r_fix: usize = fixed_repeats.iter().sum();
+    batch_dispatch::<C64, true>(matrix, diag, fixed_repeats, r_fix, cutoff, allow_parallel)
+}
+
+/// Exact 1-mode Hermite recurrence computing `lhaf([n]) / sqrt(n!)` for `n = 0..=cutoff`.
+#[inline]
+pub(crate) fn hermite_1mode_normalized(b_ll: C64, v_l: C64, cutoff: usize) -> Vec<C64> {
+    hermite_1mode::<C64, true>(b_ll, v_l, cutoff)
+}
+
+/// Exact 1-mode Hermite recurrence computing `lhaf([n])` (or `lhaf([n]) / sqrt(n!)`
+/// when `NORMALIZED`) for `n = 0..=cutoff`.
+#[inline]
+fn hermite_1mode<T: HafScalar, const NORMALIZED: bool>(b_ll: T, v_l: T, cutoff: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(cutoff + 1);
+    out.push(T::one());
+    if cutoff >= 1 {
+        out.push(v_l);
+    }
+    for n in 2..=cutoff {
+        let h = if NORMALIZED {
+            let s_nm1 = ((n - 1) as f64).sqrt();
+            let inv_sn = 1.0 / (n as f64).sqrt();
+            (v_l * out[n - 1] + b_ll * out[n - 2].scale_f64(s_nm1)).scale_f64(inv_sn)
+        } else {
+            v_l * out[n - 1] + b_ll * out[n - 2].scale_f64((n - 1) as f64)
+        };
+        out.push(h);
+    }
+    out
+}
+
 /// Pad odd `n` with one isolated vertex of loop weight 1, then run the even
 /// loop-hafnian kernel.
 fn loop_hafnian_even_or_odd<T: HafScalar>(a: &[T], diag: &[T], n: usize) -> T {
@@ -343,13 +499,9 @@ fn repeated_dispatch<T: HafScalar, const HAS_LOOPS: bool>(
             .saturating_mul((k_eff * k_eff * k_eff) as u128)
             .max(1),
     );
-    let schur_cost = if pairs >= 60 {
-        u128::MAX
-    } else {
-        (1u128 << pairs).saturating_mul((6 * pairs * pairs) as u128)
-    };
+    let schur_cost = schur_pair_cost(pairs);
 
-    if has_repeats && glynn_cost < schur_cost {
+    if has_repeats && glynn_grid <= usize::MAX as u128 && glynn_cost < schur_cost {
         compressed_glynn::<T, HAS_LOOPS>(matrix, diag, m, &active, repeats, total)
     } else {
         // Expand into a total × total matrix (padding if odd + loops).
@@ -1143,6 +1295,695 @@ fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
 
     // Scale by 2^{-pairs}.
     total_sum.scale_f64(0.5f64.powi(pairs as i32))
+}
+
+// ---------------------------------------------------------------------------
+// Batched compressed Glynn loop hafnian (Bulmer et al. 2022)
+// ---------------------------------------------------------------------------
+
+/// Precomputed Glynn pairing plan and grid size for a set of active fixed modes.
+struct GlynnPlan {
+    self_axes: Vec<(usize, usize)>,
+    cross_pairs: Vec<(usize, usize)>,
+    dummy_partner: Option<usize>,
+    fixed_grid: u128,
+    half_grid: u128,
+}
+
+fn build_glynn_plan(active_fix: &[usize], fixed_repeats: &[usize], odd_pad: bool) -> GlynnPlan {
+    let mut self_axes: Vec<(usize, usize)> = Vec::new();
+    let mut odd_modes: Vec<usize> = Vec::new();
+    let mut fixed_grid: u128 = 1;
+    for (ci, &orig_i) in active_fix.iter().enumerate() {
+        let r = fixed_repeats[orig_i];
+        if r >= 2 {
+            let q = r / 2;
+            self_axes.push((ci, q));
+            fixed_grid = fixed_grid.saturating_mul((q + 1) as u128);
+        }
+        if !r.is_multiple_of(2) {
+            odd_modes.push(ci);
+        }
+    }
+    let dummy_partner = if odd_pad { odd_modes.pop() } else { None };
+    debug_assert_eq!(odd_modes.len() % 2, 0);
+    let cross_pairs: Vec<(usize, usize)> = odd_modes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| (a, b))
+        .collect();
+    let n_cross_total = cross_pairs.len() + usize::from(dummy_partner.is_some());
+    fixed_grid =
+        fixed_grid.saturating_mul(1u128.checked_shl(n_cross_total as u32).unwrap_or(u128::MAX));
+    let half_grid = fixed_grid / 2;
+    GlynnPlan {
+        self_axes,
+        cross_pairs,
+        dummy_partner,
+        fixed_grid,
+        half_grid,
+    }
+}
+
+/// Estimated operation count for the expanded Schur-complement hafnian with
+/// `pairs` vertex pairs.
+#[inline]
+fn schur_pair_cost(pairs: usize) -> u128 {
+    if pairs >= 60 {
+        u128::MAX
+    } else {
+        (1u128 << pairs).saturating_mul((6 * pairs * pairs) as u128)
+    }
+}
+
+/// Decide between single-pass [`compressed_glynn_batch`] and per-`nk` Schur
+/// fallback, returning `(use_glynn_batch, estimated_batch_cost)`.
+fn should_use_glynn_batch(
+    plan: &GlynnPlan,
+    k_act: usize,
+    r_fix: usize,
+    cutoff: usize,
+    diag_all_zero: bool,
+) -> (bool, u128) {
+    let pairs = r_fix.div_ceil(2);
+    let n_matmuls = pairs.div_ceil(2).saturating_sub(1) as u128;
+    let k3 = (k_act as u128)
+        .saturating_mul(k_act as u128)
+        .saturating_mul(k_act as u128);
+    let k2 = (k_act as u128).saturating_mul(k_act as u128);
+    let p2 = (pairs as u128).saturating_mul(pairs as u128);
+    let per_point = n_matmuls
+        .saturating_mul(k3)
+        .saturating_add((2 * pairs as u128).saturating_mul(k2))
+        .saturating_add((cutoff as u128).saturating_mul(p2))
+        .max(1);
+    let batch_cost = plan.half_grid.saturating_mul(per_point);
+
+    let mut schur_sum_cost: u128 = 0;
+    for nk in 0..=cutoff {
+        let tot = r_fix + nk;
+        if diag_all_zero && !tot.is_multiple_of(2) {
+            continue;
+        }
+        let p_tot = tot.div_ceil(2);
+        let c = if p_tot <= 2 {
+            16
+        } else {
+            schur_pair_cost(p_tot)
+        };
+        schur_sum_cost = schur_sum_cost.saturating_add(c);
+        if schur_sum_cost >= batch_cost {
+            break;
+        }
+    }
+
+    let use_batch = plan.fixed_grid <= usize::MAX as u128 && batch_cost <= schur_sum_cost;
+    (use_batch, batch_cost)
+}
+
+/// Per-worker reusable scratch buffers for [`compressed_glynn_batch`].
+struct GlynnBatchWorkspace<T> {
+    diag_w: Vec<f64>,
+    cross_signs: Vec<f64>,
+    pows: Vec<T>,
+    h0: Vec<T>,
+    alpha: Vec<T>,
+    beta: Vec<T>,
+    u: Vec<T>,
+    u_next: Vec<T>,
+    w: Vec<T>,
+    w_next: Vec<T>,
+    p_prev2: Vec<T>,
+    p_prev1: Vec<T>,
+    p_curr: Vec<T>,
+}
+
+impl<T: HafScalar> GlynnBatchWorkspace<T> {
+    fn new<const HAS_LOOPS: bool>(k: usize, pairs: usize, max_pow: usize, n_cross: usize) -> Self {
+        let poly_len = pairs + 1;
+        GlynnBatchWorkspace {
+            diag_w: vec![0.0; k],
+            cross_signs: vec![0.0; n_cross],
+            pows: vec![T::zero(); max_pow * k * k],
+            h0: vec![T::zero(); poly_len],
+            alpha: if HAS_LOOPS {
+                vec![T::zero(); poly_len]
+            } else {
+                Vec::new()
+            },
+            beta: vec![T::zero(); poly_len],
+            u: if HAS_LOOPS {
+                vec![T::zero(); k]
+            } else {
+                Vec::new()
+            },
+            u_next: if HAS_LOOPS {
+                vec![T::zero(); k]
+            } else {
+                Vec::new()
+            },
+            w: vec![T::zero(); k],
+            w_next: vec![T::zero(); k],
+            p_prev2: if HAS_LOOPS {
+                vec![T::zero(); poly_len]
+            } else {
+                Vec::new()
+            },
+            p_prev1: vec![T::zero(); poly_len],
+            p_curr: vec![T::zero(); poly_len],
+        }
+    }
+}
+
+/// Dispatch batched loop hafnian across the 1-mode Hermite fast path,
+/// single-pass compressed Glynn batch, and per-`nk` Schur fallback for tiny
+/// cutoffs on large non-repeated fixed inputs.
+fn batch_dispatch<T: HafScalar, const NORMALIZED: bool>(
+    matrix: &[T],
+    diag: &[T],
+    fixed_repeats: &[usize],
+    r_fix: usize,
+    cutoff: usize,
+    allow_parallel: bool,
+) -> Vec<T> {
+    let m = fixed_repeats.len() + 1;
+    let last = m - 1;
+
+    // Fast path: no fixed photons -> 1-mode Hermite recurrence in O(cutoff).
+    if r_fix == 0 {
+        return hermite_1mode::<T, NORMALIZED>(matrix[last * m + last], diag[last], cutoff);
+    }
+
+    let active_fix: Vec<usize> = (0..last).filter(|&i| fixed_repeats[i] > 0).collect();
+    let fix_diag_zero = active_fix.iter().all(|&i| diag[i].is_zero());
+
+    if cutoff == 0 {
+        let mut rep = Vec::with_capacity(m);
+        rep.extend_from_slice(fixed_repeats);
+        rep.push(0);
+        let val = if fix_diag_zero {
+            repeated_dispatch::<T, false>(matrix, &[], &rep)
+        } else {
+            repeated_dispatch::<T, true>(matrix, diag, &rep)
+        };
+        return vec![val];
+    }
+
+    let diag_all_zero = fix_diag_zero && diag[last].is_zero();
+    let odd_pad = !r_fix.is_multiple_of(2);
+    let plan = build_glynn_plan(&active_fix, fixed_repeats, odd_pad);
+    let (use_batch, batch_cost) =
+        should_use_glynn_batch(&plan, active_fix.len(), r_fix, cutoff, diag_all_zero);
+
+    if use_batch {
+        if diag_all_zero && !odd_pad {
+            compressed_glynn_batch::<T, false, NORMALIZED>(
+                matrix,
+                &[],
+                m,
+                &active_fix,
+                &plan,
+                r_fix,
+                cutoff,
+                batch_cost,
+                allow_parallel,
+            )
+        } else {
+            // Odd `r_fix` with zero loops still requires `HAS_LOOPS = true` so
+            // the implicit dummy vertex carries loop weight 1.
+            let mut out = compressed_glynn_batch::<T, true, NORMALIZED>(
+                matrix,
+                diag,
+                m,
+                &active_fix,
+                &plan,
+                r_fix,
+                cutoff,
+                batch_cost,
+                allow_parallel,
+            );
+            if diag_all_zero {
+                for nk in (0..=cutoff).step_by(2) {
+                    out[nk] = T::zero();
+                }
+            }
+            out
+        }
+    } else {
+        let mut rep = Vec::with_capacity(m);
+        rep.extend_from_slice(fixed_repeats);
+        rep.push(0);
+        let mut out = Vec::with_capacity(cutoff + 1);
+        let mut inv_sqrt_fact = 1.0f64;
+        for nk in 0..=cutoff {
+            if NORMALIZED && nk >= 1 {
+                inv_sqrt_fact /= (nk as f64).sqrt();
+            }
+            rep[last] = nk;
+            let val = if diag_all_zero {
+                repeated_dispatch::<T, false>(matrix, &[], &rep)
+            } else {
+                repeated_dispatch::<T, true>(matrix, diag, &rep)
+            };
+            out.push(if NORMALIZED {
+                val.scale_f64(inv_sqrt_fact)
+            } else {
+                val
+            });
+        }
+        out
+    }
+}
+
+/// Single-pass compressed Glynn batched loop hafnian over the fixed modes
+/// `active_fix` (total `r_fix >= 1`), evaluating all outcomes `nk = 0..=cutoff`
+/// on mode `orig_m - 1` simultaneously via a degree-`pairs` polynomial Hermite
+/// recurrence in `λ`.
+///
+/// The generating function of the batched loop hafnians over the last-mode
+/// variable `z` is
+/// `E(λ, z; δ) = exp(Q_0(λ) + α(λ) z + ½ β(λ) z²)`,
+/// where `Q_0`, `α`, and `β` depend only on the fixed-mode Glynn assignment `δ`.
+/// Under `δ ↦ −δ`, `E(λ, z; −δ) = E(−λ, z; δ)`, so `[λ^p] P_n(λ; −δ) = (−1)^p [λ^p] P_n(λ; δ)`
+/// cancels the sign flip `(−1)^p` identically for every `n = 0..=cutoff`.
+///
+/// Because `[λ^p]` is homogeneous of degree `p` in `W`, we halve `W` up front
+/// (`diag_w = q - 2c`, cross/dummy entries `±0.5`), absorbing the `2^{-p}`
+/// normalization without intermediate overflow or final `powi` underflow.
+///
+/// When `NORMALIZED` is true, the recurrence tracks `P̃_n = P_n / sqrt(n!)` so
+/// large cutoffs do not overflow `f64`.
+#[allow(clippy::too_many_arguments)]
+fn compressed_glynn_batch<T: HafScalar, const HAS_LOOPS: bool, const NORMALIZED: bool>(
+    matrix: &[T],
+    diag: &[T],
+    orig_m: usize,
+    active_fix: &[usize],
+    plan: &GlynnPlan,
+    r_fix: usize,
+    cutoff: usize,
+    batch_cost: u128,
+    allow_parallel: bool,
+) -> Vec<T> {
+    let last = orig_m - 1;
+    let k = active_fix.len();
+    let kk = k * k;
+    let odd_pad = !r_fix.is_multiple_of(2);
+    debug_assert!(!odd_pad || HAS_LOOPS);
+    let pairs = r_fix.div_ceil(2);
+
+    // Compact k × k fixed submatrix B_ff, coupling column b_col = B[fix, last],
+    // self-coupling b_ll = B[last, last], and loop weights v_f, v_l.
+    let mut b_ff = vec![T::zero(); kk];
+    let mut b_col = vec![T::zero(); k];
+    for (ri, &orig_r) in active_fix.iter().enumerate() {
+        b_col[ri] = matrix[orig_r * orig_m + last];
+        for (ci, &orig_c) in active_fix.iter().enumerate() {
+            b_ff[ri * k + ci] = matrix[orig_r * orig_m + orig_c];
+        }
+    }
+    let b_ll = matrix[last * orig_m + last];
+    let (v_f, v_l): (Vec<T>, T) = if HAS_LOOPS {
+        (active_fix.iter().map(|&i| diag[i]).collect(), diag[last])
+    } else {
+        (Vec::new(), T::zero())
+    };
+
+    let half_grid = plan.half_grid as usize;
+    let max_pow = pairs.div_ceil(2).max(1);
+    let inv_k: Vec<f64> = (0..=pairs)
+        .map(|j| if j == 0 { 0.0 } else { 1.0 / (j as f64) })
+        .collect();
+
+    let (inv_sqrt_n, sqrt_nm1): (Vec<f64>, Vec<f64>) = if NORMALIZED {
+        let isq = (0..=cutoff)
+            .map(|n| if n == 0 { 1.0 } else { 1.0 / (n as f64).sqrt() })
+            .collect();
+        let snm1 = (0..=cutoff)
+            .map(|n| if n <= 1 { 0.0 } else { ((n - 1) as f64).sqrt() })
+            .collect();
+        (isq, snm1)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let binoms: Vec<Vec<f64>> = plan
+        .self_axes
+        .iter()
+        .map(|&(_, q)| {
+            (0..=q)
+                .map(|c| {
+                    let s = if c.is_multiple_of(2) { 1.0 } else { -1.0 };
+                    s * binom_f64(q, c)
+                })
+                .collect()
+        })
+        .collect();
+
+    let eval_point = |idx: usize, ws: &mut GlynnBatchWorkspace<T>, acc: &mut [T]| {
+        let mut rem = idx;
+        let mut weight = 2.0f64; // ×2 from δ ↔ −δ symmetry
+        ws.diag_w.fill(0.0);
+        for (ax, &(mode, q)) in plan.self_axes.iter().enumerate() {
+            let rad = q + 1;
+            let c = rem % rad;
+            rem /= rad;
+            weight *= binoms[ax][c];
+            // Halved W diagonal: (2q - 4c) / 2 = q - 2c.
+            ws.diag_w[mode] = (q as isize - 2 * c as isize) as f64;
+        }
+        for s_slot in &mut ws.cross_signs {
+            let bit = rem & 1;
+            rem >>= 1;
+            let s_sign = if bit == 0 { 1.0 } else { -1.0 };
+            weight *= s_sign;
+            *s_slot = 0.5 * s_sign;
+        }
+        let s_dummy = if plan.dummy_partner.is_some() {
+            let bit = rem & 1;
+            let s_sign = if bit == 0 { 1.0 } else { -1.0 };
+            weight *= s_sign;
+            0.5 * s_sign
+        } else {
+            0.0
+        };
+
+        // Form C_act = W_act * B_ff in ws.pows[0..kk].
+        {
+            let c0 = &mut ws.pows[..kk];
+            for r in 0..k {
+                let dw = ws.diag_w[r];
+                let dst = &mut c0[r * k..(r + 1) * k];
+                if dw != 0.0 {
+                    let src = &b_ff[r * k..(r + 1) * k];
+                    for (d, &val) in dst.iter_mut().zip(src) {
+                        *d = val.scale_f64(dw);
+                    }
+                } else {
+                    dst.fill(T::zero());
+                }
+            }
+            for (&(ma, mb), &s) in plan.cross_pairs.iter().zip(&ws.cross_signs) {
+                let src_b = &b_ff[mb * k..(mb + 1) * k];
+                for (d, &sb) in c0[ma * k..(ma + 1) * k].iter_mut().zip(src_b) {
+                    *d += sb.scale_f64(s);
+                }
+                let src_a = &b_ff[ma * k..(ma + 1) * k];
+                for (d, &sa) in c0[mb * k..(mb + 1) * k].iter_mut().zip(src_a) {
+                    *d += sa.scale_f64(s);
+                }
+            }
+        }
+
+        // Half-powers C_act^1 ..= C_act^{ceil(pairs/2)}.
+        for p in 1..max_pow {
+            let (head, tail) = ws.pows.split_at_mut(p * kk);
+            let c0 = &head[..kk];
+            let prev = &head[(p - 1) * kk..p * kk];
+            let next = &mut tail[..kk];
+            for i in 0..k {
+                let dst_row = &mut next[i * k..(i + 1) * k];
+                dst_row.fill(T::zero());
+                for l in 0..k {
+                    let a_il = prev[i * k + l];
+                    let c_row = &c0[l * k..(l + 1) * k];
+                    for (d, &c_lj) in dst_row.iter_mut().zip(c_row) {
+                        *d += a_il * c_lj;
+                    }
+                }
+            }
+        }
+
+        // Traces h0[t] = ½ tr(C_act^t) (dummy column is identically zero).
+        ws.h0[0] = T::zero();
+        {
+            let c0 = &ws.pows[..kk];
+            let mut tr1 = T::zero();
+            for i in 0..k {
+                tr1 += c0[i * k + i];
+            }
+            ws.h0[1] = tr1.scale_f64(0.5);
+        }
+        for m_pow in 2..=pairs {
+            let p1 = m_pow / 2;
+            let p2 = m_pow - p1;
+            let m1 = &ws.pows[(p1 - 1) * kk..p1 * kk];
+            let m2 = &ws.pows[(p2 - 1) * kk..p2 * kk];
+            let mut tr = T::zero();
+            for i in 0..k {
+                let m1_row = &m1[i * k..(i + 1) * k];
+                for j in 0..k {
+                    tr += m1_row[j] * m2[j * k + i];
+                }
+            }
+            ws.h0[m_pow] = tr.scale_f64(0.5);
+        }
+
+        // Initialize w_0 = W_act * b_col (b_dummy == 0).
+        for i in 0..k {
+            let dw = ws.diag_w[i];
+            ws.w[i] = if dw != 0.0 {
+                b_col[i].scale_f64(dw)
+            } else {
+                T::zero()
+            };
+        }
+        for (&(ma, mb), &s) in plan.cross_pairs.iter().zip(&ws.cross_signs) {
+            ws.w[ma] += b_col[mb].scale_f64(s);
+            ws.w[mb] += b_col[ma].scale_f64(s);
+        }
+        ws.beta[0] = b_ll;
+
+        // Initialize u_0 = W_full * v_full when HAS_LOOPS.
+        let mut u_dummy = T::zero();
+        if HAS_LOOPS {
+            for i in 0..k {
+                let dw = ws.diag_w[i];
+                ws.u[i] = if dw != 0.0 {
+                    v_f[i].scale_f64(dw)
+                } else {
+                    T::zero()
+                };
+            }
+            for (&(ma, mb), &s) in plan.cross_pairs.iter().zip(&ws.cross_signs) {
+                ws.u[ma] += v_f[mb].scale_f64(s);
+                ws.u[mb] += v_f[ma].scale_f64(s);
+            }
+            if let Some(partner) = plan.dummy_partner {
+                ws.u[partner] += T::one().scale_f64(s_dummy);
+                u_dummy = v_f[partner].scale_f64(s_dummy);
+            }
+            ws.alpha[0] = v_l;
+        }
+
+        // Iterate u_t = C_full * u_{t-1} and w_t = C_act * w_{t-1} for t = 1..=pairs.
+        {
+            let c0 = &ws.pows[..kk];
+            for t in 1..=pairs {
+                let mut dot_bw = T::zero();
+                for i in 0..k {
+                    dot_bw += b_col[i] * ws.w[i];
+                }
+                ws.beta[t] = dot_bw;
+
+                if HAS_LOOPS {
+                    let mut dot_vu = T::zero();
+                    let mut dot_bu = T::zero();
+                    for i in 0..k {
+                        let ui = ws.u[i];
+                        dot_vu += v_f[i] * ui;
+                        dot_bu += b_col[i] * ui;
+                    }
+                    ws.h0[t] += (dot_vu + u_dummy).scale_f64(0.5 * (t as f64));
+                    ws.alpha[t] = dot_bu;
+                }
+
+                if t < pairs {
+                    if HAS_LOOPS {
+                        if let Some(partner) = plan.dummy_partner {
+                            let b_row = &b_ff[partner * k..(partner + 1) * k];
+                            let mut d_acc = T::zero();
+                            for j in 0..k {
+                                d_acc += b_row[j] * ws.u[j];
+                            }
+                            u_dummy = d_acc.scale_f64(s_dummy);
+                        }
+                        // Fused pass over C_act rows for both w and u.
+                        for i in 0..k {
+                            let c_row = &c0[i * k..(i + 1) * k];
+                            let mut acc_w = T::zero();
+                            let mut acc_u = T::zero();
+                            for j in 0..k {
+                                let cij = c_row[j];
+                                acc_w += cij * ws.w[j];
+                                acc_u += cij * ws.u[j];
+                            }
+                            ws.w_next[i] = acc_w;
+                            ws.u_next[i] = acc_u;
+                        }
+                        std::mem::swap(&mut ws.w, &mut ws.w_next);
+                        std::mem::swap(&mut ws.u, &mut ws.u_next);
+                    } else {
+                        for i in 0..k {
+                            let c_row = &c0[i * k..(i + 1) * k];
+                            let mut acc_w = T::zero();
+                            for j in 0..k {
+                                acc_w += c_row[j] * ws.w[j];
+                            }
+                            ws.w_next[i] = acc_w;
+                        }
+                        std::mem::swap(&mut ws.w, &mut ws.w_next);
+                    }
+                }
+            }
+        }
+
+        // P_0(λ) = exp(Q_0(λ)) mod λ^{pairs+1}.
+        ws.p_prev1[0] = T::one();
+        for j in 1..=pairs {
+            let mut s = T::zero();
+            for t in 1..=j {
+                s += ws.h0[t] * ws.p_prev1[j - t];
+            }
+            ws.p_prev1[j] = s.scale_f64(inv_k[j]);
+        }
+        acc[0] += ws.p_prev1[pairs].scale_f64(weight);
+
+        // Hermite recurrence mod λ^{pairs+1}:
+        // unnormalized: P_n = α P_{n-1} + (n - 1) β P_{n-2}
+        // normalized:   P̃_n = (α P̃_{n-1} + sqrt(n - 1) β P̃_{n-2}) / sqrt(n)
+        if HAS_LOOPS {
+            if cutoff == 0 {
+                return;
+            }
+            if cutoff == 1 {
+                let mut val = T::zero();
+                for t in 0..=pairs {
+                    val += ws.alpha[t] * ws.p_prev1[pairs - t];
+                }
+                acc[1] += val.scale_f64(weight);
+            } else {
+                for j in 0..=pairs {
+                    let mut s = T::zero();
+                    for t in 0..=j {
+                        s += ws.alpha[t] * ws.p_prev1[j - t];
+                    }
+                    ws.p_curr[j] = s;
+                }
+                acc[1] += ws.p_curr[pairs].scale_f64(weight);
+                std::mem::swap(&mut ws.p_prev2, &mut ws.p_prev1);
+                std::mem::swap(&mut ws.p_prev1, &mut ws.p_curr);
+
+                for (n, acc_n) in acc.iter_mut().enumerate().take(cutoff + 1).skip(2) {
+                    let b_scale = if NORMALIZED {
+                        sqrt_nm1[n]
+                    } else {
+                        (n - 1) as f64
+                    };
+                    let out_scale = if NORMALIZED { inv_sqrt_n[n] } else { 1.0 };
+                    if n == cutoff {
+                        let mut sa = T::zero();
+                        let mut sb = T::zero();
+                        for t in 0..=pairs {
+                            let j = pairs - t;
+                            sa += ws.alpha[t] * ws.p_prev1[j];
+                            sb += ws.beta[t] * ws.p_prev2[j];
+                        }
+                        *acc_n += (sa + sb.scale_f64(b_scale)).scale_f64(out_scale * weight);
+                    } else {
+                        for j in 0..=pairs {
+                            let mut sa = T::zero();
+                            let mut sb = T::zero();
+                            for t in 0..=j {
+                                let idx = j - t;
+                                sa += ws.alpha[t] * ws.p_prev1[idx];
+                                sb += ws.beta[t] * ws.p_prev2[idx];
+                            }
+                            let combined = sa + sb.scale_f64(b_scale);
+                            ws.p_curr[j] = if NORMALIZED {
+                                combined.scale_f64(out_scale)
+                            } else {
+                                combined
+                            };
+                        }
+                        *acc_n += ws.p_curr[pairs].scale_f64(weight);
+                        std::mem::swap(&mut ws.p_prev2, &mut ws.p_prev1);
+                        std::mem::swap(&mut ws.p_prev1, &mut ws.p_curr);
+                    }
+                }
+            }
+        } else {
+            // α(λ) == 0: odd outcomes are 0, even outcomes step by 2.
+            let mut n = 2usize;
+            while n <= cutoff {
+                let factor = if NORMALIZED {
+                    sqrt_nm1[n] * inv_sqrt_n[n]
+                } else {
+                    (n - 1) as f64
+                };
+                if n + 2 > cutoff {
+                    let mut sb = T::zero();
+                    for t in 0..=pairs {
+                        sb += ws.beta[t] * ws.p_prev1[pairs - t];
+                    }
+                    acc[n] += sb.scale_f64(factor * weight);
+                } else {
+                    for j in 0..=pairs {
+                        let mut sb = T::zero();
+                        for t in 0..=j {
+                            sb += ws.beta[t] * ws.p_prev1[j - t];
+                        }
+                        ws.p_curr[j] = sb.scale_f64(factor);
+                    }
+                    acc[n] += ws.p_curr[pairs].scale_f64(weight);
+                    std::mem::swap(&mut ws.p_prev1, &mut ws.p_curr);
+                }
+                n += 2;
+            }
+        }
+    };
+
+    if allow_parallel && half_grid >= BATCH_PAR_MIN_GRID && batch_cost >= BATCH_PAR_MIN_WORK {
+        (0..half_grid)
+            .into_par_iter()
+            .with_min_len(32)
+            .fold(
+                || {
+                    (
+                        GlynnBatchWorkspace::<T>::new::<HAS_LOOPS>(
+                            k,
+                            pairs,
+                            max_pow,
+                            plan.cross_pairs.len(),
+                        ),
+                        vec![T::zero(); cutoff + 1],
+                    )
+                },
+                |(mut ws, mut acc), idx| {
+                    eval_point(idx, &mut ws, &mut acc);
+                    (ws, acc)
+                },
+            )
+            .map(|(_, acc)| acc)
+            .reduce(
+                || vec![T::zero(); cutoff + 1],
+                |mut a, b| {
+                    for (ai, bi) in a.iter_mut().zip(b) {
+                        *ai += bi;
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut ws =
+            GlynnBatchWorkspace::<T>::new::<HAS_LOOPS>(k, pairs, max_pow, plan.cross_pairs.len());
+        let mut acc = vec![T::zero(); cutoff + 1];
+        for idx in 0..half_grid {
+            eval_point(idx, &mut ws, &mut acc);
+        }
+        acc
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2213,5 +3054,238 @@ mod tests {
         assert!(loop_hafnian(&asym, &d, 2).is_err());
         assert!(hafnian_repeated(&asym, &[1, 1]).is_err());
         assert!(loop_hafnian_repeated(&asym, &d, &[1, 1]).is_err());
+        assert!(loop_hafnian_batch(&asym, &d, &[1], 3).is_err());
+    }
+
+    #[test]
+    fn loop_hafnian_batch_matches_repeated_all_cases() {
+        let mut rng = StdRng::seed_from_u64(2026);
+        for real in [true, false] {
+            for zero_diag in [false, true] {
+                // Empty fixed modes (m = 1).
+                let (b1, d1_raw) = random_sym(&mut rng, 1, real);
+                let d1 = if zero_diag {
+                    vec![c(0.0, 0.0); 1]
+                } else {
+                    d1_raw
+                };
+                for cutoff in [0, 1, 2, 7] {
+                    let got = loop_hafnian_batch(&b1, &d1, &[], cutoff).unwrap();
+                    assert_eq!(got.len(), cutoff + 1);
+                    for (nk, &val) in got.iter().enumerate() {
+                        let want = loop_hafnian_repeated(&b1, &d1, &[nk]).unwrap();
+                        let tol = 1e-9 * want.norm().max(1.0);
+                        assert!(
+                            (val - want).norm() < tol,
+                            "m=1 real={real} zero_diag={zero_diag} nk={nk}: got {val}, want {want}"
+                        );
+                    }
+                }
+
+                // Multi-mode cases (m = 4, fixed modes 0..3, batched mode 3).
+                let (b, d_raw) = random_sym(&mut rng, 4, real);
+                let d = if zero_diag {
+                    vec![c(0.0, 0.0); 4]
+                } else {
+                    d_raw
+                };
+                let fixed_cases: Vec<Vec<usize>> = vec![
+                    vec![0, 0, 0], // all-zero fixed modes
+                    vec![1, 0, 0], // odd r_fix = 1
+                    vec![2, 0, 0], // even r_fix = 2 (self-pair)
+                    vec![1, 1, 0], // even r_fix = 2 (cross-pair)
+                    vec![3, 0, 0], // odd r_fix = 3 (self + dummy)
+                    vec![1, 1, 1], // odd r_fix = 3 (cross + dummy)
+                    vec![4, 0, 0], // even r_fix = 4, odd total_grid = 3 (tests center-point skip)
+                    vec![2, 2, 0], // even r_fix = 4 (two self-pairs)
+                    vec![3, 2, 0], // odd r_fix = 5
+                    vec![2, 1, 1], // even r_fix = 4 (self + cross)
+                    vec![3, 1, 1], // odd r_fix = 5 (self + cross + dummy)
+                    vec![4, 2, 0], // even r_fix = 6
+                    vec![2, 1, 2], // odd r_fix = 5
+                ];
+
+                for fixed in &fixed_cases {
+                    let r_fix: usize = fixed.iter().sum();
+                    let active_fix: Vec<usize> = (0..3).filter(|&i| fixed[i] > 0).collect();
+                    let plan = if r_fix > 0 {
+                        Some(build_glynn_plan(
+                            &active_fix,
+                            fixed,
+                            !r_fix.is_multiple_of(2),
+                        ))
+                    } else {
+                        None
+                    };
+                    for cutoff in [0, 1, 2, 6] {
+                        let got = loop_hafnian_batch(&b, &d, fixed, cutoff).unwrap();
+                        assert_eq!(got.len(), cutoff + 1);
+
+                        // Also test compressed_glynn_batch directly whenever r_fix > 0.
+                        let direct = plan.as_ref().map(|p| {
+                            compressed_glynn_batch::<C64, true, false>(
+                                &b,
+                                &d,
+                                4,
+                                &active_fix,
+                                p,
+                                r_fix,
+                                cutoff,
+                                0,
+                                false,
+                            )
+                        });
+
+                        let mut rep = fixed.clone();
+                        rep.push(0);
+                        for nk in 0..=cutoff {
+                            rep[3] = nk;
+                            let want = loop_hafnian_repeated(&b, &d, &rep).unwrap();
+                            let tol = 1e-8 * want.norm().max(1.0);
+                            assert!(
+                                (got[nk] - want).norm() < tol,
+                                "batch real={real} zero_diag={zero_diag} fixed={fixed:?} cutoff={cutoff} nk={nk}: got {}, want {want}",
+                                got[nk]
+                            );
+                            if let Some(ref dir) = direct {
+                                assert!(
+                                    (dir[nk] - want).norm() < tol,
+                                    "direct glynn_batch real={real} zero_diag={zero_diag} fixed={fixed:?} cutoff={cutoff} nk={nk}: got {}, want {want}",
+                                    dir[nk]
+                                );
+                            }
+                            if zero_diag && !(r_fix + nk).is_multiple_of(2) {
+                                assert_eq!(
+                                    got[nk],
+                                    c(0.0, 0.0),
+                                    "expected exact 0 for zero_diag odd total: fixed={fixed:?} nk={nk}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop_hafnian_batch_parallel_grid_matches_block_product() {
+        // 9 decoupled 1-mode blocks (repeat 2 each) plus 1 coupled 2-mode block
+        // (mode 9 with repeat 2, batched mode 10): total_grid = 2^10 = 1024,
+        // half_grid = 512, which exercises the parallel fold/reduce path.
+        let mut rng = StdRng::seed_from_u64(31415);
+        let m = 11;
+        let mut b = vec![c(0.0, 0.0); m * m];
+        let mut d = vec![c(0.0, 0.0); m];
+        let mut prod_indep = c(1.0, 0.0);
+        for i in 0..9 {
+            let bii = c(rng.random_range(-0.6..0.6), rng.random_range(-0.6..0.6));
+            let di = c(rng.random_range(-0.6..0.6), rng.random_range(-0.6..0.6));
+            b[i * m + i] = bii;
+            d[i] = di;
+            prod_indep *= bii + di * di;
+        }
+        let (b2, d2) = random_sym(&mut rng, 2, false);
+        for r in 0..2 {
+            d[9 + r] = d2[r];
+            for col in 0..2 {
+                b[(9 + r) * m + (9 + col)] = b2[r * 2 + col];
+            }
+        }
+        let fixed = vec![2usize; 10];
+        let cutoff = 5;
+        let got = loop_hafnian_batch(&b, &d, &fixed, cutoff).unwrap();
+        let small = loop_hafnian_batch(&b2, &d2, &[2], cutoff).unwrap();
+        for nk in 0..=cutoff {
+            let want = prod_indep * small[nk];
+            let tol = 1e-8 * want.norm().max(1.0);
+            assert!(
+                (got[nk] - want).norm() < tol,
+                "parallel batch nk={nk}: got {}, want {want}",
+                got[nk]
+            );
+        }
+    }
+
+    #[test]
+    fn loop_hafnian_batch_schur_fallback_matches_repeated() {
+        // 12 unrepeated fixed modes with cutoff = 1 selects the Schur fallback.
+        let fixed = vec![1usize; 12];
+        let active_fix: Vec<usize> = (0..12).collect();
+        let plan = build_glynn_plan(&active_fix, &fixed, false);
+        let (use_batch, _) = should_use_glynn_batch(&plan, active_fix.len(), 12, 1, false);
+        assert!(
+            !use_batch,
+            "expected Schur fallback for fixed=[1;12], cutoff=1"
+        );
+
+        let mut rng = StdRng::seed_from_u64(777);
+        let (b, d) = random_sym(&mut rng, 13, false);
+        let got = loop_hafnian_batch(&b, &d, &fixed, 1).unwrap();
+        let got_norm = loop_hafnian_batch_normalized_unchecked(&b, &d, &fixed, 1, false);
+        for nk in 0..=1 {
+            let mut rep = fixed.clone();
+            rep.push(nk);
+            let want = loop_hafnian_repeated(&b, &d, &rep).unwrap();
+            let tol = 1e-8 * want.norm().max(1.0);
+            assert!((got[nk] - want).norm() < tol);
+            assert!((got_norm[nk] - want).norm() < tol);
+        }
+    }
+
+    #[test]
+    fn loop_hafnian_batch_normalized_matches_and_avoids_high_cutoff_overflow() {
+        let mut rng = StdRng::seed_from_u64(4242);
+        let (b, d) = random_sym(&mut rng, 3, false);
+        for fixed in [vec![0, 0], vec![2, 0], vec![2, 1]] {
+            let raw = loop_hafnian_batch(&b, &d, &fixed, 8).unwrap();
+            let norm = loop_hafnian_batch_normalized_unchecked(&b, &d, &fixed, 8, false);
+            let mut sqrt_fact = 1.0f64;
+            for nk in 0..=8 {
+                if nk >= 1 {
+                    sqrt_fact *= (nk as f64).sqrt();
+                }
+                let want = raw[nk] / sqrt_fact;
+                let tol = 1e-10 * want.norm().max(1.0);
+                assert!(
+                    (norm[nk] - want).norm() < tol,
+                    "normalized mismatch fixed={fixed:?} nk={nk}: got {}, want {want}",
+                    norm[nk]
+                );
+            }
+        }
+
+        // High squeezing B_ll = 0.9 with cutoff = 350 overflows raw P_n (~sqrt(350!)),
+        // while the normalized recurrence stays finite for both 1-mode and batched paths.
+        let b_sq = vec![c(0.9, 0.0), c(0.15, 0.05), c(0.15, 0.05), c(0.9, 0.0)];
+        let d_sq = vec![c(0.3, -0.1), c(0.2, 0.25)];
+        let one_mode = hermite_1mode_normalized(c(0.9, 0.0), c(0.2, 0.25), 350);
+        assert!(
+            one_mode
+                .iter()
+                .all(|z| z.re.is_finite() && z.im.is_finite())
+        );
+        let batched = loop_hafnian_batch_normalized_unchecked(&b_sq, &d_sq, &[2], 350, false);
+        assert!(batched.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    }
+
+    #[test]
+    fn loop_hafnian_batch_validation_errors() {
+        let m2 = vec![c(0.0, 0.0); 4];
+        let d2 = vec![c(0.0, 0.0); 2];
+        // Wrong matrix length for fixed_repeats len 2 (expects 3×3 = 9).
+        assert!(loop_hafnian_batch(&m2, &d2, &[1, 1], 3).is_err());
+        // Wrong diag length.
+        assert!(loop_hafnian_batch(&m2, &[c(0.0, 0.0)], &[1], 3).is_err());
+        // Excessively large cutoff and fixed repeat sum.
+        assert!(loop_hafnian_batch(&m2, &d2, &[1], usize::MAX).is_err());
+        assert!(loop_hafnian_batch(&m2, &d2, &[1], MAX_BATCH_PHOTONS + 1).is_err());
+        assert!(loop_hafnian_batch(&m2, &d2, &[MAX_BATCH_PHOTONS + 1], 2).is_err());
+        // Non-finite diagonal and loop weights.
+        let mut bad_m = m2.clone();
+        bad_m[0] = c(f64::NAN, 0.0);
+        assert!(loop_hafnian_batch(&bad_m, &d2, &[1], 2).is_err());
+        let bad_d = vec![c(f64::INFINITY, 0.0), c(0.0, 0.0)];
+        assert!(loop_hafnian_batch(&m2, &bad_d, &[1], 2).is_err());
     }
 }

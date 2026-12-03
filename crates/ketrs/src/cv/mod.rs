@@ -52,7 +52,9 @@ pub use gaussian::GaussianState;
 pub use gbs_sampler::{sample_gbs_pnr, sample_gbs_threshold};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuFockState, permanent_gpu};
-pub use hafnian::{hafnian, hafnian_repeated, loop_hafnian, loop_hafnian_repeated, torontonian};
+pub use hafnian::{
+    hafnian, hafnian_repeated, loop_hafnian, loop_hafnian_batch, loop_hafnian_repeated, torontonian,
+};
 pub use hybrid::{HybridCircuit, HybridOp, HybridState};
 pub use mixture::{GaussianMixture, MixtureOptions};
 pub use mps::{BosonicMps, BosonicMpsOptions};

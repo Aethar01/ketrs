@@ -107,7 +107,7 @@ pnr_shots = ketrs.sample_gbs_pnr(st, shots=1000, seed=7)
 thresh_shots = ketrs.sample_gbs_threshold(st, shots=1000, seed=7)
 ```
 
-Direct combinatorial matrix functions are also exported: `hafnian`, `loop_hafnian`, `hafnian_repeated`, `torontonian`, `permanent`, and (with GPU support) `permanent_gpu`.
+Direct combinatorial matrix functions are also exported: `hafnian`, `loop_hafnian`, `hafnian_repeated`, `loop_hafnian_batch`, `torontonian`, `permanent`, and (with GPU support) `permanent_gpu`.
 
 ---
 

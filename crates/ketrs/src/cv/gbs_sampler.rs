@@ -14,7 +14,8 @@
 
 use super::gaussian::GaussianState;
 use super::hafnian::{
-    extend_cholesky_real_displaced, loop_hafnian_repeated, threshold_from_partial_cholesky,
+    extend_cholesky_real_displaced, hermite_1mode_normalized,
+    loop_hafnian_batch_normalized_unchecked, threshold_from_partial_cholesky,
 };
 use crate::error::Error;
 use faer::{Mat, Side};
@@ -150,8 +151,6 @@ struct PnrStepData {
     q_inv: Vec<C64>,
     /// Pure symmetric `(k+1) × (k+1)` matrix `B^{(k)}` (bottom-right block of `A^{(k)}`).
     b_mat: Vec<C64>,
-    /// Mean photon variance proxy of mode `k` in `V^{(k)}` for adaptive stopping.
-    var_k: f64,
 }
 
 /// Draw `shots` exact photon-number-resolving (PNR) GBS samples (`Vec<usize>`
@@ -226,11 +225,10 @@ pub fn sample_gbs_pnr<R: Rng + ?Sized>(
         steps.push(build_pnr_step(&t_cov, m, k)?);
     }
 
-    // Precompute 1 / n! up to cutoff.
-    let mut inv_fact = vec![1.0f64; cutoff + 1];
-    for n in 1..=cutoff {
-        inv_fact[n] = inv_fact[n - 1] / (n as f64);
-    }
+    // Keep inner batched loop hafnian eligible for work-stealing: small steps
+    // stay sequential via `BATCH_PAR_MIN_WORK`, while rare heavy-tail outlier
+    // shots can spread their large Glynn grid across idle worker cores.
+    let inner_parallel = true;
 
     let draw_one = |local_rng: &mut StdRng| -> Result<Vec<usize>, Error> {
         // Step 0: draw pure displacement μ_shot = μ + L_W z_w (if mixed).
@@ -271,10 +269,14 @@ pub fn sample_gbs_pnr<R: Rng + ?Sized>(
             }
         }
 
-        // Step 2: sample n_0, ..., n_{m-1} sequentially!
+        // Step 2: sample n_0, ..., n_{m-1} sequentially.
         let mut sampled = vec![0usize; m];
         let mut n_prev = 0usize;
         let mut probs = Vec::with_capacity(cutoff + 1);
+        let mut active = Vec::with_capacity(m);
+        let mut b_sub = Vec::with_capacity(m * m);
+        let mut g_sub = Vec::with_capacity(m);
+        let mut fixed_rep = Vec::with_capacity(m);
 
         for k in 0..m {
             let sd = &steps[k];
@@ -326,57 +328,54 @@ pub fn sample_gbs_pnr<R: Rng + ?Sized>(
             let mut sum_w = 0.0f64;
 
             if n_prev == 0 {
-                // Fast path: 1-mode Hermite recurrence in O(cutoff) (~50 ns)!
-                let b_kk = sd.b_mat[k * a_modes + k];
-                let g_k = gamma1[k];
-                let mut h_prev2 = C64::new(0.0, 0.0);
-                let mut h_prev1 = C64::new(1.0, 0.0);
-                probs.push(1.0);
-                sum_w += 1.0;
-                for (nk, &inv_f) in inv_fact.iter().enumerate().skip(1) {
-                    let h = if nk == 1 {
-                        g_k
-                    } else {
-                        g_k * h_prev1 + b_kk * (((nk - 1) as f64) * h_prev2)
-                    };
-                    h_prev2 = h_prev1;
-                    h_prev1 = h;
-                    let w = h.norm_sqr() * inv_f;
+                // Fast path: normalized 1-mode Hermite recurrence in O(cutoff).
+                let hs = hermite_1mode_normalized(sd.b_mat[k * a_modes + k], gamma1[k], cutoff);
+                for h in hs {
+                    let w = h.norm_sqr();
                     probs.push(w);
                     sum_w += w;
                 }
             } else {
-                // General active-mode loop hafnian over modes {j < k : sampled[j] > 0} ∪ {k}.
-                let mut active: Vec<usize> = (0..k).filter(|&j| sampled[j] > 0).collect();
+                // Batched active-mode normalized loop hafnian over
+                // {j < k : sampled[j] > 0} ∪ {k} for all nk = 0..=cutoff.
+                active.clear();
+                fixed_rep.clear();
+                for (j, &cnt) in sampled[..k].iter().enumerate() {
+                    if cnt > 0 {
+                        active.push(j);
+                        fixed_rep.push(cnt);
+                    }
+                }
                 active.push(k);
                 let ka = active.len();
-                let mut b_sub = vec![C64::new(0.0, 0.0); ka * ka];
-                let mut g_sub = vec![C64::new(0.0, 0.0); ka];
-                for (ri, &mr) in active.iter().enumerate() {
-                    g_sub[ri] = gamma1[mr];
-                    for (ci, &mc) in active.iter().enumerate() {
-                        b_sub[ri * ka + ci] = sd.b_mat[mr * a_modes + mc];
+                b_sub.clear();
+                g_sub.clear();
+                for &mr in &active {
+                    g_sub.push(gamma1[mr]);
+                    let row = mr * a_modes;
+                    for &mc in &active {
+                        b_sub.push(sd.b_mat[row + mc]);
                     }
                 }
-                let mut rep: Vec<usize> = active.iter().map(|&j| sampled[j]).collect();
-                // Estimate mode k conditional mean photons for safe adaptive stopping.
-                let mu_sq = mu_k[k] * mu_k[k] + mu_k[a_modes + k] * mu_k[a_modes + k];
-                let est_nk = (0.25 * (sd.var_k + mu_sq - 2.0)).max(0.0);
-                let min_stop = ((2.0 * est_nk + 6.0).ceil() as usize).min(cutoff);
-
-                for nk in 0..=cutoff {
-                    rep[ka - 1] = nk;
-                    let h = loop_hafnian_repeated(&b_sub, &g_sub, &rep)?;
-                    let w = h.norm_sqr() * inv_fact[nk];
+                debug_assert_eq!(b_sub.len(), ka * ka);
+                let hs = loop_hafnian_batch_normalized_unchecked(
+                    &b_sub,
+                    &g_sub,
+                    &fixed_rep,
+                    cutoff,
+                    inner_parallel,
+                );
+                for h in hs {
+                    let w = h.norm_sqr();
                     probs.push(w);
                     sum_w += w;
-                    if nk >= min_stop && nk >= 2 && sum_w > 0.0 {
-                        let tail = probs[nk].max(probs[nk - 1]);
-                        if tail < 1e-10 * sum_w {
-                            break;
-                        }
-                    }
                 }
+            }
+
+            if !sum_w.is_finite() || sum_w <= 0.0 {
+                return Err(Error::NotConverged(format!(
+                    "GBS PNR conditional distribution at mode {k} has invalid total weight {sum_w}"
+                )));
             }
 
             let u = local_rng.random::<f64>() * sum_w;
@@ -473,8 +472,6 @@ fn build_pnr_step(t_cov: &[f64], m: usize, k: usize) -> Result<PnrStepData, Erro
         (v, gain)
     };
 
-    let var_k = v_cond[k * a_dim + k] + v_cond[(a_modes + k) * a_dim + (a_modes + k)];
-
     // Build σ_Q = T V_cond T† + 0.5 I, invert via Hermitian Cholesky, extract B^{(k)}.
     let mut sigma_q = vec![C64::new(0.0, 0.0); a_dim * a_dim];
     for i in 0..a_modes {
@@ -522,7 +519,6 @@ fn build_pnr_step(t_cov: &[f64], m: usize, k: usize) -> Result<PnrStepData, Erro
         n_c,
         q_inv,
         b_mat,
-        var_k,
     })
 }
 
