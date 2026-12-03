@@ -154,8 +154,8 @@ pub(crate) fn amp_kraus_diags(cutoff: usize, g: f64) -> Vec<Vec<f64>> {
     ops
 }
 
-/// Apply a pure-loss Kraus operator `K_l` (shift-down by `l` on `mode`) to a
-/// Fock statevector slice of length `cutoff^m`.
+/// Apply a scaled pure-loss Kraus operator `scale · K_l` (shift-down by `l` on
+/// `mode`) to a Fock statevector slice of length `cutoff^m` in a single pass.
 pub(crate) fn apply_loss_kraus_vec(
     src: &[C64],
     dst: &mut [C64],
@@ -163,27 +163,37 @@ pub(crate) fn apply_loss_kraus_vec(
     stride: usize,
     l: usize,
     diag: &[f64],
+    scale: f64,
 ) {
+    let zero = C64::new(0.0, 0.0);
     let block = stride * cutoff;
     let n_outer = src.len() / block;
-    dst.fill(C64::new(0.0, 0.0));
     for outer in 0..n_outer {
         let base = outer * block;
         for (n, &w) in diag.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            let src_off = base + (n + l) * stride;
+            let sw = w * scale;
             let dst_off = base + n * stride;
-            for inner in 0..stride {
-                dst[dst_off + inner] = src[src_off + inner] * w;
+            if sw == 0.0 {
+                dst[dst_off..dst_off + stride].fill(zero);
+            } else {
+                let src_off = base + (n + l) * stride;
+                let s_slice = &src[src_off..src_off + stride];
+                let d_slice = &mut dst[dst_off..dst_off + stride];
+                for (y, &x) in d_slice.iter_mut().zip(s_slice) {
+                    *y = x * sw;
+                }
             }
+        }
+        // Top `l` levels (`cutoff - l .. cutoff`) are always zero after shift-down.
+        if l > 0 {
+            let zero_start = base + (cutoff - l) * stride;
+            dst[zero_start..base + block].fill(zero);
         }
     }
 }
 
-/// Apply an amplifier Kraus operator `A_l` (shift-up by `l` on `mode`) to a
-/// Fock statevector slice of length `cutoff^m`.
+/// Apply a scaled amplifier Kraus operator `scale · A_l` (shift-up by `l` on
+/// `mode`) to a Fock statevector slice of length `cutoff^m` in a single pass.
 pub(crate) fn apply_amp_kraus_vec(
     src: &[C64],
     dst: &mut [C64],
@@ -191,20 +201,29 @@ pub(crate) fn apply_amp_kraus_vec(
     stride: usize,
     l: usize,
     diag: &[f64],
+    scale: f64,
 ) {
+    let zero = C64::new(0.0, 0.0);
     let block = stride * cutoff;
     let n_outer = src.len() / block;
-    dst.fill(C64::new(0.0, 0.0));
     for outer in 0..n_outer {
         let base = outer * block;
+        // Bottom `l` levels (`0 .. l`) are always zero after shift-up.
+        if l > 0 {
+            dst[base..base + l * stride].fill(zero);
+        }
         for (n, &w) in diag.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            let src_off = base + n * stride;
+            let sw = w * scale;
             let dst_off = base + (n + l) * stride;
-            for inner in 0..stride {
-                dst[dst_off + inner] = src[src_off + inner] * w;
+            if sw == 0.0 {
+                dst[dst_off..dst_off + stride].fill(zero);
+            } else {
+                let src_off = base + n * stride;
+                let s_slice = &src[src_off..src_off + stride];
+                let d_slice = &mut dst[dst_off..dst_off + stride];
+                for (y, &x) in d_slice.iter_mut().zip(s_slice) {
+                    *y = x * sw;
+                }
             }
         }
     }
