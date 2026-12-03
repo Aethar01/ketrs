@@ -52,6 +52,8 @@
 
 ::: ketrs.hafnian_repeated
 
+::: ketrs.loop_hafnian_batch
+
 ::: ketrs.torontonian
 
 ::: ketrs.permanent

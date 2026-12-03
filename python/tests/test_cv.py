@@ -93,6 +93,46 @@ def test_hafnian_and_torontonian_identities():
         ketrs.loop_hafnian(exp_m, exp_d), rel=1e-9
     )
 
+    # Batched loop hafnian matches repeated for all nk = 0..=cutoff (explicit & default diag)
+    batch = ketrs.loop_hafnian_batch(m, [2, 1], 5, diag=d)
+    assert batch.shape == (6,)
+    assert batch.dtype == np.complex128
+    for nk in range(6):
+        want = ketrs.hafnian_repeated(m, [2, 1, nk], loop=True, diag=d)
+        assert batch[nk] == pytest.approx(want, rel=1e-9, abs=1e-9)
+
+    batch_default = ketrs.loop_hafnian_batch(m, [2, 1], 4)
+    assert batch_default.shape == (5,)
+    for nk in range(5):
+        want = ketrs.hafnian_repeated(m, [2, 1, nk], loop=True)
+        assert batch_default[nk] == pytest.approx(want, rel=1e-9, abs=1e-9)
+
+    # m = 1 (empty fixed_repeats) and cutoff = 0
+    m1 = np.array([[0.4 + 0.2j]], dtype=np.complex128)
+    d1 = np.array([0.3 - 0.1j], dtype=np.complex128)
+    b1 = ketrs.loop_hafnian_batch(m1, [], 4, diag=d1)
+    assert b1.shape == (5,)
+    for nk in range(5):
+        assert b1[nk] == pytest.approx(
+            ketrs.hafnian_repeated(m1, [nk], loop=True, diag=d1), rel=1e-9, abs=1e-9
+        )
+    b0 = ketrs.loop_hafnian_batch(m, [2, 1], 0, diag=d)
+    assert b0.shape == (1,)
+    assert b0[0] == pytest.approx(
+        ketrs.hafnian_repeated(m, [2, 1, 0], loop=True, diag=d), rel=1e-9, abs=1e-9
+    )
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        ketrs.loop_hafnian_batch(np.empty((0, 0), dtype=np.complex128), [], 2)
+    with pytest.raises(ValueError):
+        ketrs.loop_hafnian_batch(m, [2, 1, 0], 2, diag=d)
+    with pytest.raises(ValueError):
+        ketrs.loop_hafnian_batch(m, [2, 1], 2, diag=d[:2])
+    asym = np.array([[0.0, 1.0], [2.0, 0.0]], dtype=np.complex128)
+    with pytest.raises(ValueError):
+        ketrs.loop_hafnian_batch(asym, [1], 2)
+
     # Torontonian on 1-mode thermal state: O = (nbar / (nbar + 1)) I_2 -> tor(O) = nbar
     nbar = 1.7
     o = (nbar / (nbar + 1.0)) * np.eye(2)

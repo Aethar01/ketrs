@@ -9,6 +9,7 @@ use ketrs::cv::{
     Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate, ModeOp, ModeState, PlanOptions,
     TwoModeGate, WindowSampler, boson_sample as rust_boson_sample, hafnian as rust_hafnian,
     hafnian_repeated as rust_hafnian_repeated, loop_hafnian as rust_loop_hafnian,
+    loop_hafnian_batch as rust_loop_hafnian_batch,
     loop_hafnian_repeated as rust_loop_hafnian_repeated, permanent as rust_permanent,
     plan_circuit as rust_plan_circuit, sample_gbs_pnr as rust_sample_gbs_pnr,
     sample_gbs_threshold as rust_sample_gbs_threshold, torontonian as rust_torontonian,
@@ -1176,6 +1177,45 @@ fn hafnian_repeated(
         py.detach(|| rust_hafnian_repeated(&a, &repeats))
             .map_err(to_py_err)
     }
+}
+
+/// Batched loop hafnian for repeat counts `0..=cutoff` on the last mode.
+///
+/// `matrix` is an `m × m` (`m >= 1`) symmetric matrix, `fixed_repeats` gives
+/// the repeat counts for modes `0..m - 1`, and `diag` specifies loop weights
+/// (defaulting to the diagonal of `matrix`). Returns a 1-D `complex128` array
+/// of shape `(cutoff + 1,)` where `out[nk] == hafnian_repeated(matrix,
+/// [*fixed_repeats, nk], loop=True, diag=diag)`.
+#[pyfunction]
+#[pyo3(signature = (matrix, fixed_repeats, cutoff, diag=None))]
+fn loop_hafnian_batch<'py>(
+    py: Python<'py>,
+    matrix: Matrix2C<'_>,
+    fixed_repeats: Vec<usize>,
+    cutoff: usize,
+    diag: Option<Vec1C<'_>>,
+) -> PyResult<Bound<'py, PyArray1<C64>>> {
+    let (a, m) = matrix.to_square_vec()?;
+    if m == 0 {
+        return Err(PyValueError::new_err(
+            "loop_hafnian_batch requires at least a 1×1 matrix, got 0×0",
+        ));
+    }
+    if fixed_repeats.len() + 1 != m {
+        return Err(PyValueError::new_err(format!(
+            "matrix is {m}×{m}, expected {} fixed repeat counts (m - 1), got {}",
+            m - 1,
+            fixed_repeats.len()
+        )));
+    }
+    let d = match diag {
+        Some(v) => v.to_vec(),
+        None => (0..m).map(|i| a[i * m + i]).collect(),
+    };
+    let out = py
+        .detach(|| rust_loop_hafnian_batch(&a, &d, &fixed_repeats, cutoff))
+        .map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, out))
 }
 
 /// Torontonian of a `2m × 2m` matrix `O` in `xxpp` ordering.
@@ -3721,6 +3761,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hafnian, m)?)?;
     m.add_function(wrap_pyfunction!(loop_hafnian, m)?)?;
     m.add_function(wrap_pyfunction!(hafnian_repeated, m)?)?;
+    m.add_function(wrap_pyfunction!(loop_hafnian_batch, m)?)?;
     m.add_function(wrap_pyfunction!(torontonian, m)?)?;
     m.add_function(wrap_pyfunction!(permanent, m)?)?;
     m.add_function(wrap_pyfunction!(boson_sample, m)?)?;
