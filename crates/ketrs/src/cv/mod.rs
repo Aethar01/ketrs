@@ -43,7 +43,7 @@ mod state;
 mod window;
 
 pub use arg::{Arg, Measured};
-pub use boson_sampling::{boson_sample, permanent};
+pub use boson_sampling::{BosonSampleOptions, BosonSampler, boson_sample, permanent};
 pub use circuit::{Measurement, ModeCircuit, ModeOp};
 pub use fixed_n::FixedNFockState;
 pub use fock::{FockDensityMatrix, FockState};

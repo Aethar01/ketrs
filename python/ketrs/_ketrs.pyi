@@ -1877,13 +1877,44 @@ def permanent(matrix: ComplexMatrix) -> complex:
     """Compute the exact permanent of a square matrix via Glynn's Gray-code formula."""
     ...
 
+class BosonSampler:
+    """Reusable boson sampler for unitary (`U†U = I`) and lossy sub-unitary (`U†U ≼ I`) matrices."""
+
+    def __init__(self, unitary: ComplexMatrix) -> None: ...
+    @property
+    def n_modes(self) -> int: ...
+    @property
+    def is_unitary(self) -> bool: ...
+    @property
+    def max_transmission(self) -> float: ...
+    def sample(
+        self,
+        input: Sequence[int],
+        shots: int,
+        seed: int | None = None,
+        *,
+        input_loss: float = 0.0,
+        detector_efficiency: float = 1.0,
+        distinguishable: bool = False,
+        min_photons: int | None = None,
+    ) -> NDArray[np.uintp]:
+        """Draw `shots` output occupation vectors of shape `(shots, n_modes)`."""
+        ...
+
+    def __repr__(self) -> str: ...
+
 def boson_sample(
     unitary: ComplexMatrix,
     input: Sequence[int],
     shots: int,
     seed: int | None = None,
+    *,
+    input_loss: float = 0.0,
+    detector_efficiency: float = 1.0,
+    distinguishable: bool = False,
+    min_photons: int | None = None,
 ) -> NDArray[np.uintp]:
-    """Draw exact boson samples via Clifford & Clifford (2018 / 2020)."""
+    """Draw exact boson samples via Clifford & Clifford (2018 / 2020 Algorithm B)."""
     ...
 
 def sample_gbs_pnr(

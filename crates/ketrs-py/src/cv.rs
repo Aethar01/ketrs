@@ -4,10 +4,10 @@
 use super::{PyParameter, rng_from_seed, to_py_err};
 use ketrs::Complex64 as C64;
 use ketrs::cv::{
-    Arg, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel, CvPlan, FixedNFockState,
-    FockDensityMatrix, FockState, GaussianMixture, GaussianState, HybridCircuit, HybridState,
-    Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate, ModeOp, ModeState, PlanOptions,
-    TwoModeGate, WindowSampler, boson_sample as rust_boson_sample, hafnian as rust_hafnian,
+    Arg, BosonSampleOptions, BosonSampler, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel,
+    CvPlan, FixedNFockState, FockDensityMatrix, FockState, GaussianMixture, GaussianState,
+    HybridCircuit, HybridState, Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate,
+    ModeOp, ModeState, PlanOptions, TwoModeGate, WindowSampler, hafnian as rust_hafnian,
     hafnian_repeated as rust_hafnian_repeated, loop_hafnian as rust_loop_hafnian,
     loop_hafnian_batch as rust_loop_hafnian_batch,
     loop_hafnian_repeated as rust_loop_hafnian_repeated, permanent as rust_permanent,
@@ -1940,16 +1940,102 @@ fn permanent(py: Python<'_>, matrix: Matrix2C<'_>) -> PyResult<C64> {
     py.detach(|| rust_permanent(&a, n)).map_err(to_py_err)
 }
 
-/// Exact boson sampling via Clifford & Clifford (2018 / 2020) with simultaneous
-/// Glynn Gray-code Laplace permanents. Returns shape `(shots, m)`.
+/// Reusable boson sampler that validates and preprocesses an `m × m` unitary
+/// or lossy sub-unitary (`U†U ≼ I`) linear-optical transfer matrix once across
+/// repeated sampling calls.
+#[pyclass(name = "BosonSampler", module = "ketrs", frozen)]
+pub(crate) struct PyBosonSampler {
+    inner: BosonSampler,
+}
+
+#[pymethods]
+impl PyBosonSampler {
+    #[new]
+    fn new(py: Python<'_>, unitary: Matrix2C<'_>) -> PyResult<Self> {
+        let (u, m) = unitary.to_square_vec()?;
+        let inner = py.detach(|| BosonSampler::new(&u, m)).map_err(to_py_err)?;
+        Ok(PyBosonSampler { inner })
+    }
+
+    #[getter]
+    fn n_modes(&self) -> usize {
+        self.inner.n_modes()
+    }
+
+    #[getter]
+    fn is_unitary(&self) -> bool {
+        self.inner.is_unitary()
+    }
+
+    #[getter]
+    fn max_transmission(&self) -> f64 {
+        self.inner.max_transmission()
+    }
+
+    /// Draw `shots` output occupation vectors of shape `(shots, n_modes)`.
+    #[pyo3(signature = (input, shots, seed=None, *, input_loss=0.0, detector_efficiency=1.0, distinguishable=false, min_photons=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        input: Vec<usize>,
+        shots: usize,
+        seed: Option<u64>,
+        input_loss: f64,
+        detector_efficiency: f64,
+        distinguishable: bool,
+        min_photons: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray2<usize>>> {
+        let m = self.inner.n_modes();
+        let opts = BosonSampleOptions {
+            input_loss,
+            detector_efficiency,
+            distinguishable,
+            min_photons,
+        };
+        let mut rng = rng_from_seed(seed);
+        let rows = py
+            .detach(|| {
+                self.inner
+                    .sample_with_options(&input, shots, &opts, &mut rng)
+            })
+            .map_err(to_py_err)?;
+        let mut flat = Vec::with_capacity(shots * m);
+        for row in rows {
+            flat.extend_from_slice(&row);
+        }
+        PyArray1::from_vec(py, flat).reshape([shots, m])
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BosonSampler(n_modes={}, is_unitary={}, max_transmission={:.4})",
+            self.inner.n_modes(),
+            self.inner.is_unitary(),
+            self.inner.max_transmission()
+        )
+    }
+}
+
+/// Exact boson sampling via Clifford & Clifford (2018 / 2020 Algorithm B) with
+/// repeated-multiplicity Glynn Gray-code Laplace permanents. Returns shape `(shots, m)`.
+///
+/// Accepts both unitary (`U†U = I`) and lossy sub-unitary (`U†U ≼ I`) transfer
+/// matrices, plus optional `input_loss`, `detector_efficiency`, `distinguishable`
+/// classical sampling, and `min_photons` postselection.
 #[pyfunction]
-#[pyo3(signature = (unitary, input, shots, seed=None))]
+#[pyo3(signature = (unitary, input, shots, seed=None, *, input_loss=0.0, detector_efficiency=1.0, distinguishable=false, min_photons=None))]
+#[allow(clippy::too_many_arguments)]
 fn boson_sample<'py>(
     py: Python<'py>,
     unitary: Matrix2C<'_>,
     input: Vec<usize>,
     shots: usize,
     seed: Option<u64>,
+    input_loss: f64,
+    detector_efficiency: f64,
+    distinguishable: bool,
+    min_photons: Option<usize>,
 ) -> PyResult<Bound<'py, PyArray2<usize>>> {
     let (u, m) = unitary.to_square_vec()?;
     if m != input.len() {
@@ -1958,9 +2044,18 @@ fn boson_sample<'py>(
             input.len()
         )));
     }
+    let opts = BosonSampleOptions {
+        input_loss,
+        detector_efficiency,
+        distinguishable,
+        min_photons,
+    };
     let mut rng = rng_from_seed(seed);
     let rows = py
-        .detach(|| rust_boson_sample(&u, &input, shots, &mut rng))
+        .detach(|| {
+            let sampler = BosonSampler::new(&u, m)?;
+            sampler.sample_with_options(&input, shots, &opts, &mut rng)
+        })
         .map_err(to_py_err)?;
     let mut flat = Vec::with_capacity(shots * m);
     for row in rows {
@@ -3752,6 +3847,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHybridCircuit>()?;
     m.add_class::<PyHybridState>()?;
     m.add_class::<PyWindowSampler>()?;
+    m.add_class::<PyBosonSampler>()?;
     #[cfg(feature = "gpu")]
     {
         m.add_class::<PyGpuFockState>()?;

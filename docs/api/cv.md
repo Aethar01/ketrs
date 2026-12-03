@@ -40,6 +40,8 @@
 
 ## Exact Samplers & Matrix Functions
 
+::: ketrs.BosonSampler
+
 ::: ketrs.boson_sample
 
 ::: ketrs.sample_gbs_pnr

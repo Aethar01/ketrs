@@ -10,6 +10,7 @@ array([0.5, 0. , 0. , 0.5])
 """
 
 from ketrs._ketrs import (
+    BosonSampler,
     BosonicMps,
     Channel,
     Charge,
@@ -57,6 +58,7 @@ from ketrs._ketrs import (
 )
 
 __all__ = [
+    "BosonSampler",
     "BosonicMps",
     "Channel",
     "Charge",
