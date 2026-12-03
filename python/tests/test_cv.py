@@ -521,3 +521,71 @@ def test_boson_sampler_lossy_distinguishable_and_postselection():
         lossy_sampler.sample([1, 1], 10, input_loss=1.0, min_photons=1)
     with pytest.raises(ValueError):
         lossy_sampler.sample([1, 1], 10, min_photons=3)
+
+
+def test_tbi_builders_pseudo_pnr_and_banded_gbs():
+    # Single-loop and multi-loop TBI builders + automatic causal scheduling
+    n_modes = 8
+    loops = [1, 2]
+    thetas = [0.65] * ((n_modes - 1) + (n_modes - 2))
+    circ = ketrs.time_bin_interferometer(
+        n_modes,
+        loops,
+        thetas,
+        loop_phases=[0.1, -0.2],
+        bs_loss=0.05,
+        input_loss=0.05,
+        detector_efficiency=0.95,
+        input_state=[1, 1, 0, 1, 0, 1, 0, 0],
+        measure="photons",
+    )
+    assert ketrs.WindowSampler.max_window_width(circ) == 4
+    win_shots = ketrs.WindowSampler.sample(circ, cutoff=5, shots=400, seed=13)
+    assert win_shots.shape == (400, n_modes)
+
+    # Lossy transfer matrix matches BosonSampler directly
+    u = ketrs.time_bin_unitary(
+        n_modes,
+        loops,
+        thetas,
+        loop_phases=[0.1, -0.2],
+        bs_loss=0.05,
+        input_loss=0.05,
+        detector_efficiency=0.95,
+    )
+    assert u.shape == (n_modes, n_modes)
+    bs = ketrs.BosonSampler(u)
+    assert not bs.is_unitary
+    bs_shots = bs.sample([1, 1, 0, 1, 0, 1, 0, 0], 400, seed=17)
+    assert bs_shots.shape == (400, n_modes)
+    assert abs(win_shots.sum(axis=1).mean() - bs_shots.sum(axis=1).mean()) < 0.25
+
+    # pseudo_pnr accepts both uint arrays (BosonSampler/GBS) and float arrays (WindowSampler)
+    ppnr_u = ketrs.pseudo_pnr(bs_shots, n_detectors=4, efficiency=0.8, seed=21)
+    ppnr_f = ketrs.pseudo_pnr(win_shots, n_detectors=4, efficiency=0.8, seed=21)
+    assert ppnr_u.shape == (400, n_modes)
+    assert ppnr_f.shape == (400, n_modes)
+    assert int(ppnr_u.max()) <= 4
+
+    # Analytic check: n=4 photons, k=4 detectors, eta=0.75 -> mean = 4 * (1 - (1 - 0.75/4)^4)
+    fixed_in = np.full((10_000, 1), 4, dtype=np.int64)
+    clicks = ketrs.pseudo_pnr(fixed_in, n_detectors=4, efficiency=0.75, seed=31)
+    want_mean = 4.0 * (1.0 - (1.0 - 0.75 / 4.0) ** 4)
+    assert abs(float(clicks.mean()) - want_mean) < 0.04
+
+    # Banded Gaussian TBI -> planner flags window_width=2 and sample_gbs_pnr runs fast
+    sq = [ketrs.ModeState.squeezed(0.4, 0.0) for _ in range(12)]
+    gbs_meas = ketrs.time_bin_interferometer(
+        12, [1], [0.5] * 11, input_state=sq, measure="photons"
+    )
+    plan = ketrs.plan_circuit(gbs_meas, sampling=True)
+    assert plan.backend == "gbs_sampler"
+    assert plan.window_width == 2
+
+    gbs_circ = ketrs.time_bin_interferometer(
+        12, [1], [0.5] * 11, input_state=sq, measure=None
+    )
+    gst = ketrs.GaussianState.from_circuit(gbs_circ)
+    gbs_samples = ketrs.sample_gbs_pnr(gst, shots=300, max_photons=10, seed=41)
+    assert gbs_samples.shape == (300, 12)
+

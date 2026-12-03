@@ -76,9 +76,9 @@ custom = ketrs.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
 | Circuit Class | Backend | Approximation | Highlights |
 |---|---|---|---|
 | **Gaussian gates & states** | `GaussianState` | Exact | $O(m)$ 1-/2-mode covariance updates; exact PNR (`loop_hafnian`) & threshold (`torontonian`) probabilities |
-| **Gaussian Boson Sampling** | `sample_gbs_pnr`, `sample_gbs_threshold` | Exact | Quesada–Arrazola chain-rule samplers with Williamson pure-state decomposition & incremental Cholesky |
-| **Passive / number-conserving Fock** | `FixedNFockState`, `boson_sample` | Exact | $\binom{m+N-1}{N}$ SLOS interferometer pass; Clifford & Clifford boson sampling with Glynn permanents |
-| **Streaming / time-bin loops** | `WindowSampler` | Cutoff $d$ | Static liveness analysis with $O(d^W)$ memory ($W = 2$ for single-loop delay lines) |
+| **Gaussian Boson Sampling** | `sample_gbs_pnr`, `sample_gbs_threshold`, `pseudo_pnr` | Exact | Pure-state fast path, single-factorization `O(m³)` PNR chain rule, connected-component pruning, multiplexed pseudo-PNR |
+| **Passive / number-conserving Fock** | `FixedNFockState`, `BosonSampler`, `boson_sample` | Exact | $\binom{m+N-1}{N}$ SLOS pass; cached `BosonSampler` with mixed-radix Glynn, lossy contractions, distinguishability & postselection |
+| **Streaming / time-bin loops** | `WindowSampler`, `time_bin_interferometer`, `time_bin_unitary` | Exact (Fock) / Cutoff $d$ | Automatic causal liveness scheduling, exact Markov & fixed-$N$ window fast paths, lossy multi-loop TBI builders |
 | **Gaussian circuits on cat / GKP / Fock** | `GaussianMixture` | Term pruning | Bourassa et al. (2021) overflow-free phase-space LCG with exact homodyne/heterodyne conditioning |
 | **Universal non-Gaussian** | `FockState`, `FockDensityMatrix`, `GpuFockState` | Cutoff $d$ | Miatto–Quesada recurrences, block-sparse BS/TMS, CPTP noise channels, Vulkan FP64 GPU |
 | **Large 1D / shallow non-Gaussian** | `BosonicMps` | Cutoff $d$, bond $\chi$ | Mixed-canonical MPS with block-sparse contractions, SWAP routing, and all 4 measurements |

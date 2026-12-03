@@ -40,6 +40,7 @@ mod planner;
 #[cfg(test)]
 mod reference;
 mod state;
+mod tbi;
 mod window;
 
 pub use arg::{Arg, Measured};
@@ -49,7 +50,7 @@ pub use fixed_n::FixedNFockState;
 pub use fock::{FockDensityMatrix, FockState};
 pub use gate::{ModeGate, TwoModeGate};
 pub use gaussian::GaussianState;
-pub use gbs_sampler::{sample_gbs_pnr, sample_gbs_threshold};
+pub use gbs_sampler::{pseudo_pnr, sample_gbs_pnr, sample_gbs_threshold};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuFockState, permanent_gpu};
 pub use hafnian::{
@@ -61,4 +62,5 @@ pub use mps::{BosonicMps, BosonicMpsOptions};
 pub use noise::CvChannel;
 pub use planner::{CvBackend, CvPlan, PlanOptions, plan_circuit};
 pub use state::ModeState;
+pub use tbi::{TbiMeasure, TbiOptions, time_bin_interferometer, time_bin_unitary};
 pub use window::WindowSampler;

@@ -2218,3 +2218,51 @@ def sample_gbs_threshold(
 ) -> NDArray[np.bool_]:
     """Draw exact threshold-detector Gaussian Boson Samples from `state`."""
     ...
+
+def pseudo_pnr(
+    samples: NDArray[Any] | Sequence[Sequence[int]],
+    n_detectors: int,
+    efficiency: float = 1.0,
+    seed: int | None = None,
+) -> NDArray[np.uintp]:
+    """Convert photon-number samples to multiplexed threshold-detector click counts.
+
+    Each photon survives with probability `efficiency` and routes uniformly onto
+    `n_detectors` threshold detectors per mode. Returns shape `(shots, n_modes)`.
+    """
+    ...
+
+def time_bin_interferometer(
+    n_modes: int,
+    loop_lengths: Sequence[int],
+    thetas: Sequence[float],
+    loop_phases: Sequence[float] | None = None,
+    bs_loss: float = 0.0,
+    input_loss: float = 0.0,
+    detector_efficiency: float = 1.0,
+    input_state: Sequence[ModeState | int] | None = None,
+    measure: str | None = "photons",
+) -> ModeCircuit:
+    """Build a multi-loop time-bin interferometer `ModeCircuit`.
+
+    Applies a cascade of beam splitters `BS(θ, φ)` on `(i, i + L)` for each loop
+    length `L` in `loop_lengths`, with optional optical losses and terminal
+    measurements (`"photons"`, `"threshold"`, or `"none"` / `None`).
+    """
+    ...
+
+def time_bin_unitary(
+    n_modes: int,
+    loop_lengths: Sequence[int],
+    thetas: Sequence[float],
+    loop_phases: Sequence[float] | None = None,
+    bs_loss: float = 0.0,
+    input_loss: float = 0.0,
+    detector_efficiency: float = 1.0,
+) -> NDArray[np.complex128]:
+    """Compute the `n_modes × n_modes` transfer matrix of a multi-loop TBI.
+
+    Returns a unitary matrix when lossless, or a lossy contraction (`U†U ≼ I`)
+    directly compatible with `BosonSampler` and `boson_sample`.
+    """
+    ...

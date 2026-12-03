@@ -217,9 +217,24 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     };
 
     // 1. Pure Gaussian circuits (homodyne/heterodyne or unitary) -> GaussianState;
-    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler.
+    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler (flagging
+    //    narrow causal window width for structured / banded GBS circuits).
     if all_gaussian_inputs && all_gaussian_gates {
         if has_pnr_or_thresh && !has_hom_or_het && terminal_measurements_only && options.sampling {
+            if m > 1 {
+                let width = WindowSampler::max_window_width(circuit);
+                if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
+                    return CvPlan {
+                        backend: CvBackend::GbsSampler,
+                        reason: format!(
+                            "banded/local Gaussian circuit on {m} modes with causal window width {width} (structured GBS PNR/threshold sampling)"
+                        ),
+                        cutoff: None,
+                        max_bond: None,
+                        window_width: Some(width),
+                    };
+                }
+            }
             return CvPlan {
                 backend: CvBackend::GbsSampler,
                 reason: "Gaussian circuit with terminal PNR/threshold sampling".into(),
@@ -709,5 +724,30 @@ mod tests {
             plan_circuit(&huge_fock, &PlanOptions::default()).backend,
             CvBackend::FixedN
         );
+
+        // 11. Banded Gaussian TBI routes to GbsSampler and reports narrow window width
+        let sq_inputs: Vec<ModeState> = (0..16)
+            .map(|_| ModeState::Squeezed { r: 0.4, phi: 0.0 })
+            .collect();
+        let gbs_tbi = crate::cv::time_bin_interferometer(
+            16,
+            &[1],
+            &[0.6; 15],
+            &crate::cv::TbiOptions {
+                input_state: Some(&sq_inputs),
+                measure: crate::cv::TbiMeasure::Photons,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan_gbs_tbi = plan_circuit(
+            &gbs_tbi,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan_gbs_tbi.backend, CvBackend::GbsSampler);
+        assert_eq!(plan_gbs_tbi.window_width, Some(2));
     }
 }

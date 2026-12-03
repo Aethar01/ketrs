@@ -51,9 +51,12 @@ from ketrs._ketrs import (
     lowest_eigenstates,
     permanent,
     plan_circuit,
+    pseudo_pnr,
     qft,
     sample_gbs_pnr,
     sample_gbs_threshold,
+    time_bin_interferometer,
+    time_bin_unitary,
     torontonian,
 )
 
@@ -99,9 +102,12 @@ __all__ = [
     "lowest_eigenstates",
     "permanent",
     "plan_circuit",
+    "pseudo_pnr",
     "qft",
     "sample_gbs_pnr",
     "sample_gbs_threshold",
+    "time_bin_interferometer",
+    "time_bin_unitary",
     "torontonian",
 ]
 
