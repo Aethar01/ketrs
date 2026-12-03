@@ -23,6 +23,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 use rand::rngs::StdRng;
 
 /// A measurement result slot, or a linear form `scale·m + offset` of one,
@@ -2112,53 +2113,67 @@ fn sample_gbs_threshold<'py>(
 }
 
 fn extract_photon_samples(samples: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<usize>>, usize)> {
-    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, usize>>() {
-        let view = arr.as_array();
-        let (rows, cols) = view.dim();
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            out.push((0..cols).map(|c| view[(r, c)]).collect());
-        }
-        return Ok((out, cols));
+    const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+    if samples.extract::<PyReadonlyArray2<'_, bool>>().is_ok() {
+        return Err(PyValueError::new_err(
+            "pseudo_pnr samples must be integer photon counts, not bool",
+        ));
     }
-    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, i64>>() {
-        let view = arr.as_array();
-        let (rows, cols) = view.dim();
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let mut row = Vec::with_capacity(cols);
-            for c in 0..cols {
-                let v = view[(r, c)];
-                if v < 0 {
-                    return Err(PyValueError::new_err(format!(
-                        "photon count at ({r}, {c}) must be non-negative, got {v}"
-                    )));
+    macro_rules! try_uint_array {
+        ($ty:ty) => {
+            if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, $ty>>() {
+                let view = arr.as_array();
+                let (rows, cols) = view.dim();
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut row = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let v = usize::try_from(view[(r, c)]).map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "photon count at ({r}, {c}) overflows usize"
+                            ))
+                        })?;
+                        row.push(v);
+                    }
+                    out.push(row);
                 }
-                row.push(v as usize);
+                return Ok((out, cols));
             }
-            out.push(row);
-        }
-        return Ok((out, cols));
+        };
     }
-    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, i32>>() {
-        let view = arr.as_array();
-        let (rows, cols) = view.dim();
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let mut row = Vec::with_capacity(cols);
-            for c in 0..cols {
-                let v = view[(r, c)];
-                if v < 0 {
-                    return Err(PyValueError::new_err(format!(
-                        "photon count at ({r}, {c}) must be non-negative, got {v}"
-                    )));
+    macro_rules! try_int_array {
+        ($ty:ty) => {
+            if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, $ty>>() {
+                let view = arr.as_array();
+                let (rows, cols) = view.dim();
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut row = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let v = view[(r, c)];
+                        if v < 0 {
+                            return Err(PyValueError::new_err(format!(
+                                "photon count at ({r}, {c}) must be non-negative, got {v}"
+                            )));
+                        }
+                        row.push(v as usize);
+                    }
+                    out.push(row);
                 }
-                row.push(v as usize);
+                return Ok((out, cols));
             }
-            out.push(row);
-        }
-        return Ok((out, cols));
+        };
     }
+    try_uint_array!(usize);
+    try_uint_array!(u64);
+    try_uint_array!(u32);
+    try_uint_array!(u16);
+    try_uint_array!(u8);
+    try_int_array!(i64);
+    try_int_array!(i32);
+    try_int_array!(i16);
+    try_int_array!(i8);
     if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, f64>>() {
         let view = arr.as_array();
         let (rows, cols) = view.dim();
@@ -2167,7 +2182,30 @@ fn extract_photon_samples(samples: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<usize
             let mut row = Vec::with_capacity(cols);
             for c in 0..cols {
                 let v = view[(r, c)];
-                if !v.is_finite() || v < 0.0 || (v - v.round()).abs() > 1e-9 {
+                if !v.is_finite()
+                    || v < 0.0
+                    || v > MAX_EXACT_FLOAT_INT
+                    || (v - v.round()).abs() > 1e-9
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "photon count at ({r}, {c}) must be a non-negative integer <= 2^53, got {v}"
+                    )));
+                }
+                row.push(v.round() as usize);
+            }
+            out.push(row);
+        }
+        return Ok((out, cols));
+    }
+    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, f32>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let v = view[(r, c)] as f64;
+                if !v.is_finite() || v < 0.0 || v > 16_777_216.0 || (v - v.round()).abs() > 1e-6 {
                     return Err(PyValueError::new_err(format!(
                         "photon count at ({r}, {c}) must be a non-negative integer, got {v}"
                     )));
@@ -2178,15 +2216,26 @@ fn extract_photon_samples(samples: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<usize
         }
         return Ok((out, cols));
     }
-    let rows: Vec<Vec<usize>> = samples.extract()?;
-    let cols = rows.first().map_or(0, Vec::len);
-    for (r, row) in rows.iter().enumerate() {
-        if row.len() != cols {
+    let py_rows: Vec<Vec<Bound<'_, PyAny>>> = samples.extract()?;
+    let cols = py_rows.first().map_or(0, Vec::len);
+    let mut rows = Vec::with_capacity(py_rows.len());
+    for (r, py_row) in py_rows.into_iter().enumerate() {
+        if py_row.len() != cols {
             return Err(PyValueError::new_err(format!(
                 "row {r} length {} does not match expected width {cols}",
-                row.len()
+                py_row.len()
             )));
         }
+        let mut row = Vec::with_capacity(cols);
+        for (c, item) in py_row.into_iter().enumerate() {
+            if item.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!(
+                    "photon count at ({r}, {c}) must be an integer, not bool"
+                )));
+            }
+            row.push(item.extract::<usize>()?);
+        }
+        rows.push(row);
     }
     Ok((rows, cols))
 }
@@ -2245,6 +2294,11 @@ fn time_bin_interferometer(
         Some(items) => {
             let mut vec = Vec::with_capacity(items.len());
             for item in items {
+                if item.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(
+                        "input_state entries must be ModeState or non-negative int, not bool",
+                    ));
+                }
                 if let Ok(st) = item.extract::<PyRef<'_, PyModeState>>() {
                     vec.push(st.inner.clone());
                 } else if let Ok(n) = item.extract::<usize>() {

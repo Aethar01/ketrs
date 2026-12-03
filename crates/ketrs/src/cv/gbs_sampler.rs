@@ -27,7 +27,7 @@ use faer::{Mat, Side};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rand_distr::{Distribution, StandardNormal};
+use rand_distr::{Binomial, Distribution, StandardNormal};
 use rayon::prelude::*;
 
 /// Minimum shot count for parallelising independent GBS samples across threads.
@@ -35,6 +35,9 @@ const GBS_PAR_MIN_SHOTS: usize = 4;
 
 /// Minimum shot count for parallelising `pseudo_pnr` across threads.
 const PSEUDO_PNR_PAR_MIN_SHOTS: usize = 256;
+
+/// Maximum dense stamp-buffer size for `pseudo_pnr` (`4 Mi` entries = 16 MiB).
+const PSEUDO_PNR_MAX_DENSE_DETECTORS: usize = 1 << 22;
 
 /// Sparsity threshold for pruning near-zero entries in `U`, `P`, and `B`.
 const GBS_SPARSE_TOL: f64 = 1e-14;
@@ -476,8 +479,9 @@ pub fn pseudo_pnr<R: Rng + ?Sized>(
     let convert_shot = |row: &[usize],
                         local_rng: &mut StdRng,
                         seen: &mut Vec<u32>,
-                        stamp: &mut u32|
-     -> Vec<usize> {
+                        stamp: &mut u32,
+                        sparse_bins: &mut Vec<usize>|
+     -> Result<Vec<usize>, Error> {
         let mut out = Vec::with_capacity(row.len());
         for &n in row {
             out.push(pseudo_pnr_mode(
@@ -487,31 +491,39 @@ pub fn pseudo_pnr<R: Rng + ?Sized>(
                 local_rng,
                 seen,
                 stamp,
-            ));
+                sparse_bins,
+            )?);
         }
-        out
+        Ok(out)
     };
 
     if samples.len() >= PSEUDO_PNR_PAR_MIN_SHOTS {
         let seeds: Vec<u64> = (0..samples.len()).map(|_| rng.random()).collect();
-        Ok(samples
+        samples
             .par_iter()
             .zip(seeds.into_par_iter())
             .map_init(
-                || (Vec::<u32>::new(), 0u32),
-                |(seen, stamp), (row, seed)| {
+                || (Vec::<u32>::new(), 0u32, Vec::<usize>::new()),
+                |(seen, stamp, sparse_bins), (row, seed)| {
                     let mut local_rng = StdRng::seed_from_u64(seed);
-                    convert_shot(row, &mut local_rng, seen, stamp)
+                    convert_shot(row, &mut local_rng, seen, stamp, sparse_bins)
                 },
             )
-            .collect())
+            .collect()
     } else {
         let mut seen = Vec::new();
         let mut stamp = 0u32;
+        let mut sparse_bins = Vec::new();
         let mut out = Vec::with_capacity(samples.len());
         for row in samples {
             let mut local_rng = StdRng::seed_from_u64(rng.random());
-            out.push(convert_shot(row, &mut local_rng, &mut seen, &mut stamp));
+            out.push(convert_shot(
+                row,
+                &mut local_rng,
+                &mut seen,
+                &mut stamp,
+                &mut sparse_bins,
+            )?);
         }
         Ok(out)
     }
@@ -525,13 +537,14 @@ fn pseudo_pnr_mode<R: Rng + ?Sized>(
     rng: &mut R,
     seen: &mut Vec<u32>,
     stamp: &mut u32,
-) -> usize {
+    sparse_bins: &mut Vec<usize>,
+) -> Result<usize, Error> {
     if n == 0 || efficiency == 0.0 {
-        return 0;
+        return Ok(0);
     }
     let n_surv = if efficiency == 1.0 {
         n
-    } else {
+    } else if n <= 32 {
         let mut s = 0usize;
         for _ in 0..n {
             if rng.random::<f64>() < efficiency {
@@ -539,12 +552,17 @@ fn pseudo_pnr_mode<R: Rng + ?Sized>(
             }
         }
         s
+    } else {
+        let dist = Binomial::new(n as u64, efficiency).map_err(|e| {
+            Error::InvalidArgument(format!("invalid pseudo_pnr binomial parameters: {e}"))
+        })?;
+        dist.sample(rng) as usize
     };
     if n_surv <= 1 {
-        return n_surv;
+        return Ok(n_surv);
     }
     if n_detectors == 1 {
-        return 1;
+        return Ok(1);
     }
     if n_detectors <= 64 {
         let full_mask: u64 = if n_detectors == 64 {
@@ -557,11 +575,27 @@ fn pseudo_pnr_mode<R: Rng + ?Sized>(
             let bin = rng.random_range(0..n_detectors);
             mask |= 1u64 << bin;
             if mask == full_mask {
-                return n_detectors;
+                return Ok(n_detectors);
             }
         }
-        mask.count_ones() as usize
-    } else {
+        Ok(mask.count_ones() as usize)
+    } else if n_surv.saturating_mul(4) < n_detectors && n_surv <= PSEUDO_PNR_MAX_DENSE_DETECTORS {
+        // Sparse regime: avoid allocating O(n_detectors) memory by sorting the
+        // `n_surv` drawn detector indices directly.
+        sparse_bins.clear();
+        sparse_bins.reserve(n_surv);
+        for _ in 0..n_surv {
+            sparse_bins.push(rng.random_range(0..n_detectors));
+        }
+        sparse_bins.sort_unstable();
+        let mut clicks = 1usize;
+        for pair in sparse_bins.windows(2) {
+            if pair[0] != pair[1] {
+                clicks += 1;
+            }
+        }
+        Ok(clicks)
+    } else if n_detectors <= PSEUDO_PNR_MAX_DENSE_DETECTORS {
         if seen.len() < n_detectors {
             seen.resize(n_detectors, 0);
         }
@@ -578,11 +612,15 @@ fn pseudo_pnr_mode<R: Rng + ?Sized>(
                 seen[bin] = s;
                 clicks += 1;
                 if clicks == n_detectors {
-                    return n_detectors;
+                    return Ok(n_detectors);
                 }
             }
         }
-        clicks
+        Ok(clicks)
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "pseudo_pnr n_detectors={n_detectors} with {n_surv} surviving photons exceeds dense detector limit ({PSEUDO_PNR_MAX_DENSE_DETECTORS})"
+        )))
     }
 }
 
@@ -1029,10 +1067,51 @@ mod tests {
             }
         }
 
+        // Sparse huge n_detectors and huge photon count run in O(1) without OOM.
+        let huge = pseudo_pnr(&[vec![1_000_000_000]], 16, 0.5, &mut rng).unwrap();
+        assert_eq!(huge[0][0], 16);
+        let sparse = pseudo_pnr(&[vec![5]], 100_000_000, 1.0, &mut rng).unwrap();
+        assert!(sparse[0][0] >= 1 && sparse[0][0] <= 5);
+
         // Invalid parameters rejected cleanly.
         assert!(pseudo_pnr(&input[..1], 0, 1.0, &mut rng).is_err());
         assert!(pseudo_pnr(&input[..1], 4, -0.1, &mut rng).is_err());
         assert!(pseudo_pnr(&input[..1], 4, 1.1, &mut rng).is_err());
         assert!(pseudo_pnr(&input[..1], 4, f64::NAN, &mut rng).is_err());
+    }
+
+    #[test]
+    fn gbs_pnr_shallow_brickwall_banded_covariance_matches_means() {
+        // Depth-2 brickwall interferometer with non-uniform squeezing has
+        // genuine entanglement and bounded covariance bandwidth (bw <= 3).
+        let m = 16;
+        let mut c = ModeCircuit::new(m);
+        for i in 0..m {
+            c.squeeze(0.25 + 0.05 * ((i % 4) as f64), 0.3 * (i as f64), i);
+        }
+        for i in (0..m).step_by(2) {
+            c.beam_splitter(0.55, 0.2, i, i + 1);
+        }
+        for i in (1..m - 1).step_by(2) {
+            c.beam_splitter(0.45, -0.3, i, i + 1);
+        }
+        let st = GaussianState::from_circuit(&c).unwrap();
+        let bw = covariance_bandwidth(st.cov(), m);
+        assert!(
+            (2..=3).contains(&bw),
+            "expected banded bw in 2..=3, got {bw}"
+        );
+
+        let mut rng = StdRng::seed_from_u64(314);
+        let shots = 2_000;
+        let samples = sample_gbs_pnr(&st, Some(10), shots, &mut rng).unwrap();
+        for mode in 0..m {
+            let emp = samples.iter().map(|s| s[mode] as f64).sum::<f64>() / (shots as f64);
+            let exact = st.mean_photons(mode);
+            assert!(
+                (emp - exact).abs() < 0.08,
+                "brickwall mode {mode}: emp={emp} exact={exact}"
+            );
+        }
     }
 }

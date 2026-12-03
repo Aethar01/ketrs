@@ -128,7 +128,8 @@ pub struct CvPlan {
     pub cutoff: Option<usize>,
     /// Recommended MPS bond dimension (if `BosonicMps` was chosen).
     pub max_bond: Option<usize>,
-    /// Active liveness window width (if `WindowSampler` was chosen).
+    /// Active causal window width (reported for `WindowSampler` and local/time-bin
+    /// `GbsSampler` circuits).
     pub window_width: Option<usize>,
 }
 
@@ -217,8 +218,8 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     };
 
     // 1. Pure Gaussian circuits (homodyne/heterodyne or unitary) -> GaussianState;
-    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler (flagging
-    //    narrow causal window width for structured / banded GBS circuits).
+    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler (reporting
+    //    narrow causal window width for local / time-bin circuits).
     if all_gaussian_inputs && all_gaussian_gates {
         if has_pnr_or_thresh && !has_hom_or_het && terminal_measurements_only && options.sampling {
             if m > 1 {
@@ -227,7 +228,7 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
                     return CvPlan {
                         backend: CvBackend::GbsSampler,
                         reason: format!(
-                            "banded/local Gaussian circuit on {m} modes with causal window width {width} (structured GBS PNR/threshold sampling)"
+                            "local/time-bin Gaussian circuit on {m} modes with causal window width {width} (GBS PNR/threshold sampling)"
                         ),
                         cutoff: None,
                         max_bond: None,
@@ -273,7 +274,7 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
                     reason: format!(
                         "streaming Fock circuit on {m} modes has narrow causal window width {width} (N={total_n})"
                     ),
-                    cutoff: Some(cutoff),
+                    cutoff: None,
                     max_bond: None,
                     window_width: Some(width),
                 };
@@ -725,9 +726,12 @@ mod tests {
             CvBackend::FixedN
         );
 
-        // 11. Banded Gaussian TBI routes to GbsSampler and reports narrow window width
+        // 11. Local Gaussian TBI with non-uniform squeezing routes to GbsSampler and reports window_width=2
         let sq_inputs: Vec<ModeState> = (0..16)
-            .map(|_| ModeState::Squeezed { r: 0.4, phi: 0.0 })
+            .map(|i| ModeState::Squeezed {
+                r: 0.25 + 0.05 * ((i % 4) as f64),
+                phi: if i % 2 == 0 { 0.0 } else { 0.4 },
+            })
             .collect();
         let gbs_tbi = crate::cv::time_bin_interferometer(
             16,

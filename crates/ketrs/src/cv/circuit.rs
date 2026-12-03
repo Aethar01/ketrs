@@ -362,17 +362,41 @@ impl ModeCircuit {
             Arg::Value(v) if !v.is_finite() => Err(Error::InvalidArgument(format!(
                 "gate argument {v} is not finite"
             ))),
-            Arg::Parameter { parameter, .. } if parameter.0 >= self.n_parameters => {
-                Err(Error::InvalidArgument(format!(
-                    "parameter {} is not one of this circuit's {}",
-                    parameter.0, self.n_parameters
-                )))
+            Arg::Parameter {
+                parameter,
+                scale,
+                offset,
+            } => {
+                if parameter.0 >= self.n_parameters {
+                    return Err(Error::InvalidArgument(format!(
+                        "parameter {} is not one of this circuit's {}",
+                        parameter.0, self.n_parameters
+                    )));
+                }
+                if !scale.is_finite() || !offset.is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "parameter argument scale ({scale}) and offset ({offset}) must be finite"
+                    )));
+                }
+                Ok(())
             }
-            Arg::Result { result, .. } if result.0 >= self.n_results => {
-                Err(Error::InvalidArgument(format!(
-                    "result {} is not measured before this operation",
-                    result.0
-                )))
+            Arg::Result {
+                result,
+                scale,
+                offset,
+            } => {
+                if result.0 >= self.n_results {
+                    return Err(Error::InvalidArgument(format!(
+                        "result {} is not measured before this operation",
+                        result.0
+                    )));
+                }
+                if !scale.is_finite() || !offset.is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "feed-forward argument scale ({scale}) and offset ({offset}) must be finite"
+                    )));
+                }
+                Ok(())
             }
             _ => Ok(()),
         }

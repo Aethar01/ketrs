@@ -76,7 +76,7 @@ custom = ketrs.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
 | Circuit Class | Backend | Approximation | Highlights |
 |---|---|---|---|
 | **Gaussian gates & states** | `GaussianState` | Exact | $O(m)$ 1-/2-mode covariance updates; exact PNR (`loop_hafnian`) & threshold (`torontonian`) probabilities |
-| **Gaussian Boson Sampling** | `sample_gbs_pnr`, `sample_gbs_threshold`, `pseudo_pnr` | Exact | Pure-state fast path, single-factorization `O(m³)` PNR chain rule, connected-component pruning, multiplexed pseudo-PNR |
+| **Gaussian Boson Sampling** | `sample_gbs_pnr`, `sample_gbs_threshold`, `pseudo_pnr` | Exact | Pure-state fast path, single-factorization $O(m^3)$ PNR chain rule, connected-component pruning, multiplexed pseudo-PNR |
 | **Passive / number-conserving Fock** | `FixedNFockState`, `BosonSampler`, `boson_sample` | Exact | $\binom{m+N-1}{N}$ SLOS pass; cached `BosonSampler` with mixed-radix Glynn, lossy contractions, distinguishability & postselection |
 | **Streaming / time-bin loops** | `WindowSampler`, `time_bin_interferometer`, `time_bin_unitary` | Exact (Fock) / Cutoff $d$ | Automatic causal liveness scheduling, exact Markov & fixed-$N$ window fast paths, lossy multi-loop TBI builders |
 | **Gaussian circuits on cat / GKP / Fock** | `GaussianMixture` | Term pruning | Bourassa et al. (2021) overflow-free phase-space LCG with exact homodyne/heterodyne conditioning |

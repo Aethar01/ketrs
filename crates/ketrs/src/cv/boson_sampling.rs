@@ -15,12 +15,22 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// Minimum matrix size `n` for parallelising a single permanent over Gray-code chunks.
 const PERM_PAR_MIN_N: usize = 16;
 
 /// Minimum Gray-code half-grid size to parallelise a single step's permanent pass.
 const GRID_PAR_MIN_STEPS: usize = 1 << 14;
+
+/// Maximum Gray-code half-grid steps accepted before rejecting as computationally infeasible.
+const MAX_GLYNN_GRID_STEPS: u128 = 1u128 << 56;
+
+/// Relative amplitude-noise threshold (`f64::EPSILON * max_l1 > GLYNN_CANCEL_TOL * sqrt(sum_w)`)
+/// beyond which catastrophic cancellation in compressed Glynn permanents returns `Err`.
+/// Empirically accepts generalized HOM up to `n = 30` per mode (`ratio ≈ 6e-4`)
+/// while rejecting `n >= 34` (`ratio >= 4e-2`) before parity corruption appears.
+const GLYNN_CANCEL_TOL: f64 = 1e-3;
 
 /// Minimum shot count for parallelising independent boson samples across threads.
 const SAMPLE_PAR_MIN_SHOTS: usize = 4;
@@ -33,9 +43,6 @@ const CONTRACTION_TOL: f64 = 1e-7;
 
 /// Eigenvalue threshold for keeping a non-uniform loss dilation row in `I − Ũ†Ũ`.
 const LOSS_ROW_TOL: f64 = 1e-12;
-
-/// Maximum rejection-sampling attempts per shot under non-uniform loss + `min_photons`.
-const MAX_POSTSELECT_ATTEMPTS: usize = 200_000;
 
 /// Options controlling [`BosonSampler::sample_with_options`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +74,12 @@ impl Default for BosonSampleOptions {
 /// Reusable boson sampler that validates and preprocesses an `m × m` unitary
 /// or lossy sub-unitary (`U†U ≼ I`) linear-optical transfer matrix once across
 /// repeated sampling calls.
+///
+/// Indistinguishable sampling evaluates double-precision Glynn permanents; for
+/// very high per-mode photon multiplicities (typically `n ≳ 30` photons in a
+/// single mode) floating-point cancellation is detected and reported as
+/// [`Error::NotConverged`]—use [`super::FixedNFockState`] or
+/// [`super::WindowSampler`] for small-mode high-multiplicity circuits.
 #[derive(Clone, Debug)]
 pub struct BosonSampler {
     n_modes: usize,
@@ -81,10 +94,9 @@ pub struct BosonSampler {
     w_mat: Vec<C64>,
     /// Per-input-mode survival probability `Σ_{i<m} |U[i, j]|²` in `[0, 1]`.
     col_survival: Vec<f64>,
-    /// Per-input-mode cumulative distribution of `|Ũ[i, j]|²` (`m` entries per
-    /// column, ending at `col_survival[j] / eta_max`) for `O(N log m)`
-    /// distinguishable sampling.
-    col_cdfs: Vec<Vec<f64>>,
+    /// Lazily populated per-input-mode cumulative distribution of `|Ũ[i, j]|²`
+    /// (`m` entries per column) for `O(N log m)` distinguishable sampling.
+    col_cdfs: OnceLock<Vec<Vec<f64>>>,
 }
 
 impl BosonSampler {
@@ -202,23 +214,14 @@ impl BosonSampler {
             }
         };
 
-        // Precompute per-column survival probabilities and scaled CDFs.
+        // Precompute per-column survival probabilities; distinguishable CDFs are built lazily.
         let mut col_survival = vec![0.0f64; m];
-        let mut col_cdfs = vec![vec![0.0f64; m]; m];
         for j in 0..m {
             let mut sum = 0.0;
             for i in 0..m {
                 sum += matrix[i * m + j].norm_sqr();
             }
             col_survival[j] = sum.clamp(0.0, 1.0);
-            if eta_max > 0.0 {
-                let inv_eta = 1.0 / eta_max;
-                let mut cum = 0.0;
-                for i in 0..m {
-                    cum += matrix[i * m + j].norm_sqr() * inv_eta;
-                    col_cdfs[j][i] = cum;
-                }
-            }
         }
 
         Ok(BosonSampler {
@@ -228,7 +231,7 @@ impl BosonSampler {
             w_rows,
             w_mat,
             col_survival,
-            col_cdfs,
+            col_cdfs: OnceLock::new(),
         })
     }
 
@@ -347,7 +350,13 @@ impl BosonSampler {
         let draw_one = |local_rng: &mut StdRng, par_single: bool| -> Result<Vec<usize>, Error> {
             let mut perm_modes = in_modes.clone();
             let max_tries = if k_min > 0 && has_nonuniform_loss {
-                MAX_POSTSELECT_ATTEMPTS
+                if options.distinguishable || total_n <= 10 {
+                    20_000
+                } else if total_n <= 16 {
+                    2_000
+                } else {
+                    1_000
+                }
             } else {
                 1
             };
@@ -376,7 +385,7 @@ impl BosonSampler {
                 let (occ, detected) = if options.distinguishable {
                     self.sample_distinguishable_once(active_in, local_rng)
                 } else {
-                    self.sample_indistinguishable_once(active_in, local_rng, par_single)
+                    self.sample_indistinguishable_once(active_in, local_rng, par_single)?
                 };
 
                 if detected >= k_min {
@@ -385,7 +394,9 @@ impl BosonSampler {
             }
 
             Err(Error::NotConverged(format!(
-                "postselection min_photons={k_min} failed after {MAX_POSTSELECT_ATTEMPTS} attempts (survival probability is effectively zero)"
+                "postselection min_photons={k_min} failed after {max_tries} attempts \
+                 (estimated acceptance rate < {:.2e})",
+                1.0 / (max_tries as f64)
             )))
         };
 
@@ -408,6 +419,23 @@ impl BosonSampler {
         }
     }
 
+    fn distinguishable_cdfs(&self) -> &[Vec<f64>] {
+        self.col_cdfs.get_or_init(|| {
+            let m = self.n_modes;
+            let mut cdfs = vec![vec![0.0f64; m]; m];
+            if self.eta_max > 0.0 && !self.w_mat.is_empty() {
+                for (j, cdf_col) in cdfs.iter_mut().enumerate() {
+                    let mut cum = 0.0;
+                    for (i, slot) in cdf_col.iter_mut().enumerate() {
+                        cum += self.w_mat[i * m + j].norm_sqr();
+                        *slot = cum;
+                    }
+                }
+            }
+            cdfs
+        })
+    }
+
     /// Exact `O(N log m)` classical distinguishable-photon draw for surviving
     /// input modes `active_in`.
     fn sample_distinguishable_once(
@@ -416,11 +444,12 @@ impl BosonSampler {
         rng: &mut StdRng,
     ) -> (Vec<usize>, usize) {
         let m = self.n_modes;
+        let cdfs = self.distinguishable_cdfs();
         let mut occ = vec![0usize; m];
         let mut detected = 0usize;
         let has_nonuniform = self.w_rows > m;
         for &in_m in active_in {
-            let cdf = &self.col_cdfs[in_m];
+            let cdf = &cdfs[in_m];
             let max_p = cdf[m - 1];
             if has_nonuniform {
                 let u = rng.random::<f64>();
@@ -448,30 +477,26 @@ impl BosonSampler {
         active_in: &[usize],
         rng: &mut StdRng,
         par_single: bool,
-    ) -> (Vec<usize>, usize) {
+    ) -> Result<(Vec<usize>, usize), Error> {
         let m = self.n_modes;
         let rows = self.w_rows;
         let n = active_in.len();
 
-        // Build row-major `rows × n` submatrix `a` of the selected columns.
-        let mut a = vec![C64::new(0.0, 0.0); rows * n];
-        for r in 0..rows {
-            let w_row = r * m;
-            let a_row = r * n;
-            for (c, &in_m) in active_in.iter().enumerate() {
-                a[a_row + c] = self.w_mat[w_row + in_m];
-            }
-        }
-
         let mut sampled_rows = Vec::with_capacity(n);
         let mut weights = vec![0.0f64; rows];
 
-        // Step k = 1: p_i = |a[i, 0]|².
+        // Step k = 1: p_i = |W[i, active_in[0]]|².
+        let c_first = active_in[0];
         let mut total_w = 0.0;
         for (i, w_slot) in weights.iter_mut().enumerate() {
-            let w = a[i * n].norm_sqr();
+            let w = self.w_mat[i * m + c_first].norm_sqr();
             *w_slot = w;
             total_w += w;
+        }
+        if !total_w.is_finite() || total_w <= 0.0 {
+            return Err(Error::NotConverged(format!(
+                "boson sampling step 1 produced invalid total weight {total_w}"
+            )));
         }
         let r0 = pick_discrete(&weights, total_w, rng);
         sampled_rows.push(r0);
@@ -485,10 +510,11 @@ impl BosonSampler {
         // Track unique input columns & multiplicities incrementally across steps.
         let mut unique_cols: Vec<usize> = Vec::with_capacity(n);
         let mut col_mults: Vec<usize> = Vec::with_capacity(n);
-        unique_cols.push(active_in[0]);
+        unique_cols.push(c_first);
         col_mults.push(1);
 
         let mut cofactors_unique = vec![C64::new(0.0, 0.0); n];
+        let mut cofactors_l1 = vec![0.0f64; n];
 
         // Steps k = 2..=n.
         for k in 2..=n {
@@ -510,6 +536,11 @@ impl BosonSampler {
                     let w = self.w_mat[i * m + c0].norm_sqr();
                     *w_slot = w;
                     sum_w += w;
+                }
+                if !sum_w.is_finite() || sum_w <= 0.0 {
+                    return Err(Error::NotConverged(format!(
+                        "boson sampling step {k} produced invalid total weight {sum_w}"
+                    )));
                 }
                 let rk = pick_discrete(&weights, sum_w, rng);
                 sampled_rows.push(rk);
@@ -533,21 +564,27 @@ impl BosonSampler {
                 }
             }
 
-            // Compute unique Laplace cofactors `cofactors_unique[0..p]` using
-            // whichever side (row multiplicities vs column multiplicities) has
-            // smaller mixed-radix Glynn cost!
+            // Compute unique Laplace cofactors `cofactors_unique[0..p]` and their
+            // Glynn L1 magnitudes using whichever side has smaller mixed-radix cost.
             simultaneous_laplace_permanents_compressed(
                 &u_sub,
                 &row_mults,
                 &col_mults,
                 k,
                 &mut cofactors_unique[..p],
+                &mut cofactors_l1[..p],
                 par_single,
-            );
+            )?;
 
             // p_i ∝ |Σ_{u=0}^{p-1} m_u * W[i, unique_cols[u]] * cofactors_unique[u]|².
+            let mut max_l1 = 0.0f64;
             for (u, &mult) in col_mults.iter().enumerate() {
-                cofactors_unique[u] *= mult as f64;
+                let mf = mult as f64;
+                cofactors_unique[u] *= mf;
+                let l1_scaled = cofactors_l1[u] * mf;
+                if !l1_scaled.is_finite() || l1_scaled > max_l1 {
+                    max_l1 = l1_scaled;
+                }
             }
             let mut sum_w = 0.0;
             for (i, w_slot) in weights.iter_mut().enumerate() {
@@ -559,6 +596,17 @@ impl BosonSampler {
                 let w = amp.norm_sqr();
                 *w_slot = w;
                 sum_w += w;
+            }
+            if !sum_w.is_finite()
+                || sum_w <= 0.0
+                || !max_l1.is_finite()
+                || (f64::EPSILON * max_l1) > GLYNN_CANCEL_TOL * sum_w.sqrt()
+            {
+                return Err(Error::NotConverged(format!(
+                    "boson sampling permanent lost floating-point precision at step {k} \
+                     (sum_w={sum_w:.3e}, max_l1={max_l1:.3e}); use FixedNFockState or \
+                     WindowSampler for high per-mode photon multiplicities"
+                )));
             }
             let rk = pick_discrete(&weights, sum_w, rng);
             sampled_rows.push(rk);
@@ -578,7 +626,7 @@ impl BosonSampler {
                 detected += 1;
             }
         }
-        (occ, detected)
+        Ok((occ, detected))
     }
 }
 
@@ -766,7 +814,7 @@ fn decode_mixed_gray(mut step: usize, mults: &[usize]) -> (Vec<usize>, Vec<usize
     (a, d, dir)
 }
 
-/// Compute `perm(M)` for an `n × n` matrix represented in compressed form
+/// Compute `(perm(M), l1)` for an `n × n` matrix represented in compressed form
 /// `mat` (`q × p`, row-major) with row multiplicities `row_mults` (summing to
 /// `n`) and column multiplicities `col_mults` (summing to `n`), iterating over
 /// the row-multiplicity mixed-radix Gray code of half-size `⌊∏(r_i + 1) / 2⌋`.
@@ -776,9 +824,9 @@ fn glynn_permanent_compressed(
     col_mults: &[usize],
     n: usize,
     par_single: bool,
-) -> C64 {
+) -> Result<(C64, f64), Error> {
     if n == 0 {
-        return C64::new(1.0, 0.0);
+        return Ok((C64::new(1.0, 0.0), 1.0));
     }
     let q = row_mults.len();
     let p = col_mults.len();
@@ -794,11 +842,19 @@ fn glynn_permanent_compressed(
         for (u, &mu) in col_mults.iter().enumerate() {
             prod *= cpow_usize(mat[u], mu);
         }
-        return prod;
+        return Ok((prod, prod.norm()));
     }
 
-    let total: usize = row_mults.iter().fold(1usize, |acc, &r| acc * (r + 1));
-    let half = total / 2;
+    let total_u128: u128 = row_mults
+        .iter()
+        .fold(1u128, |acc, &r| acc.saturating_mul((r + 1) as u128));
+    let half_u128 = total_u128 / 2;
+    if half_u128 > MAX_GLYNN_GRID_STEPS || half_u128 > (usize::MAX as u128) {
+        return Err(Error::InvalidArgument(format!(
+            "boson sampling permanent grid ({half_u128} steps) exceeds computational limit"
+        )));
+    }
+    let half = (half_u128 as usize).max(1);
     let binoms = build_binom_tables(row_mults);
     let non_unit: Vec<usize> = row_mults
         .iter()
@@ -808,7 +864,7 @@ fn glynn_permanent_compressed(
         .collect();
     let two_m: Vec<C64> = mat.iter().map(|&z| z * 2.0).collect();
 
-    let eval_range = |start: usize, end: usize| -> C64 {
+    let eval_range = |start: usize, end: usize| -> (C64, f64) {
         let (mut a, mut d, mut dir) = decode_mixed_gray(start, row_mults);
         let mut s = vec![C64::new(0.0, 0.0); p];
         let mut parity = 0usize;
@@ -829,12 +885,14 @@ fn glynn_permanent_compressed(
         }
 
         let mut acc = C64::new(0.0, 0.0);
+        let mut l1 = 0.0f64;
         for step in start..end {
             let mut prod = C64::new(sign * binom_prod, 0.0);
             for (u, &mu) in col_mults.iter().enumerate() {
                 prod *= cpow_usize(s[u], mu);
             }
             acc += prod;
+            l1 += prod.norm();
 
             if step + 1 < end {
                 let mut idx = 0usize;
@@ -865,10 +923,10 @@ fn glynn_permanent_compressed(
                 }
             }
         }
-        acc
+        (acc, l1)
     };
 
-    let sum = if par_single && half >= GRID_PAR_MIN_STEPS {
+    let (sum, l1) = if par_single && half >= GRID_PAR_MIN_STEPS {
         let n_chunks = (rayon::current_num_threads() * 4).max(8).min(half);
         let chunk_sz = half.div_ceil(n_chunks);
         (0..n_chunks)
@@ -879,15 +937,19 @@ fn glynn_permanent_compressed(
                 if start < end {
                     eval_range(start, end)
                 } else {
-                    C64::new(0.0, 0.0)
+                    (C64::new(0.0, 0.0), 0.0)
                 }
             })
-            .reduce(|| C64::new(0.0, 0.0), |x, y| x + y)
+            .reduce(
+                || (C64::new(0.0, 0.0), 0.0),
+                |(x, lx), (y, ly)| (x + y, lx + ly),
+            )
     } else {
         eval_range(0, half)
     };
 
-    sum * 0.5f64.powi((n - 1) as i32)
+    let scale = 0.5f64.powi((n - 1) as i32);
+    Ok((sum * scale, l1 * scale))
 }
 
 /// Simultaneous computation of all `p` unique `(k-1) × (k-1)` Laplace
@@ -895,7 +957,8 @@ fn glynn_permanent_compressed(
 /// `row_mults` summing to `k - 1` and column multiplicities `col_mults`
 /// summing to `k`, where `p >= 2` and `k >= 2`):
 ///
-/// `out[u] = perm(B[:, [k] \ {col_in_group_u}])`.
+/// `out[u] = perm(B[:, [k] \ {col_in_group_u}])`, and `out_l1[u]` stores the
+/// corresponding Glynn L1 term magnitude for numerical cancellation checks.
 ///
 /// Automatically compares the mixed-radix Gray-code cost along rows vs along
 /// transposed columns and executes the cheaper direction.
@@ -905,19 +968,23 @@ fn simultaneous_laplace_permanents_compressed(
     col_mults: &[usize],
     k: usize,
     out: &mut [C64],
+    out_l1: &mut [f64],
     par_single: bool,
-) {
+) -> Result<(), Error> {
     let q = row_mults.len();
     let p = col_mults.len();
     debug_assert!(k >= 2 && p >= 2 && q >= 1);
     debug_assert_eq!(u_sub.len(), q * p);
     debug_assert_eq!(out.len(), p);
+    debug_assert_eq!(out_l1.len(), p);
 
     if k == 2 {
         // q == 1, p == 2, row_mults == [1], col_mults == [1, 1].
         out[0] = u_sub[1];
         out[1] = u_sub[0];
-        return;
+        out_l1[0] = u_sub[1].norm();
+        out_l1[1] = u_sub[0].norm();
+        return Ok(());
     }
 
     // Estimate work along rows (simultaneous pass) vs along columns (p passes on transpose).
@@ -942,7 +1009,7 @@ fn simultaneous_laplace_permanents_compressed(
     if col_work < row_work {
         let mut t_mat = Vec::with_capacity(p * q);
         let mut t_row_mults = Vec::with_capacity(p);
-        for (u, out_slot) in out.iter_mut().enumerate().take(p) {
+        for u in 0..p {
             t_mat.clear();
             t_row_mults.clear();
             for (v, &mv) in col_mults.iter().enumerate() {
@@ -954,17 +1021,24 @@ fn simultaneous_laplace_permanents_compressed(
                     }
                 }
             }
-            *out_slot =
-                glynn_permanent_compressed(&t_mat, &t_row_mults, row_mults, k - 1, par_single);
+            let (val, l1) =
+                glynn_permanent_compressed(&t_mat, &t_row_mults, row_mults, k - 1, par_single)?;
+            out[u] = val;
+            out_l1[u] = l1;
         }
-        return;
+        return Ok(());
     }
 
     // Fast path when all row multiplicities are 1 and all column multiplicities
     // are 1 (classic collision-free binary Gray code with bit ops).
     if q == k - 1 && p == k {
-        simultaneous_laplace_permanents_binary(u_sub, k, out, par_single);
-        return;
+        return simultaneous_laplace_permanents_binary(u_sub, k, out, out_l1, par_single);
+    }
+
+    if row_half > MAX_GLYNN_GRID_STEPS || row_half > (usize::MAX as u128) {
+        return Err(Error::InvalidArgument(format!(
+            "boson sampling permanent grid ({row_half} steps) exceeds computational limit"
+        )));
     }
 
     // Row-compressed simultaneous mixed-radix Gray-code Laplace pass!
@@ -978,13 +1052,14 @@ fn simultaneous_laplace_permanents_compressed(
         .collect();
     let two_u: Vec<C64> = u_sub.iter().map(|&z| z * 2.0).collect();
 
-    let eval_range = |start: usize, end: usize| -> Vec<C64> {
+    let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
         let (mut a, mut d, mut dir) = decode_mixed_gray(start, row_mults);
         let mut s = vec![C64::new(0.0, 0.0); p];
         let mut pow_full = vec![C64::new(0.0, 0.0); p];
         let mut pow_m1 = vec![C64::new(0.0, 0.0); p];
         let mut prefix = vec![C64::new(0.0, 0.0); p];
         let mut local_out = vec![C64::new(0.0, 0.0); p];
+        let mut local_l1 = vec![0.0f64; p];
 
         let mut parity = 0usize;
         for i in 0..q {
@@ -1017,7 +1092,9 @@ fn simultaneous_laplace_permanents_compressed(
             }
             let mut suf = C64::new(1.0, 0.0);
             for u in (0..p).rev() {
-                local_out[u] += prefix[u] * pow_m1[u] * suf;
+                let term = prefix[u] * pow_m1[u] * suf;
+                local_out[u] += term;
+                local_l1[u] += term.norm();
                 suf *= pow_full[u];
             }
 
@@ -1050,11 +1127,11 @@ fn simultaneous_laplace_permanents_compressed(
                 }
             }
         }
-        local_out
+        (local_out, local_l1)
     };
 
     let scale = 0.5f64.powi((k - 2) as i32);
-    let summed = if par_single && half >= GRID_PAR_MIN_STEPS {
+    let (summed, l1_summed) = if par_single && half >= GRID_PAR_MIN_STEPS {
         let n_chunks = (rayon::current_num_threads() * 4).max(8).min(half);
         let chunk_sz = half.div_ceil(n_chunks);
         (0..n_chunks)
@@ -1065,16 +1142,19 @@ fn simultaneous_laplace_permanents_compressed(
                 if start < end {
                     eval_range(start, end)
                 } else {
-                    vec![C64::new(0.0, 0.0); p]
+                    (vec![C64::new(0.0, 0.0); p], vec![0.0f64; p])
                 }
             })
             .reduce(
-                || vec![C64::new(0.0, 0.0); p],
-                |mut a, b| {
+                || (vec![C64::new(0.0, 0.0); p], vec![0.0f64; p]),
+                |(mut a, mut la), (b, lb)| {
                     for (x, y) in a.iter_mut().zip(b) {
                         *x += y;
                     }
-                    a
+                    for (x, y) in la.iter_mut().zip(lb) {
+                        *x += y;
+                    }
+                    (a, la)
                 },
             )
     } else {
@@ -1084,20 +1164,36 @@ fn simultaneous_laplace_permanents_compressed(
     for (dst, val) in out.iter_mut().zip(summed) {
         *dst = val * scale;
     }
+    for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
+        *dst = val * scale;
+    }
+    Ok(())
 }
 
 /// Specialised binary Gray-code simultaneous Laplace pass for collision-free
 /// `(k - 1) × k` matrices (`row_mults == [1; k-1]`, `col_mults == [1; k]`).
-fn simultaneous_laplace_permanents_binary(b: &[C64], k: usize, out: &mut [C64], par_single: bool) {
+fn simultaneous_laplace_permanents_binary(
+    b: &[C64],
+    k: usize,
+    out: &mut [C64],
+    out_l1: &mut [f64],
+    par_single: bool,
+) -> Result<(), Error> {
     let n_rows = k - 1;
     let n_bits = n_rows - 1; // = k - 2
+    if n_bits >= 56 {
+        return Err(Error::InvalidArgument(format!(
+            "boson sampling binary permanent grid (2^{n_bits} steps) exceeds computational limit"
+        )));
+    }
     let total: usize = 1usize << n_bits;
     let two_b: Vec<C64> = b.iter().map(|&z| z * 2.0).collect();
 
-    let eval_range = |start: usize, end: usize| -> Vec<C64> {
+    let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
         let mut s = vec![C64::new(0.0, 0.0); k];
         let mut prefix = vec![C64::new(0.0, 0.0); k];
         let mut local_out = vec![C64::new(0.0, 0.0); k];
+        let mut local_l1 = vec![0.0f64; k];
 
         let mut gray = start ^ (start >> 1);
         let mut sign = if (gray.count_ones() as usize).is_multiple_of(2) {
@@ -1128,7 +1224,9 @@ fn simultaneous_laplace_permanents_binary(b: &[C64], k: usize, out: &mut [C64], 
             }
             let mut suf = C64::new(1.0, 0.0);
             for j in (0..k).rev() {
-                local_out[j] += prefix[j] * suf;
+                let term = prefix[j] * suf;
+                local_out[j] += term;
+                local_l1[j] += term.norm();
                 suf *= s[j];
             }
 
@@ -1151,14 +1249,14 @@ fn simultaneous_laplace_permanents_binary(b: &[C64], k: usize, out: &mut [C64], 
                 sign = -sign;
             }
         }
-        local_out
+        (local_out, local_l1)
     };
 
     let scale = 0.5f64.powi(n_bits as i32);
-    if par_single && k >= PERM_PAR_MIN_N {
+    let (summed, l1_summed) = if par_single && k >= PERM_PAR_MIN_N {
         let n_chunks = (rayon::current_num_threads() * 4).max(8).min(total);
         let chunk_sz = total.div_ceil(n_chunks);
-        let summed = (0..n_chunks)
+        (0..n_chunks)
             .into_par_iter()
             .map(|c| {
                 let start = c * chunk_sz;
@@ -1166,27 +1264,32 @@ fn simultaneous_laplace_permanents_binary(b: &[C64], k: usize, out: &mut [C64], 
                 if start < end {
                     eval_range(start, end)
                 } else {
-                    vec![C64::new(0.0, 0.0); k]
+                    (vec![C64::new(0.0, 0.0); k], vec![0.0f64; k])
                 }
             })
             .reduce(
-                || vec![C64::new(0.0, 0.0); k],
-                |mut a, b| {
+                || (vec![C64::new(0.0, 0.0); k], vec![0.0f64; k]),
+                |(mut a, mut la), (b, lb)| {
                     for (x, y) in a.iter_mut().zip(b) {
                         *x += y;
                     }
-                    a
+                    for (x, y) in la.iter_mut().zip(lb) {
+                        *x += y;
+                    }
+                    (a, la)
                 },
-            );
-        for (dst, val) in out.iter_mut().zip(summed) {
-            *dst = val * scale;
-        }
+            )
     } else {
-        let summed = eval_range(0, total);
-        for (dst, val) in out.iter_mut().zip(summed) {
-            *dst = val * scale;
-        }
+        eval_range(0, total)
+    };
+
+    for (dst, val) in out.iter_mut().zip(summed) {
+        *dst = val * scale;
     }
+    for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
+        *dst = val * scale;
+    }
+    Ok(())
 }
 
 /// Overflow-free CDF of `Binomial(n, p)` conditioned on `K >= k_min`, indexed
@@ -1342,7 +1445,17 @@ mod tests {
                 .map(|_| C64::new(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0)))
                 .collect();
             let mut got = vec![C64::new(0.0, 0.0); p];
-            simultaneous_laplace_permanents_compressed(&u_sub, row_m, col_m, k, &mut got, false);
+            let mut got_l1 = vec![0.0f64; p];
+            simultaneous_laplace_permanents_compressed(
+                &u_sub,
+                row_m,
+                col_m,
+                k,
+                &mut got,
+                &mut got_l1,
+                false,
+            )
+            .unwrap();
 
             // Compare each unique cofactor against expanded `permanent`.
             for (u, &got_u) in got.iter().enumerate().take(p) {
@@ -1582,5 +1695,52 @@ mod tests {
         assert!((p20 - 0.25).abs() < 0.02, "p20={p20}");
         assert!((p11 - 0.50).abs() < 0.02, "p11={p11}");
         assert!((p02 - 0.25).abs() < 0.02, "p02={p02}");
+    }
+
+    #[test]
+    fn high_multiplicity_hom_parity_and_cancellation_guard() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let u = vec![
+            C64::new(s, 0.0),
+            C64::new(-s, 0.0),
+            C64::new(s, 0.0),
+            C64::new(s, 0.0),
+        ];
+        let sampler = BosonSampler::new(&u, 2).unwrap();
+        let mut rng = StdRng::seed_from_u64(1234);
+
+        // Generalized HOM on [20, 20] and [28, 28]: every output must have even photon counts.
+        for n_each in [20usize, 28usize] {
+            let samples = sampler.sample(&[n_each, n_each], 100, &mut rng).unwrap();
+            for row in samples {
+                assert_eq!(row[0] + row[1], 2 * n_each);
+                assert_eq!(row[0] % 2, 0, "generalized HOM parity violated: {row:?}");
+            }
+        }
+
+        // Very high multiplicity [45, 45] triggers cancellation guard rather than
+        // returning silently corrupted odd outputs or NaN fallbacks.
+        assert!(sampler.sample(&[45, 45], 20, &mut rng).is_err());
+
+        // Grid overflow (when both row and column grids exceed MAX_GLYNN_GRID_STEPS)
+        // is rejected immediately without wrapping usize.
+        let huge_rows = vec![1usize; 64];
+        let mut huge_cols = vec![1usize; 63];
+        huge_cols.push(2); // sums to 65, q=64, p=64, row_grid=2^64, col_grid=3*2^63
+        let u_huge = vec![C64::new(0.1, 0.0); 64 * 64];
+        let mut out = vec![C64::new(0.0, 0.0); 64];
+        let mut out_l1 = vec![0.0; 64];
+        assert!(
+            simultaneous_laplace_permanents_compressed(
+                &u_huge,
+                &huge_rows,
+                &huge_cols,
+                65,
+                &mut out,
+                &mut out_l1,
+                false,
+            )
+            .is_err()
+        );
     }
 }

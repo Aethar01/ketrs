@@ -90,6 +90,38 @@ impl DimTable {
         })
     }
 
+    /// Build a `DimTable` whose entries saturate at `usize::MAX` on overflow
+    /// (allowing callers to check overflow only for `(m, k)` pairs actually
+    /// reached at run time).
+    pub(crate) fn new_saturating(max_m: usize, max_n: usize) -> Result<Self, Error> {
+        let stride = max_n.checked_add(1).ok_or_else(|| {
+            Error::InvalidArgument(format!("photon count {max_n} overflows usize"))
+        })?;
+        let table_len = max_m
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "FixedNFockState table for ({max_m}, {max_n}) overflows usize"
+                ))
+            })?;
+        let mut table = vec![0usize; table_len];
+        for m in 0..=max_m {
+            table[m * stride] = 1;
+        }
+        for m in 1..=max_m {
+            for k in 1..=max_n {
+                table[m * stride + k] =
+                    table[(m - 1) * stride + k].saturating_add(table[m * stride + (k - 1)]);
+            }
+        }
+        Ok(DimTable {
+            max_m,
+            max_n,
+            table,
+        })
+    }
+
     #[inline(always)]
     pub(crate) fn dim(&self, m: usize, k: usize) -> usize {
         debug_assert!(m <= self.max_m && k <= self.max_n);
@@ -1227,7 +1259,8 @@ fn fuse_passive_op(u: &mut [C64], m: usize, op: &ModeOp) -> Result<(), Error> {
 
 /// Fill pre-allocated `blocks` (`0..=max_n`, where `blocks[s]` has length
 /// `(s + 1)²`) with the 2-mode unitary blocks for `u2 = [u00, u01, u10, u11]`
-/// using precomputed `sqrt_t` (`sqrt_t.len() > max_n`).
+/// using precomputed `sqrt_t` (`sqrt_t.len() > max_n`). Reuses existing inner
+/// allocations without clearing when `max_n` fluctuates.
 pub(crate) fn build_two_mode_blocks_into(
     u2: &[C64; 4],
     max_n: usize,
@@ -1235,19 +1268,54 @@ pub(crate) fn build_two_mode_blocks_into(
     sqrt_t: &[f64],
 ) {
     let zero = C64::new(0.0, 0.0);
-    if blocks.len() != max_n + 1 {
-        blocks.clear();
-        blocks.reserve(max_n + 1);
-        for s in 0..=max_n {
+    if blocks.len() <= max_n {
+        blocks.reserve(max_n + 1 - blocks.len());
+        for s in blocks.len()..=max_n {
             blocks.push(vec![zero; (s + 1) * (s + 1)]);
         }
     }
     blocks[0][0] = C64::new(1.0, 0.0);
+    compute_two_mode_blocks_range(u2, 1, max_n, blocks, sqrt_t);
+}
 
+/// Extend an already-populated `blocks` cache for a fixed `u2` from its current
+/// length up to `max_n` without recomputing existing sectors `0..blocks.len()`.
+pub(crate) fn extend_two_mode_blocks_into(
+    u2: &[C64; 4],
+    max_n: usize,
+    blocks: &mut Vec<Vec<C64>>,
+    sqrt_t: &[f64],
+) {
+    let old_len = blocks.len();
+    if old_len > max_n {
+        return;
+    }
+    let zero = C64::new(0.0, 0.0);
+    blocks.reserve(max_n + 1 - old_len);
+    for s in old_len..=max_n {
+        blocks.push(vec![zero; (s + 1) * (s + 1)]);
+    }
+    let start_s = if old_len == 0 {
+        blocks[0][0] = C64::new(1.0, 0.0);
+        1
+    } else {
+        old_len
+    };
+    compute_two_mode_blocks_range(u2, start_s, max_n, blocks, sqrt_t);
+}
+
+fn compute_two_mode_blocks_range(
+    u2: &[C64; 4],
+    start_s: usize,
+    max_n: usize,
+    blocks: &mut [Vec<C64>],
+    sqrt_t: &[f64],
+) {
+    let zero = C64::new(0.0, 0.0);
     let col0 = [u2[0], u2[2]]; // a_0† -> u00 a_0† + u10 a_1†
     let col1 = [u2[1], u2[3]]; // a_1† -> u01 a_0† + u11 a_1†
 
-    for s in 1..=max_n {
+    for s in start_s..=max_n {
         let s1 = s + 1;
         let (head, tail) = blocks.split_at_mut(s);
         let prev = &head[s - 1];

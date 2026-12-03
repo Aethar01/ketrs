@@ -573,8 +573,11 @@ def test_tbi_builders_pseudo_pnr_and_banded_gbs():
     want_mean = 4.0 * (1.0 - (1.0 - 0.75 / 4.0) ** 4)
     assert abs(float(clicks.mean()) - want_mean) < 0.04
 
-    # Banded Gaussian TBI -> planner flags window_width=2 and sample_gbs_pnr runs fast
-    sq = [ketrs.ModeState.squeezed(0.4, 0.0) for _ in range(12)]
+    # Local Gaussian TBI with non-uniform squeezing -> planner flags window_width=2
+    sq = [
+        ketrs.ModeState.squeezed(0.25 + 0.05 * (i % 4), 0.3 if i % 2 else 0.0)
+        for i in range(12)
+    ]
     gbs_meas = ketrs.time_bin_interferometer(
         12, [1], [0.5] * 11, input_state=sq, measure="photons"
     )
@@ -588,4 +591,12 @@ def test_tbi_builders_pseudo_pnr_and_banded_gbs():
     gst = ketrs.GaussianState.from_circuit(gbs_circ)
     gbs_samples = ketrs.sample_gbs_pnr(gst, shots=300, max_photons=10, seed=41)
     assert gbs_samples.shape == (300, 12)
+
+    # Validation edge cases: bool inputs and overflowing float counts rejected cleanly
+    with pytest.raises(ValueError):
+        ketrs.pseudo_pnr(np.array([[1e300]], dtype=np.float64), n_detectors=4)
+    with pytest.raises(ValueError):
+        ketrs.pseudo_pnr(np.array([[True, False]]), n_detectors=4)
+    with pytest.raises(ValueError):
+        ketrs.time_bin_interferometer(2, [1], [0.5], input_state=[True, False])
 

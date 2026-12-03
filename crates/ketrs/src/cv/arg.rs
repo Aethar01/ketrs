@@ -77,12 +77,18 @@ impl Arg {
                 result,
                 scale,
                 offset,
-            } => results
-                .get(result.0)
-                .map(|m| scale * m + offset)
-                .ok_or_else(|| {
+            } => {
+                let m = results.get(result.0).ok_or_else(|| {
                     Error::InvalidArgument(format!("result {} not measured yet", result.0))
-                }),
+                })?;
+                let val = scale * m + offset;
+                if !val.is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "feed-forward argument evaluated to non-finite value {val}"
+                    )));
+                }
+                Ok(val)
+            }
         }
     }
 

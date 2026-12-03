@@ -13,8 +13,8 @@ use super::arg::Arg;
 use super::circuit::{Measurement, ModeCircuit, ModeOp};
 use super::fixed_n::{
     DimTable, FixedNFockState, apply_cross_kerr_rec, apply_diagonal_one_mode,
-    build_two_mode_blocks, build_two_mode_blocks_into, givens_decompose, pattern_index,
-    visit_mode_occ,
+    build_two_mode_blocks, build_two_mode_blocks_into, extend_two_mode_blocks_into,
+    givens_decompose, pattern_index, visit_mode_occ,
 };
 use super::fock::{
     HeterodyneScratch, HomodyneScratch, PackedDiffBlocks, PackedSumBlocks, PrecompiledQuadProduct2,
@@ -69,8 +69,9 @@ impl WindowSampler {
     /// window width while preserving original measurement result column order.
     /// Dispatches passive product-Fock circuits to an exact cutoff-free Markov
     /// kernel, multi-loop number-conserving Fock circuits to an exact dynamic
-    /// fixed-`N` active-sector kernel, and general CV circuits to the
-    /// precompiled cutoff Fock engine.
+    /// fixed-`N` active-sector kernel (both of which ignore `cutoff` and return
+    /// untruncated photon numbers), and general CV circuits to the precompiled
+    /// cutoff Fock engine.
     pub fn sample<R: Rng + ?Sized>(
         circuit: &ModeCircuit,
         cutoff: usize,
@@ -917,6 +918,11 @@ impl CompiledMarkovPlan {
                     theta,
                 } => {
                     let tv = theta.evaluate(&results)?;
+                    if !tv.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "feed-forward beam-splitter angle evaluated to non-finite value {tv}"
+                        )));
+                    }
                     let (sv, cv) = tv.sin_cos();
                     let t = (cv * cv).clamp(0.0, 1.0);
                     let r = (sv * sv).clamp(0.0, 1.0);
@@ -989,6 +995,14 @@ const FIXED_N_PRECOMP_MAX_N: usize = 16;
 
 /// Initial `DimTable` photon capacity per worker workspace (grows on demand).
 const FIXED_N_INIT_MAX_N: usize = 16;
+
+/// Maximum fixed-`N` active sector dimension (`16,777,216` amplitudes, ~512 MiB
+/// across `amps` + `scratch`) before returning an error instead of aborting on OOM.
+const MAX_FIXED_N_WINDOW_DIM: usize = 1 << 24;
+
+/// Maximum per-worker memory budget (16 MiB) for caching extended static 2-mode
+/// blocks above `FIXED_N_PRECOMP_MAX_N`; beyond this cap, gates reuse `dyn_blocks`.
+const FIXED_N_EXT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 struct PrecompTwoMode {
     u2: [C64; 4],
@@ -1072,6 +1086,10 @@ struct FixedNWindowWorkspace {
     probs: Vec<f64>,
     jump_probs: Vec<f64>,
     kraus_coeffs: Vec<f64>,
+    /// Per-gate extended static 2-mode block caches for `cur_n > FIXED_N_PRECOMP_MAX_N`
+    /// (bounded by `FIXED_N_EXT_CACHE_MAX_BYTES` per worker).
+    static_block_ext: Vec<Vec<Vec<C64>>>,
+    static_block_ext_bytes: usize,
     dyn_blocks: Vec<Vec<C64>>,
     other_modes: Vec<usize>,
     pat: Vec<usize>,
@@ -1083,13 +1101,15 @@ impl FixedNWindowWorkspace {
     fn new(plan: &CompiledFixedNWindowPlan) -> Result<Self, Error> {
         let max_w = plan.max_w;
         let max_n = plan.init_max_n;
-        let dims = DimTable::new(max_w, max_n)?;
+        let dims = DimTable::new_saturating(max_w, max_n)?;
         let sqrt_t: Vec<f64> = (0..=max_n).map(|k| (k as f64).sqrt()).collect();
         let mut log_fact = vec![0.0f64; max_n + 1];
         for i in 1..=max_n {
             log_fact[i] = log_fact[i - 1] + (i as f64).ln();
         }
-        let init_len = dims.dim(max_w.min(2), max_n.min(4)).max(1);
+        let init_len = dims
+            .dim(max_w.min(2), max_n.min(4))
+            .clamp(1, MAX_FIXED_N_WINDOW_DIM);
         let zero = C64::new(0.0, 0.0);
         Ok(FixedNWindowWorkspace {
             max_w,
@@ -1103,6 +1123,8 @@ impl FixedNWindowWorkspace {
             probs: vec![0.0; max_n + 1],
             jump_probs: vec![0.0; max_n + 1],
             kraus_coeffs: vec![0.0; max_n + 1],
+            static_block_ext: vec![Vec::new(); plan.two_mode_ops.len()],
+            static_block_ext_bytes: 0,
             dyn_blocks: Vec::new(),
             other_modes: Vec::with_capacity(max_w),
             pat: vec![0usize; max_w],
@@ -1114,12 +1136,12 @@ impl FixedNWindowWorkspace {
     fn ensure_capacity(&mut self, w: usize, n: usize) -> Result<(), Error> {
         if n > self.max_n {
             let doubled = n.saturating_mul(2);
-            let target_n = if FixedNFockState::basis_dim(self.max_w, doubled) <= 65_536 {
+            let target_n = if FixedNFockState::basis_dim(w, doubled) <= 65_536 {
                 doubled
             } else {
                 n
             };
-            self.dims = DimTable::new(self.max_w, target_n)?;
+            self.dims = DimTable::new_saturating(self.max_w, target_n)?;
             let old_len = self.sqrt_t.len();
             self.sqrt_t.reserve(target_n + 1 - old_len);
             self.log_fact.reserve(target_n + 1 - old_len);
@@ -1138,10 +1160,9 @@ impl FixedNWindowWorkspace {
             self.max_n = target_n;
         }
         let needed = self.dims.dim(w, n);
-        let bytes = needed.checked_mul(2 * std::mem::size_of::<C64>());
-        if bytes.is_none_or(|b| b > isize::MAX as usize) {
+        if needed == usize::MAX || needed > MAX_FIXED_N_WINDOW_DIM {
             return Err(Error::InvalidArgument(format!(
-                "WindowSampler fixed-N active sector C({w}+{n}-1, {n}) = {needed} exceeds addressable memory"
+                "WindowSampler fixed-N active sector C({w}+{n}-1, {n}) = {needed} exceeds limit ({MAX_FIXED_N_WINDOW_DIM})"
             )));
         }
         if self.amps.len() < needed {
@@ -1632,8 +1653,8 @@ impl CompiledFixedNWindowPlan {
         }
 
         let init_max_n = total_input_n.min(FIXED_N_INIT_MAX_N);
-        // Validate initial DimTable construction up front.
-        let _ = DimTable::new(max_w, init_max_n)?;
+        // Validate initial DimTable dimensions fit in usize.
+        let _ = DimTable::new_saturating(max_w, init_max_n)?;
 
         Ok(Some(CompiledFixedNWindowPlan {
             max_w,
@@ -1702,6 +1723,11 @@ impl CompiledFixedNWindowPlan {
                 }
                 FixedNOp::RotationDynamic { slot, phi } => {
                     let v = phi.evaluate(&results)?;
+                    if !v.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "feed-forward rotation angle evaluated to non-finite value {v}"
+                        )));
+                    }
                     if v != 0.0 && cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
                         for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
@@ -1735,6 +1761,11 @@ impl CompiledFixedNWindowPlan {
                 }
                 FixedNOp::KerrDynamic { slot, kappa } => {
                     let v = kappa.evaluate(&results)?;
+                    if !v.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "feed-forward Kerr strength evaluated to non-finite value {v}"
+                        )));
+                    }
                     if v != 0.0 && cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
                         for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
@@ -1780,6 +1811,11 @@ impl CompiledFixedNWindowPlan {
                     kappa,
                 } => {
                     let v = kappa.evaluate(&results)?;
+                    if !v.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "feed-forward CrossKerr strength evaluated to non-finite value {v}"
+                        )));
+                    }
                     if v != 0.0 && cur_n >= 2 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
                         let (lo, hi) = if slot_a < slot_b {
@@ -1806,17 +1842,38 @@ impl CompiledFixedNWindowPlan {
                 } => {
                     if cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
-                        let op_data = &self.two_mode_ops[block_idx as usize];
+                        let bidx = block_idx as usize;
+                        let op_data = &self.two_mode_ops[bidx];
                         let blocks: &[Vec<C64>] = if cur_n < op_data.blocks.len() {
                             &op_data.blocks
+                        } else if cur_n < ws.static_block_ext[bidx].len() {
+                            &ws.static_block_ext[bidx]
                         } else {
-                            build_two_mode_blocks_into(
-                                &op_data.u2,
-                                cur_n,
-                                &mut ws.dyn_blocks,
-                                &ws.sqrt_t,
-                            );
-                            &ws.dyn_blocks
+                            let old_len = ws.static_block_ext[bidx].len();
+                            let added_elems: usize = (old_len..=cur_n)
+                                .map(|s| (s + 1).saturating_mul(s + 1))
+                                .fold(0usize, usize::saturating_add);
+                            let added_bytes =
+                                added_elems.saturating_mul(std::mem::size_of::<C64>());
+                            if ws.static_block_ext_bytes.saturating_add(added_bytes)
+                                <= FIXED_N_EXT_CACHE_MAX_BYTES
+                            {
+                                let ext = &mut ws.static_block_ext[bidx];
+                                if ext.is_empty() {
+                                    *ext = op_data.blocks.clone();
+                                }
+                                extend_two_mode_blocks_into(&op_data.u2, cur_n, ext, &ws.sqrt_t);
+                                ws.static_block_ext_bytes += added_bytes;
+                                ext
+                            } else {
+                                build_two_mode_blocks_into(
+                                    &op_data.u2,
+                                    cur_n,
+                                    &mut ws.dyn_blocks,
+                                    &ws.sqrt_t,
+                                );
+                                &ws.dyn_blocks
+                            }
                         };
                         apply_two_mode_blocks_fixed_n(
                             cur_w,
@@ -1842,6 +1899,11 @@ impl CompiledFixedNWindowPlan {
                 } => {
                     let tv = theta.evaluate(&results)?;
                     let pv = phi.evaluate(&results)?;
+                    if !tv.is_finite() || !pv.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "feed-forward beam-splitter parameters ({tv}, {pv}) must be finite"
+                        )));
+                    }
                     if tv != 0.0 && cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
                         let t = C64::new(tv.cos(), 0.0);
@@ -5077,5 +5139,53 @@ mod tests {
                 "scheduled dense FF col {col}: window={mw:.4} vs fock={mf:.4}"
             );
         }
+    }
+
+    #[test]
+    fn fixed_n_window_handles_disjoint_peak_n_and_peak_w_and_rejects_nonfinite_ff() {
+        // M1 regression: 100 photons in a 2-mode prefix followed by a 20-mode
+        // passive block with only 3 photons. C(20+100-1, 100) overflows usize,
+        // yet the actual sectors C(2+100-1, 100)=101 and C(20+3-1, 3)=1540 are tiny!
+        let mut c = ModeCircuit::new(22);
+        c.set_input(0, ModeState::Fock(100)).unwrap();
+        c.beam_splitter(0.7, 0.1, 0, 1);
+        c.measure_photons(0);
+        c.measure_photons(1);
+        c.set_input(2, ModeState::Fock(1)).unwrap();
+        c.set_input(3, ModeState::Fock(1)).unwrap();
+        c.set_input(4, ModeState::Fock(1)).unwrap();
+        let modes: Vec<usize> = (2..22).collect();
+        let mut eye = vec![C64::new(0.0, 0.0); 20 * 20];
+        for i in 0..20 {
+            eye[i * 20 + i] = C64::new(1.0, 0.0);
+        }
+        c.passive(&modes, eye).unwrap();
+        for m in 2..22 {
+            c.measure_photons(m);
+        }
+        let mut rng = StdRng::seed_from_u64(707);
+        let samples = WindowSampler::sample(&c, 4, 8, &mut rng).unwrap();
+        assert_eq!(samples.len(), 8);
+        for row in samples {
+            assert_eq!((row[0] + row[1]).round() as usize, 100);
+            let tail_sum: usize = row[2..].iter().map(|&v| v.round() as usize).sum();
+            assert_eq!(tail_sum, 3);
+        }
+
+        // L1 regression: non-finite feed-forward scale is rejected by circuit builder.
+        let mut c_inf = ModeCircuit::new(2);
+        c_inf.set_input(0, ModeState::Fock(1)).unwrap();
+        let m0 = c_inf.measure_photons(0);
+        assert!(
+            c_inf
+                .push(ModeOp::TwoModeGate {
+                    gate: TwoModeGate::BeamSplitter {
+                        theta: m0 * f64::INFINITY,
+                        phi: Arg::Value(0.0),
+                    },
+                    modes: [0, 1],
+                })
+                .is_err()
+        );
     }
 }
