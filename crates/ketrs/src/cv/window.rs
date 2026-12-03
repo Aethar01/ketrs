@@ -40,7 +40,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Binomial, Distribution, StandardNormal};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 /// Minimum shot count for parallelising independent window trajectories.
@@ -51,53 +52,25 @@ pub struct WindowSampler;
 
 impl WindowSampler {
     /// Peak number of simultaneously active modes `W` needed to simulate
-    /// `circuit` with the sliding-window schedule.
+    /// `circuit` with the causal sliding-window schedule.
     ///
-    /// A mode becomes active at the first operation that touches it and is
-    /// freed immediately after any destructive measurement (which leaves it in
-    /// vacuum) or after the last operation that touches it.
+    /// Automatically reorders commuting operations and pulls measurements as
+    /// early as mode and classical feed-forward dependencies allow, minimizing
+    /// peak simultaneous live modes while preserving exact circuit semantics.
     pub fn max_window_width(circuit: &ModeCircuit) -> usize {
-        let m = circuit.n_modes();
-        let ops = circuit.ops();
-        let last_use = compute_last_use(m, ops);
-        let mut active = vec![false; m];
-        let mut cur = 0usize;
-        let mut max_w = 0usize;
-
-        for (step, op) in ops.iter().enumerate() {
-            for mode in op.modes() {
-                if !active[mode] {
-                    active[mode] = true;
-                    cur += 1;
-                    max_w = max_w.max(cur);
-                }
-            }
-            if let ModeOp::Measure { mode, .. } = *op {
-                if active[mode] {
-                    active[mode] = false;
-                    cur -= 1;
-                }
-            } else {
-                for mode in op.modes() {
-                    if last_use[mode] == Some(step) && active[mode] {
-                        active[mode] = false;
-                        cur -= 1;
-                    }
-                }
-            }
-        }
-        max_w
+        let order = schedule_for_liveness(circuit);
+        window_width_for_order(circuit.n_modes(), circuit.ops(), &order)
     }
 
     /// Sample `shots` independent measurement trajectories from a bound
     /// `ModeCircuit` using the sliding-window engine.
     ///
-    /// Automatically dispatches passive Fock-input circuits whose beam
-    /// splitters collapse to product Fock states after each step (such as
-    /// single-loop time-bin interferometers) to an exact, cutoff-free scalar
-    /// Fock-Markov kernel, falling back to the general cutoff Fock engine for
-    /// arbitrary gates, all 4 measurement types (homodyne, heterodyne,
-    /// photon counting, threshold), and mid-circuit feed-forward.
+    /// Automatically applies causal liveness scheduling to minimize the active
+    /// window width while preserving original measurement result column order.
+    /// Dispatches passive product-Fock circuits to an exact cutoff-free Markov
+    /// kernel, multi-loop number-conserving Fock circuits to an exact dynamic
+    /// fixed-`N` active-sector kernel, and general CV circuits to the
+    /// precompiled cutoff Fock engine.
     pub fn sample<R: Rng + ?Sized>(
         circuit: &ModeCircuit,
         cutoff: usize,
@@ -127,15 +100,17 @@ impl WindowSampler {
             return Ok(Vec::new());
         }
 
+        let order = schedule_for_liveness(circuit);
+
         // Fast path 1: exact scalar product-Fock / classical-Markov execution
         // (zero Fock-cutoff truncation, O(S) per beam splitter).
-        if let Some(markov_plan) = CompiledMarkovPlan::try_compile(circuit)? {
+        if let Some(markov_plan) = CompiledMarkovPlan::try_compile(circuit, &order)? {
             return markov_plan.sample(shots, rng);
         }
 
         // Fast path 2: exact fixed-N active sector for multi-loop number-conserving
         // Fock circuits (including pure photon loss & dephasing, zero cutoff error).
-        if let Some(fixed_n_plan) = CompiledFixedNWindowPlan::try_compile(circuit)? {
+        if let Some(fixed_n_plan) = CompiledFixedNWindowPlan::try_compile(circuit, &order)? {
             return fixed_n_plan.sample(shots, rng);
         }
 
@@ -152,7 +127,7 @@ impl WindowSampler {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let plan = CompiledWindowPlan::compile(circuit, cutoff, input_amps)?;
+        let plan = CompiledWindowPlan::compile(circuit, &order, cutoff, input_amps)?;
 
         if shots >= WINDOW_PAR_MIN_SHOTS {
             let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
@@ -599,6 +574,7 @@ enum MarkovOp {
     MeasurePnr {
         slot: u32,
         threshold: bool,
+        result_slot: u32,
     },
 }
 
@@ -633,7 +609,7 @@ impl CompiledMarkovPlan {
     /// a non-trivial beam splitter enters another entangling 2-mode gate before
     /// one of the two entangled modes is collapsed in the Fock basis (measured
     /// or retired).
-    fn try_compile(circuit: &ModeCircuit) -> Result<Option<Self>, Error> {
+    fn try_compile(circuit: &ModeCircuit, order: &[usize]) -> Result<Option<Self>, Error> {
         let m = circuit.n_modes();
         let mut init_counts = Vec::with_capacity(m);
         for s in circuit.inputs() {
@@ -647,7 +623,7 @@ impl CompiledMarkovPlan {
         }
 
         let circuit_ops = circuit.ops();
-        let last_use = compute_last_use(m, circuit_ops);
+        let last_use = compute_last_use_scheduled(m, circuit_ops, order);
 
         let mut mode_slot: Vec<Option<u32>> = vec![None; m];
         let mut free_slots: Vec<u32> = Vec::new();
@@ -706,7 +682,8 @@ impl CompiledMarkovPlan {
             })
         };
 
-        for (step, op) in circuit_ops.iter().enumerate() {
+        for (step, &orig_idx) in order.iter().enumerate() {
+            let op = &circuit_ops[orig_idx];
             let op_modes = op.modes();
             for &mode in &op_modes {
                 alloc_slot(
@@ -864,7 +841,9 @@ impl CompiledMarkovPlan {
                     }
                 }
                 ModeOp::Measure {
-                    mode, measurement, ..
+                    mode,
+                    measurement,
+                    result,
                 } => {
                     let threshold = match *measurement {
                         Measurement::PhotonCount => false,
@@ -873,7 +852,11 @@ impl CompiledMarkovPlan {
                     };
                     let slot = mode_slot[*mode].take().expect("mode must be active");
                     collapse_mode(*mode, &mut entangled_partner);
-                    ops.push(MarkovOp::MeasurePnr { slot, threshold });
+                    ops.push(MarkovOp::MeasurePnr {
+                        slot,
+                        threshold,
+                        result_slot: *result as u32,
+                    });
                     free_slots.push(slot);
                     continue;
                 }
@@ -899,7 +882,7 @@ impl CompiledMarkovPlan {
     }
 
     fn run_shot(&self, ws: &mut MarkovWorkspace, rng: &mut StdRng) -> Result<Vec<f64>, Error> {
-        let mut results = Vec::with_capacity(self.n_results);
+        let mut results = vec![0.0f64; self.n_results];
         for op in &self.ops {
             match *op {
                 MarkovOp::SetSlot { slot, count } => {
@@ -952,13 +935,17 @@ impl CompiledMarkovPlan {
                         ws.counts[slot as usize] = sample_binomial(n, eta, rng);
                     }
                 }
-                MarkovOp::MeasurePnr { slot, threshold } => {
+                MarkovOp::MeasurePnr {
+                    slot,
+                    threshold,
+                    result_slot,
+                } => {
                     let k = ws.counts[slot as usize];
-                    results.push(if threshold {
+                    results[result_slot as usize] = if threshold {
                         if k > 0 { 1.0 } else { 0.0 }
                     } else {
                         k as f64
-                    });
+                    };
                 }
             }
         }
@@ -1058,6 +1045,7 @@ enum FixedNOp {
     MeasurePnr {
         slot: u32,
         threshold: bool,
+        result_slot: u32,
     },
     Retire {
         slot: u32,
@@ -1400,7 +1388,7 @@ impl CompiledFixedNWindowPlan {
     /// `Passive`), every noise channel is pure photon loss (`Loss`,
     /// `ThermalLoss { mean_photons: 0.0 }`) or `Dephasing`, and every
     /// measurement is `PhotonCount` or `Threshold`.
-    fn try_compile(circuit: &ModeCircuit) -> Result<Option<Self>, Error> {
+    fn try_compile(circuit: &ModeCircuit, order: &[usize]) -> Result<Option<Self>, Error> {
         let m = circuit.n_modes();
         let mut init_counts = Vec::with_capacity(m);
         let mut total_input_n = 0usize;
@@ -1418,7 +1406,7 @@ impl CompiledFixedNWindowPlan {
         }
 
         let circuit_ops = circuit.ops();
-        let last_use = compute_last_use(m, circuit_ops);
+        let last_use = compute_last_use_scheduled(m, circuit_ops, order);
         let precomp_max_n = total_input_n.min(FIXED_N_PRECOMP_MAX_N);
 
         let mut two_mode_ops: Vec<PrecompTwoMode> = Vec::new();
@@ -1441,7 +1429,8 @@ impl CompiledFixedNWindowPlan {
         let mut max_w = 0usize;
         let mut ops: Vec<FixedNOp> = Vec::with_capacity(circuit_ops.len() * 2);
 
-        for (step, op) in circuit_ops.iter().enumerate() {
+        for (step, &orig_idx) in order.iter().enumerate() {
+            let op = &circuit_ops[orig_idx];
             let op_modes = op.modes();
             for &mode in &op_modes {
                 if !active_modes.contains(&mode) {
@@ -1612,7 +1601,9 @@ impl CompiledFixedNWindowPlan {
                     }
                 }
                 ModeOp::Measure {
-                    mode, measurement, ..
+                    mode,
+                    measurement,
+                    result,
                 } => {
                     let threshold = match *measurement {
                         Measurement::PhotonCount => false,
@@ -1623,6 +1614,7 @@ impl CompiledFixedNWindowPlan {
                     ops.push(FixedNOp::MeasurePnr {
                         slot: slot as u32,
                         threshold,
+                        result_slot: *result as u32,
                     });
                     active_modes.remove(slot);
                     continue;
@@ -1662,7 +1654,7 @@ impl CompiledFixedNWindowPlan {
         ws.amps[0] = one;
         let mut cur_w = 0usize;
         let mut cur_n = 0usize;
-        let mut results = Vec::with_capacity(self.n_results);
+        let mut results = vec![0.0f64; self.n_results];
 
         for op in &self.ops {
             match *op {
@@ -1987,7 +1979,11 @@ impl CompiledFixedNWindowPlan {
                     std::mem::swap(&mut ws.amps, &mut ws.scratch);
                     cur_n = next_n;
                 }
-                FixedNOp::MeasurePnr { slot, threshold } => {
+                FixedNOp::MeasurePnr {
+                    slot,
+                    threshold,
+                    result_slot,
+                } => {
                     let k = if cur_w == 1 {
                         let out_k = cur_n;
                         cur_w = 0;
@@ -2051,11 +2047,11 @@ impl CompiledFixedNWindowPlan {
                         cur_n = next_n;
                         outcome
                     };
-                    results.push(if threshold {
+                    results[result_slot as usize] = if threshold {
                         if k > 0 { 1.0 } else { 0.0 }
                     } else {
                         k as f64
-                    });
+                    };
                 }
                 FixedNOp::Retire { slot } => {
                     if cur_w == 1 {
@@ -2230,17 +2226,21 @@ enum CompiledOp {
     MeasurePnr {
         slot: u32,
         threshold: bool,
+        result_slot: u32,
     },
     MeasureHomodyneStatic {
         slot: u32,
         rot_idx: Option<u32>,
+        result_slot: u32,
     },
     MeasureHomodyneDynamic {
         slot: u32,
         arg_idx: u32,
+        result_slot: u32,
     },
     MeasureHeterodyne {
         slot: u32,
+        result_slot: u32,
     },
     Retire {
         slot: u32,
@@ -2337,12 +2337,13 @@ enum InputKind {
 impl CompiledWindowPlan {
     fn compile(
         circuit: &ModeCircuit,
+        order: &[usize],
         cutoff: usize,
         input_amps: Vec<Vec<C64>>,
     ) -> Result<Self, Error> {
         let m = circuit.n_modes();
         let circuit_ops = circuit.ops();
-        let last_use = compute_last_use(m, circuit_ops);
+        let last_use = compute_last_use_scheduled(m, circuit_ops, order);
         let sqrt_len = cutoff.max(2 * cutoff.saturating_sub(1));
         let (sqrt_t, inv_sqrt) = fock_sqrt_tables(sqrt_len);
 
@@ -2427,7 +2428,8 @@ impl CompiledWindowPlan {
         let mut max_w = 0usize;
         let mut compiled_ops: Vec<CompiledOp> = Vec::with_capacity(circuit_ops.len() * 2);
 
-        for (step, op) in circuit_ops.iter().enumerate() {
+        for (step, &orig_idx) in order.iter().enumerate() {
+            let op = &circuit_ops[orig_idx];
             debug_assert!(!op.args().iter().any(|a| matches!(a, Arg::Parameter { .. })));
 
             // Ensure every mode touched by `op` is present in `active_modes`.
@@ -2851,21 +2853,26 @@ impl CompiledWindowPlan {
                     }
                 }
                 ModeOp::Measure {
-                    mode, measurement, ..
+                    mode,
+                    measurement,
+                    result,
                 } => {
                     let slot = slot_of(&active_modes, *mode);
                     let slot_u32 = slot as u32;
+                    let result_slot = *result as u32;
                     match *measurement {
                         Measurement::PhotonCount => {
                             compiled_ops.push(CompiledOp::MeasurePnr {
                                 slot: slot_u32,
                                 threshold: false,
+                                result_slot,
                             });
                         }
                         Measurement::Threshold => {
                             compiled_ops.push(CompiledOp::MeasurePnr {
                                 slot: slot_u32,
                                 threshold: true,
+                                result_slot,
                             });
                         }
                         Measurement::Homodyne { phi } => {
@@ -2877,6 +2884,7 @@ impl CompiledWindowPlan {
                                 compiled_ops.push(CompiledOp::MeasureHomodyneStatic {
                                     slot: slot_u32,
                                     rot_idx,
+                                    result_slot,
                                 });
                             } else {
                                 let arg_idx = dyn_homodyne_args.len() as u32;
@@ -2884,11 +2892,15 @@ impl CompiledWindowPlan {
                                 compiled_ops.push(CompiledOp::MeasureHomodyneDynamic {
                                     slot: slot_u32,
                                     arg_idx,
+                                    result_slot,
                                 });
                             }
                         }
                         Measurement::Heterodyne => {
-                            compiled_ops.push(CompiledOp::MeasureHeterodyne { slot: slot_u32 });
+                            compiled_ops.push(CompiledOp::MeasureHeterodyne {
+                                slot: slot_u32,
+                                result_slot,
+                            });
                         }
                     }
                     active_modes.remove(slot);
@@ -2966,7 +2978,7 @@ impl CompiledWindowPlan {
         #[cfg(debug_assertions)]
         let mut cur_n_modes = 0usize;
         let mut cur_len = 1usize;
-        let mut results = Vec::with_capacity(self.n_results);
+        let mut results = vec![0.0f64; self.n_results];
 
         for op in &self.ops {
             #[cfg(debug_assertions)]
@@ -3435,7 +3447,11 @@ impl CompiledWindowPlan {
                         );
                     }
                 }
-                CompiledOp::MeasurePnr { slot, threshold } => {
+                CompiledOp::MeasurePnr {
+                    slot,
+                    threshold,
+                    result_slot,
+                } => {
                     let next_len = cur_len / d;
                     let k = measure_photons_and_drop(
                         &ws.amps[..cur_len],
@@ -3451,13 +3467,17 @@ impl CompiledWindowPlan {
                         cur_n_modes -= 1;
                     }
                     cur_len = next_len;
-                    results.push(if threshold {
+                    results[result_slot as usize] = if threshold {
                         if k > 0 { 1.0 } else { 0.0 }
                     } else {
                         k as f64
-                    });
+                    };
                 }
-                CompiledOp::MeasureHomodyneStatic { slot, rot_idx } => {
+                CompiledOp::MeasureHomodyneStatic {
+                    slot,
+                    rot_idx,
+                    result_slot,
+                } => {
                     let next_len = cur_len / d;
                     let rot = rot_idx.map(|i| self.phase_tables[i as usize].as_slice());
                     let q = measure_homodyne_and_drop(
@@ -3479,9 +3499,13 @@ impl CompiledWindowPlan {
                         cur_n_modes -= 1;
                     }
                     cur_len = next_len;
-                    results.push(q);
+                    results[result_slot as usize] = q;
                 }
-                CompiledOp::MeasureHomodyneDynamic { slot, arg_idx } => {
+                CompiledOp::MeasureHomodyneDynamic {
+                    slot,
+                    arg_idx,
+                    result_slot,
+                } => {
                     let angle = self.dyn_homodyne_args[arg_idx as usize].evaluate(&results)?;
                     let next_len = cur_len / d;
                     let q = measure_homodyne_and_drop(
@@ -3503,9 +3527,9 @@ impl CompiledWindowPlan {
                         cur_n_modes -= 1;
                     }
                     cur_len = next_len;
-                    results.push(q);
+                    results[result_slot as usize] = q;
                 }
-                CompiledOp::MeasureHeterodyne { slot } => {
+                CompiledOp::MeasureHeterodyne { slot, result_slot } => {
                     let next_len = cur_len / d;
                     let (re, im) = measure_heterodyne_and_drop(
                         &ws.amps[..cur_len],
@@ -3522,8 +3546,9 @@ impl CompiledWindowPlan {
                         cur_n_modes -= 1;
                     }
                     cur_len = next_len;
-                    results.push(re);
-                    results.push(im);
+                    let r = result_slot as usize;
+                    results[r] = re;
+                    results[r + 1] = im;
                 }
                 CompiledOp::Retire { slot } => {
                     let next_len = cur_len / d;
@@ -3548,10 +3573,174 @@ impl CompiledWindowPlan {
     }
 }
 
-fn compute_last_use(n_modes: usize, ops: &[ModeOp]) -> Vec<Option<usize>> {
-    let mut last = vec![None; n_modes];
-    for (step, op) in ops.iter().enumerate() {
+/// Build a semantics-preserving topological execution order over `circuit.ops()`
+/// that pulls operations and measurements as early as mode and classical
+/// feed-forward dependencies allow in order to minimize peak simultaneous active
+/// window width `W`.
+///
+/// Guarantees:
+/// - Every pair of operations sharing a mode stays in its exact original order.
+/// - Every operation with an `Arg::Result` dependency runs strictly after the
+///   measurement producing that result slot.
+/// - Never increases peak window width compared to the original circuit order.
+fn schedule_for_liveness(circuit: &ModeCircuit) -> Vec<usize> {
+    let m = circuit.n_modes();
+    let ops = circuit.ops();
+    let n = ops.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let op_modes: Vec<Vec<usize>> = ops.iter().map(ModeOp::modes).collect();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<usize> = vec![0usize; n];
+    let mut last_op_on_mode: Vec<Option<usize>> = vec![None; m];
+    let mut producer_of_result: Vec<Option<usize>> = vec![None; circuit.n_results()];
+
+    let add_edge = |from: usize, to: usize, succ: &mut [Vec<usize>], in_deg: &mut [usize]| {
+        if !succ[from].contains(&to) {
+            succ[from].push(to);
+            in_deg[to] += 1;
+        }
+    };
+
+    for (idx, op) in ops.iter().enumerate() {
+        for &mode in &op_modes[idx] {
+            if let Some(prev) = last_op_on_mode[mode] {
+                add_edge(prev, idx, &mut succ, &mut in_deg);
+            }
+            last_op_on_mode[mode] = Some(idx);
+        }
+        for arg in op.args() {
+            if let Arg::Result { result, .. } = arg
+                && let Some(prod) = producer_of_result.get(result.index()).copied().flatten()
+            {
+                add_edge(prod, idx, &mut succ, &mut in_deg);
+            }
+        }
+        if let ModeOp::Measure {
+            measurement,
+            result,
+            ..
+        } = op
+        {
+            for slot in *result..(*result + measurement.n_results()) {
+                if slot < producer_of_result.len() {
+                    producer_of_result[slot] = Some(idx);
+                }
+            }
+        }
+    }
+
+    let op_frees_any: Vec<bool> = ops
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| {
+            matches!(op, ModeOp::Measure { .. })
+                || op_modes[idx]
+                    .iter()
+                    .any(|&mode| last_op_on_mode[mode] == Some(idx))
+        })
+        .collect();
+
+    // Priority tier (smaller executes earlier):
+    //   0: all touched modes already active AND frees at least one mode (strict shrink)
+    //   1: all touched modes already active (zero growth)
+    //   2: activates at least one new mode (tie-broken by original op index)
+    // Because every mode has a strict total order in the DAG, at most one ready
+    // operation can touch any given mode, so an operation's tier cannot change
+    // while it waits in the ready heap.
+    let tier_of = |u: usize, active: &[bool]| -> u8 {
+        if op_modes[u].iter().any(|&mode| !active[mode]) {
+            2
+        } else if op_frees_any[u] {
+            0
+        } else {
+            1
+        }
+    };
+
+    let mut active = vec![false; m];
+    let mut heap: BinaryHeap<Reverse<(u8, usize)>> = BinaryHeap::with_capacity(n);
+    for (u, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse((tier_of(u, &active), u)));
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse((_, u))) = heap.pop() {
+        order.push(u);
+        for &mode in &op_modes[u] {
+            active[mode] = true;
+        }
+        if let ModeOp::Measure { mode, .. } = ops[u] {
+            active[mode] = false;
+        } else {
+            for &mode in &op_modes[u] {
+                if last_op_on_mode[mode] == Some(u) {
+                    active[mode] = false;
+                }
+            }
+        }
+        for &v in &succ[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                heap.push(Reverse((tier_of(v, &active), v)));
+            }
+        }
+    }
+
+    debug_assert_eq!(order.len(), n);
+
+    let orig_order: Vec<usize> = (0..n).collect();
+    if window_width_for_order(m, ops, &order) <= window_width_for_order(m, ops, &orig_order) {
+        order
+    } else {
+        orig_order
+    }
+}
+
+fn window_width_for_order(n_modes: usize, ops: &[ModeOp], order: &[usize]) -> usize {
+    let last_use = compute_last_use_scheduled(n_modes, ops, order);
+    let mut active = vec![false; n_modes];
+    let mut cur = 0usize;
+    let mut max_w = 0usize;
+
+    for (step, &orig_idx) in order.iter().enumerate() {
+        let op = &ops[orig_idx];
         for mode in op.modes() {
+            if !active[mode] {
+                active[mode] = true;
+                cur += 1;
+                max_w = max_w.max(cur);
+            }
+        }
+        if let ModeOp::Measure { mode, .. } = *op {
+            if active[mode] {
+                active[mode] = false;
+                cur -= 1;
+            }
+        } else {
+            for mode in op.modes() {
+                if last_use[mode] == Some(step) && active[mode] {
+                    active[mode] = false;
+                    cur -= 1;
+                }
+            }
+        }
+    }
+    max_w
+}
+
+fn compute_last_use_scheduled(
+    n_modes: usize,
+    ops: &[ModeOp],
+    order: &[usize],
+) -> Vec<Option<usize>> {
+    let mut last = vec![None; n_modes];
+    for (step, &orig_idx) in order.iter().enumerate() {
+        for mode in ops[orig_idx].modes() {
             last[mode] = Some(step);
         }
     }
@@ -4109,12 +4298,16 @@ mod tests {
 
         // Workspace size overflow (`usize` overflow AND `isize::MAX` byte limit)
         // in the dense cutoff Fock path returns Err instead of panicking.
-        // Use a Coherent input on mode 0 so the circuit stays on the dense path.
+        // Use a Coherent input on mode 0 and a forward+backward sweep so all
+        // modes are irreducibly live simultaneously (W = m even after scheduling).
         let mut c_big = ModeCircuit::new(20);
         c_big
             .set_input(0, ModeState::Coherent { r: 0.3, phi: 0.0 })
             .unwrap();
         for i in 0..19 {
+            c_big.beam_splitter(0.5, 0.0, i, i + 1);
+        }
+        for i in (0..19).rev() {
             c_big.beam_splitter(0.5, 0.0, i, i + 1);
         }
         for i in 0..20 {
@@ -4130,6 +4323,9 @@ mod tests {
             .set_input(0, ModeState::Coherent { r: 0.3, phi: 0.0 })
             .unwrap();
         for i in 0..28 {
+            c_oom.beam_splitter(0.5, 0.0, i, i + 1);
+        }
+        for i in (0..28).rev() {
             c_oom.beam_splitter(0.5, 0.0, i, i + 1);
         }
         for i in 0..29 {
@@ -4187,7 +4383,8 @@ mod tests {
             .iter()
             .map(|s| s.fock_amplitudes(d).unwrap())
             .collect();
-        let mut plan = CompiledWindowPlan::compile(&c, d, input_amps).unwrap();
+        let orig_order: Vec<usize> = (0..c.ops().len()).collect();
+        let mut plan = CompiledWindowPlan::compile(&c, &orig_order, d, input_amps).unwrap();
         // Verify deduplication: 2 identical general inputs (modes 1 and 3) -> 1 entry.
         assert_eq!(plan.input_states.len(), 2);
         // Remove Retire ops so the final 4-mode state remains in `ws.amps`.
@@ -4227,7 +4424,8 @@ mod tests {
             .iter()
             .map(|s| s.fock_amplitudes(d14).unwrap())
             .collect();
-        let mut plan14 = CompiledWindowPlan::compile(&c14, d14, in14).unwrap();
+        let orig_order14: Vec<usize> = (0..c14.ops().len()).collect();
+        let mut plan14 = CompiledWindowPlan::compile(&c14, &orig_order14, d14, in14).unwrap();
         plan14
             .ops
             .retain(|op| !matches!(op, CompiledOp::Retire { .. }));
@@ -4333,7 +4531,11 @@ mod tests {
         c.measure_photons(2);
         c.measure_photons(3);
 
-        assert!(CompiledMarkovPlan::try_compile(&c).unwrap().is_some());
+        assert!(
+            CompiledMarkovPlan::try_compile(&c, &schedule_for_liveness(&c))
+                .unwrap()
+                .is_some()
+        );
 
         // Even with cutoff = 2 (far below 30 total photons!), Markov path is exact.
         let mut rng = StdRng::seed_from_u64(12345);
@@ -4353,22 +4555,31 @@ mod tests {
         mz.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
         mz.measure_photons(0);
         mz.measure_photons(1);
-        assert!(CompiledMarkovPlan::try_compile(&mz).unwrap().is_none());
+        assert!(
+            CompiledMarkovPlan::try_compile(&mz, &schedule_for_liveness(&mz))
+                .unwrap()
+                .is_none()
+        );
         let mz_samples = WindowSampler::sample(&mz, 4, 20, &mut rng).unwrap();
         // Destructive interference returns the photon to mode 0 every time.
         assert!(mz_samples.iter().all(|r| r == &[1.0, 0.0]));
 
-        // 3. Multi-loop circuit (BS(0,1) then BS(1,2) before measuring 0) MUST NOT
-        //    use the Markov path.
+        // 3. True multi-loop circuit (triangle BS(0,1), BS(1,2), BS(0,2)) MUST NOT
+        //    use the Markov path because mode 0 cannot collapse before BS(1,2).
         let mut multi = ModeCircuit::new(3);
         multi.set_input(0, ModeState::Fock(1)).unwrap();
         multi.set_input(1, ModeState::Fock(1)).unwrap();
         multi.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
         multi.beam_splitter(FRAC_PI_4, 0.0, 1, 2);
+        multi.beam_splitter(FRAC_PI_4, 0.0, 0, 2);
         multi.measure_photons(0);
         multi.measure_photons(1);
         multi.measure_photons(2);
-        assert!(CompiledMarkovPlan::try_compile(&multi).unwrap().is_none());
+        assert!(
+            CompiledMarkovPlan::try_compile(&multi, &schedule_for_liveness(&multi))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -4413,7 +4624,11 @@ mod tests {
         c_mk.measure_photons(1);
         c_mk.measure_photons(2);
 
-        assert!(CompiledMarkovPlan::try_compile(&c_mk).unwrap().is_some());
+        assert!(
+            CompiledMarkovPlan::try_compile(&c_mk, &schedule_for_liveness(&c_mk))
+                .unwrap()
+                .is_some()
+        );
 
         let shots = 25_000;
         let mut rng = StdRng::seed_from_u64(777);
@@ -4448,7 +4663,11 @@ mod tests {
         c_ff.beam_splitter(0.4 * m0 + 0.3, 0.1, 1, 2);
         c_ff.measure_photons(1);
         c_ff.measure_photons(2);
-        assert!(CompiledMarkovPlan::try_compile(&c_ff).unwrap().is_some());
+        assert!(
+            CompiledMarkovPlan::try_compile(&c_ff, &schedule_for_liveness(&c_ff))
+                .unwrap()
+                .is_some()
+        );
 
         let ff_shots = 8_000;
         let mut r_w = StdRng::seed_from_u64(11);
@@ -4518,13 +4737,14 @@ mod tests {
         c_stream.measure_photons(m - 1);
 
         assert_eq!(WindowSampler::max_window_width(&c_stream), 4);
+        let ord_stream = schedule_for_liveness(&c_stream);
         assert!(
-            CompiledMarkovPlan::try_compile(&c_stream)
+            CompiledMarkovPlan::try_compile(&c_stream, &ord_stream)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            CompiledFixedNWindowPlan::try_compile(&c_stream)
+            CompiledFixedNWindowPlan::try_compile(&c_stream, &ord_stream)
                 .unwrap()
                 .is_some()
         );
@@ -4593,9 +4813,14 @@ mod tests {
         c_meas.measure_photons(0);
         c_meas.measure_photons(1);
         c_meas.measure_photons(2);
-        assert!(CompiledMarkovPlan::try_compile(&c_meas).unwrap().is_none());
+        let ord_meas = schedule_for_liveness(&c_meas);
         assert!(
-            CompiledFixedNWindowPlan::try_compile(&c_meas)
+            CompiledMarkovPlan::try_compile(&c_meas, &ord_meas)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_meas, &ord_meas)
                 .unwrap()
                 .is_some()
         );
@@ -4637,9 +4862,14 @@ mod tests {
             .beam_splitter(0.4 * m0 + 0.25, 0.1 * m0, 1, 2);
         c_ff.measure_photons(1);
         c_ff.measure_photons(2);
-        assert!(CompiledMarkovPlan::try_compile(&c_ff).unwrap().is_none());
+        let ord_ff = schedule_for_liveness(&c_ff);
         assert!(
-            CompiledFixedNWindowPlan::try_compile(&c_ff)
+            CompiledMarkovPlan::try_compile(&c_ff, &ord_ff)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c_ff, &ord_ff)
                 .unwrap()
                 .is_some()
         );
@@ -4672,11 +4902,180 @@ mod tests {
         c_zero_eta.measure_photons(1);
         c_zero_eta.measure_photons(2);
         assert!(
-            CompiledFixedNWindowPlan::try_compile(&c_zero_eta)
+            CompiledFixedNWindowPlan::try_compile(&c_zero_eta, &schedule_for_liveness(&c_zero_eta))
                 .unwrap()
                 .is_some()
         );
         let sz = WindowSampler::sample(&c_zero_eta, 2, 100, &mut rw).unwrap();
         assert!(sz.iter().all(|r| r[1] == 0.0 && r[0] + r[2] <= 3.0));
+    }
+
+    #[test]
+    fn causal_scheduler_collapses_loop_by_loop_tbis_and_preserves_column_order() {
+        // 1. Loop-by-loop single-loop TBI (m = 64, loops = [1]) with terminal
+        //    measurements at the end collapses from W = 64 -> W = 2 AND hits Markov!
+        let m = 64;
+        let mut c1 = ModeCircuit::new(m);
+        for i in 0..m {
+            c1.set_input(i, ModeState::Fock(1)).unwrap();
+        }
+        for i in 0..(m - 1) {
+            c1.beam_splitter(FRAC_PI_4, 0.0, i, i + 1);
+        }
+        for i in 0..m {
+            c1.measure_photons(i);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c1), 2);
+        let ord1 = schedule_for_liveness(&c1);
+        assert!(
+            CompiledMarkovPlan::try_compile(&c1, &ord1)
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Loop-by-loop 2-loop TBI (m = 64, loops = [1, 2]) collapses from W = 64 -> W = 4!
+        let mut c12 = ModeCircuit::new(m);
+        for i in 0..m {
+            c12.set_input(i, ModeState::Fock(1)).unwrap();
+        }
+        for i in 0..(m - 1) {
+            c12.beam_splitter(0.6, 0.1, i, i + 1);
+        }
+        for i in 0..(m - 2) {
+            c12.beam_splitter(0.7, -0.2, i, i + 2);
+        }
+        for i in 0..m {
+            c12.measure_photons(i);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c12), 4);
+        let ord12 = schedule_for_liveness(&c12);
+        assert!(
+            CompiledFixedNWindowPlan::try_compile(&c12, &ord12)
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. Loop-by-loop non-unit-stride TBI (m = 24, loops = [2, 3]) collapses to W = 6!
+        let mut c23 = ModeCircuit::new(24);
+        for i in 0..22 {
+            c23.beam_splitter(0.5, 0.0, i, i + 2);
+        }
+        for i in 0..21 {
+            c23.beam_splitter(0.5, 0.0, i, i + 3);
+        }
+        for i in 0..24 {
+            c23.measure_photons(i);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c23), 6);
+
+        // 4. Out-of-order terminal measurements preserve original result column order
+        //    across ALL THREE engines (Markov, FixedN, Dense)!
+        let mut c_rev = ModeCircuit::new(5);
+        c_rev.set_input(0, ModeState::Fock(2)).unwrap();
+        c_rev.set_input(1, ModeState::Fock(1)).unwrap();
+        c_rev.set_input(3, ModeState::Fock(1)).unwrap();
+        for i in 0..4 {
+            c_rev.beam_splitter(0.4 + 0.15 * i as f64, 0.2, i, i + 1);
+        }
+        let exact_rev = FixedNFockState::from_circuit(&c_rev).unwrap();
+        // Measure in scrambled order [4, 2, 0, 3, 1]:
+        let meas_order = [4usize, 2, 0, 3, 1];
+        for &mode in &meas_order {
+            c_rev.measure_photons(mode);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c_rev), 2);
+        let shots = 20_000;
+        let mut rng = StdRng::seed_from_u64(31337);
+        let samples = WindowSampler::sample(&c_rev, 2, shots, &mut rng).unwrap();
+        let mut counts: HashMap<Vec<usize>, usize> = HashMap::new();
+        for row in samples {
+            // Map result columns back to mode order [0..5] via `meas_order`.
+            let mut pat = vec![0usize; 5];
+            for (col, &mode) in meas_order.iter().enumerate() {
+                pat[mode] = row[col] as usize;
+            }
+            *counts.entry(pat).or_insert(0) += 1;
+        }
+        let mut tvd = 0.0;
+        for pat in exact_rev.basis() {
+            let p_exact = exact_rev.probability(&pat).unwrap();
+            let p_emp = (*counts.get(&pat).unwrap_or(&0) as f64) / shots as f64;
+            tvd += (p_emp - p_exact).abs();
+        }
+        tvd *= 0.5;
+        assert!(tvd < 0.02, "scrambled Markov TVD={tvd}");
+
+        // Same scrambled-measurement check on a 2-loop FixedN circuit (W = 4)
+        let mut c_rev2 = ModeCircuit::new(5);
+        c_rev2.set_input(0, ModeState::Fock(1)).unwrap();
+        c_rev2.set_input(2, ModeState::Fock(1)).unwrap();
+        c_rev2.set_input(4, ModeState::Fock(1)).unwrap();
+        for i in 0..4 {
+            c_rev2.beam_splitter(0.55, 0.2, i, i + 1);
+        }
+        for i in 0..3 {
+            c_rev2.beam_splitter(0.65, -0.3, i, i + 2);
+        }
+        let exact_rev2 = FixedNFockState::from_circuit(&c_rev2).unwrap();
+        for &mode in &meas_order {
+            c_rev2.measure_photons(mode);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c_rev2), 4);
+        let samples2 = WindowSampler::sample(&c_rev2, 2, shots, &mut rng).unwrap();
+        let mut counts2: HashMap<Vec<usize>, usize> = HashMap::new();
+        for row in samples2 {
+            let mut pat = vec![0usize; 5];
+            for (col, &mode) in meas_order.iter().enumerate() {
+                pat[mode] = row[col] as usize;
+            }
+            *counts2.entry(pat).or_insert(0) += 1;
+        }
+        let mut tvd2 = 0.0;
+        for pat in exact_rev2.basis() {
+            let p_exact = exact_rev2.probability(&pat).unwrap();
+            let p_emp = (*counts2.get(&pat).unwrap_or(&0) as f64) / shots as f64;
+            tvd2 += (p_emp - p_exact).abs();
+        }
+        tvd2 *= 0.5;
+        assert!(tvd2 < 0.02, "scrambled FixedN TVD={tvd2}");
+
+        // 5. Dense path with non-commuting ops + classical feed-forward + out-of-order
+        //    mixed measurement types (Heterodyne + Homodyne + PNR) matches FockState!
+        use crate::cv::FockState;
+        let mut c_ff = ModeCircuit::new(4);
+        c_ff.set_input(0, ModeState::Coherent { r: 0.4, phi: 0.2 })
+            .unwrap();
+        c_ff.set_input(1, ModeState::Fock(1)).unwrap();
+        c_ff.set_input(2, ModeState::Coherent { r: 0.3, phi: -0.1 })
+            .unwrap();
+        c_ff.set_input(3, ModeState::Fock(1)).unwrap();
+        c_ff.beam_splitter(0.5, 0.1, 0, 1);
+        c_ff.kerr(0.3, 1); // non-commuting with following BS(1, 2)
+        c_ff.beam_splitter(0.6, -0.2, 1, 2);
+        let m0 = c_ff.measure_photons(0);
+        // Feed-forward from m0 into mode 3 (disjoint from modes 1, 2!)
+        c_ff.displace(0.2 * m0, 0.0, 3);
+        c_ff.beam_splitter(0.4, 0.3, 2, 3);
+        // Out-of-order measurements including heterodyne (2 slots!) and dynamic homodyne
+        let _het3 = c_ff.measure_heterodyne(3);
+        c_ff.measure_homodyne(0.2 * m0 + 0.1, 1);
+        c_ff.measure_photons(2);
+
+        // Mode 0 frees before mode 2 enters, mode 1 frees before mode 3 enters -> W <= 3!
+        assert!(WindowSampler::max_window_width(&c_ff) <= 3);
+        let ff_shots = 3_000;
+        let mut rw = StdRng::seed_from_u64(501);
+        let mut rf = StdRng::seed_from_u64(502);
+        let sw = WindowSampler::sample(&c_ff, 8, ff_shots, &mut rw).unwrap();
+        let sf = FockState::sample(&c_ff, 8, ff_shots, &mut rf).unwrap();
+        assert!(sw.iter().all(|r| r.len() == 5));
+        for col in 0..5 {
+            let mw: f64 = sw.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            let mf: f64 = sf.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            assert!(
+                (mw - mf).abs() < 0.09,
+                "scheduled dense FF col {col}: window={mw:.4} vs fock={mf:.4}"
+            );
+        }
     }
 }
