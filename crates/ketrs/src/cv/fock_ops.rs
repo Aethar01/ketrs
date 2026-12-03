@@ -4,7 +4,7 @@
 //! Conventions match [`crate::cv`] (Strawberry Fields, ħ = 2):
 //! `x̂ = a + a†`, `p̂ = −i(a − a†)`.
 
-use super::fixed_n::build_two_mode_blocks;
+use super::fixed_n::{build_two_mode_blocks, build_two_mode_blocks_into};
 use faer::{Mat, Side};
 use num_complex::Complex64 as C64;
 use std::collections::HashMap;
@@ -15,19 +15,30 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// above `cutoff`.
 const QUAD_PAD: usize = 60;
 
-/// Single-mode displacement matrix `D(α)_{n, k} = ⟨n|D(α)|k⟩` (`d × d`,
-/// row-major) by the exact `O(d²)` Miatto–Quesada recurrence:
-///
-/// `D_{n, k} = √(k/n) D_{n-1, k-1} + (α / √n) D_{n-1, k}`.
-pub(crate) fn displacement_matrix(alpha: C64, d: usize) -> Vec<C64> {
-    let mut mat = vec![C64::new(0.0, 0.0); d * d];
-    if d == 0 {
-        return mat;
-    }
+/// Precompute `sqrt(k)` and `1 / sqrt(k)` (with `inv_sqrt[0] = 0.0`) for `k = 0..=d`.
+pub(crate) fn fock_sqrt_tables(d: usize) -> (Vec<f64>, Vec<f64>) {
     let sqrt_t: Vec<f64> = (0..=d).map(|k| (k as f64).sqrt()).collect();
     let inv_sqrt: Vec<f64> = (0..=d)
         .map(|k| if k == 0 { 0.0 } else { 1.0 / sqrt_t[k] })
         .collect();
+    (sqrt_t, inv_sqrt)
+}
+
+/// Fill `mat` (`d × d`, row-major) with the displacement matrix
+/// `D(α)_{n, k} = ⟨n|D(α)|k⟩` using precomputed `sqrt_t` and `inv_sqrt` tables
+/// of length at least `d + 1`.
+pub(crate) fn displacement_matrix_into(
+    alpha: C64,
+    d: usize,
+    mat: &mut [C64],
+    sqrt_t: &[f64],
+    inv_sqrt: &[f64],
+) {
+    debug_assert!(mat.len() >= d * d);
+    debug_assert!(sqrt_t.len() > d && inv_sqrt.len() > d);
+    if d == 0 {
+        return;
+    }
 
     mat[0] = C64::new((-0.5 * alpha.norm_sqr()).exp(), 0.0);
     // Top row: D_{0, k} = (-α* / √k) D_{0, k-1}.
@@ -46,22 +57,39 @@ pub(crate) fn displacement_matrix(alpha: C64, d: usize) -> Vec<C64> {
             mat[row + k] = mat[prev + k - 1] * (sqrt_t[k] * inv_n) + mat[prev + k] * a_n;
         }
     }
-    mat
 }
 
-/// Single-mode squeezing matrix `S(r e^{iφ})_{n, k} = ⟨n|S(z)|k⟩` (`d × d`,
-/// row-major) by the exact `O(d²)` checkerboard-sparse recurrence:
+/// Single-mode displacement matrix `D(α)_{n, k} = ⟨n|D(α)|k⟩` (`d × d`,
+/// row-major) by the exact `O(d²)` Miatto–Quesada recurrence:
 ///
-/// `S_{n, k} = (√k / (√n cosh r)) S_{n-1, k-1} − e^{iφ} tanh r √((n−1)/n) S_{n-2, k}`.
-pub(crate) fn squeezing_matrix(r: f64, phi: f64, d: usize) -> Vec<C64> {
+/// `D_{n, k} = √(k/n) D_{n-1, k-1} + (α / √n) D_{n-1, k}`.
+pub(crate) fn displacement_matrix(alpha: C64, d: usize) -> Vec<C64> {
     let mut mat = vec![C64::new(0.0, 0.0); d * d];
     if d == 0 {
         return mat;
     }
-    let sqrt_t: Vec<f64> = (0..=d).map(|k| (k as f64).sqrt()).collect();
-    let inv_sqrt: Vec<f64> = (0..=d)
-        .map(|k| if k == 0 { 0.0 } else { 1.0 / sqrt_t[k] })
-        .collect();
+    let (sqrt_t, inv_sqrt) = fock_sqrt_tables(d);
+    displacement_matrix_into(alpha, d, &mut mat, &sqrt_t, &inv_sqrt);
+    mat
+}
+
+/// Fill `mat` (`d × d`, row-major) with the squeezing matrix
+/// `S(r e^{iφ})_{n, k} = ⟨n|S(z)|k⟩` using precomputed `sqrt_t` and `inv_sqrt`
+/// tables of length at least `d + 1`.
+pub(crate) fn squeezing_matrix_into(
+    r: f64,
+    phi: f64,
+    d: usize,
+    mat: &mut [C64],
+    sqrt_t: &[f64],
+    inv_sqrt: &[f64],
+) {
+    debug_assert!(mat.len() >= d * d);
+    debug_assert!(sqrt_t.len() > d && inv_sqrt.len() > d);
+    if d == 0 {
+        return;
+    }
+    mat[..d * d].fill(C64::new(0.0, 0.0));
 
     let inv_ch = 1.0 / r.cosh();
     let th = r.tanh();
@@ -96,7 +124,35 @@ pub(crate) fn squeezing_matrix(r: f64, phi: f64, d: usize) -> Vec<C64> {
             k += 2;
         }
     }
+}
+
+/// Single-mode squeezing matrix `S(r e^{iφ})_{n, k} = ⟨n|S(z)|k⟩` (`d × d`,
+/// row-major) by the exact `O(d²)` checkerboard-sparse recurrence:
+///
+/// `S_{n, k} = (√k / (√n cosh r)) S_{n-1, k-1} − e^{iφ} tanh r √((n−1)/n) S_{n-2, k}`.
+pub(crate) fn squeezing_matrix(r: f64, phi: f64, d: usize) -> Vec<C64> {
+    let mut mat = vec![C64::new(0.0, 0.0); d * d];
+    if d == 0 {
+        return mat;
+    }
+    let (sqrt_t, inv_sqrt) = fock_sqrt_tables(d);
+    squeezing_matrix_into(r, phi, d, &mut mat, &sqrt_t, &inv_sqrt);
     mat
+}
+
+/// Fill pre-allocated `blocks` with photon-number-conserving `(s + 1) × (s + 1)`
+/// blocks for `BS(θ, φ)` up to `s = 2 * (d - 1)`.
+pub(crate) fn beam_splitter_blocks_into(
+    theta: f64,
+    phi: f64,
+    d: usize,
+    blocks: &mut Vec<Vec<C64>>,
+    sqrt_t: &[f64],
+) {
+    let t = C64::new(theta.cos(), 0.0);
+    let r = C64::from_polar(theta.sin(), phi);
+    let u2 = [t, -r.conj(), r, t];
+    build_two_mode_blocks_into(&u2, 2 * d.saturating_sub(1), blocks, sqrt_t);
 }
 
 /// Photon-number-conserving `(s + 1) × (s + 1)` blocks for `BS(θ, φ)` up to
@@ -107,6 +163,89 @@ pub(crate) fn beam_splitter_blocks(theta: f64, phi: f64, d: usize) -> Vec<Vec<C6
     let r = C64::from_polar(theta.sin(), phi);
     let u2 = [t, -r.conj(), r, t];
     build_two_mode_blocks(&u2, 2 * d.saturating_sub(1))
+}
+
+/// Fill pre-allocated `blocks` with the `2d - 1` photon-difference-conserving
+/// blocks for `S₂(r e^{iφ})` on cutoff `d`.
+pub(crate) fn two_mode_squeezing_blocks_into(
+    r: f64,
+    phi: f64,
+    d: usize,
+    blocks: &mut Vec<Vec<C64>>,
+    sqrt_t: &[f64],
+    inv_sqrt: &[f64],
+) {
+    if d == 0 {
+        blocks.clear();
+        return;
+    }
+    let zero = C64::new(0.0, 0.0);
+    let n_blocks = 2 * d - 1;
+    if blocks.len() != n_blocks {
+        blocks.clear();
+        blocks.reserve(n_blocks);
+        for diff in -(d as isize - 1)..=(d as isize - 1) {
+            let len = d - diff.unsigned_abs();
+            blocks.push(vec![zero; len * len]);
+        }
+    }
+
+    let inv_ch = 1.0 / r.cosh();
+    let th = r.tanh();
+    let neg_z_th = -C64::from_polar(th, phi); // -e^{iφ} tanh r
+    let pos_zc_th = C64::from_polar(th, -phi); // +e^{-iφ} tanh r
+
+    for (blk_idx, diff) in (-(d as isize - 1)..=(d as isize - 1)).enumerate() {
+        let abs_d = diff.unsigned_abs();
+        let len = d - abs_d;
+        let oa = diff.max(0) as usize;
+        let ob = (-diff).max(0) as usize;
+
+        if blk_idx == 0 {
+            let blk = &mut blocks[0];
+            blk[0] = C64::new(inv_ch.powi((1 + abs_d) as i32), 0.0);
+            for inp in 1..len {
+                blk[inp] = blk[inp - 1] * pos_zc_th * (sqrt_t[inp + abs_d] * inv_sqrt[inp]);
+            }
+            continue;
+        }
+
+        let (head, tail) = blocks.split_at_mut(blk_idx);
+        let prev_blk = &head[blk_idx - 1];
+        let blk = &mut tail[0];
+
+        blk[0] = C64::new(inv_ch.powi((1 + abs_d) as i32), 0.0);
+        for inp in 1..len {
+            blk[inp] = blk[inp - 1] * pos_zc_th * (sqrt_t[inp + abs_d] * inv_sqrt[inp]);
+        }
+
+        if len > 1 {
+            let prev_diff = diff - 1;
+            let prev_abs = prev_diff.unsigned_abs();
+            let prev_len = d - prev_abs;
+            let prev_oa = prev_diff.max(0) as usize;
+
+            for out in 1..len {
+                let ma = out + oa;
+                let mb = out + ob;
+                let c_prev = inv_sqrt[ma] * inv_ch;
+                let c_same = neg_z_th * (sqrt_t[mb] * inv_sqrt[ma]);
+                let row = out * len;
+                let same_prev_row = (out - 1) * len;
+                let prev_row = (ma - 1 - prev_oa) * prev_len;
+
+                for inp in 0..len {
+                    let na = inp + oa;
+                    let mut val = blk[same_prev_row + inp] * c_same;
+                    if na > 0 {
+                        let prev_col = na - 1 - prev_oa;
+                        val += prev_blk[prev_row + prev_col] * (sqrt_t[na] * c_prev);
+                    }
+                    blk[row + inp] = val;
+                }
+            }
+        }
+    }
 }
 
 /// Photon-difference-conserving blocks for two-mode squeezing `S₂(r e^{iφ})`
@@ -121,83 +260,9 @@ pub(crate) fn two_mode_squeezing_blocks(r: f64, phi: f64, d: usize) -> Vec<Vec<C
     if d == 0 {
         return Vec::new();
     }
-    let sqrt_t: Vec<f64> = (0..=d).map(|k| (k as f64).sqrt()).collect();
-    let inv_sqrt: Vec<f64> = (0..=d)
-        .map(|k| if k == 0 { 0.0 } else { 1.0 / sqrt_t[k] })
-        .collect();
-
-    let inv_ch = 1.0 / r.cosh();
-    let th = r.tanh();
-    let neg_z_th = -C64::from_polar(th, phi); // -e^{iφ} tanh r
-    let pos_zc_th = C64::from_polar(th, -phi); // +e^{-iφ} tanh r
-
-    // Store full tensor S[ma, mb, na] (since nb = na - (ma - mb) is fixed by Δ).
-    // Even cleaner: compute blocks by increasing Δ = -(d-1) ..= (d-1)!
-    // Wait: the recurrence for ma > 0 is:
-    //   S[ma, mb; na, nb] = (√na / (√ma cosh r)) S[ma-1, mb; na-1, nb]
-    //                       - e^{iφ} tanh r √(mb / ma) S[ma-1, mb-1; na, nb]
-    // Notice S[ma-1, mb; na-1, nb] has Δ' = Δ - 1, and S[ma-1, mb-1; na, nb] has Δ' = Δ!
-    // So computing in strictly increasing order of Δ = -(d-1), ..., +(d-1) has ALL
-    // dependencies ALREADY computed!!
-    let n_blocks = 2 * d - 1;
-    let mut blocks: Vec<Vec<C64>> = Vec::with_capacity(n_blocks);
-
-    for diff in -(d as isize - 1)..=(d as isize - 1) {
-        let abs_d = diff.unsigned_abs();
-        let len = d - abs_d;
-        let oa = diff.max(0) as usize;
-        let ob = (-diff).max(0) as usize;
-        let mut blk = vec![C64::new(0.0, 0.0); len * len];
-
-        // Top row: out == 0 -> (ma, mb) = (oa, ob).
-        // For diff <= 0: oa == 0, ob == |diff| -> ma == 0.
-        //   S[0, ob; inp, inp + ob] = (cosh r)^{-(1 + ob)} * (+e^{-iφ} tanh r)^inp * √(C(inp + ob, inp))
-        //   Recurrence: blk[0, inp] = blk[0, inp-1] * (+e^{-iφ} tanh r) * √((inp + ob) / inp).
-        // For diff > 0: oa == diff > 0, ob == 0 -> mb == 0!
-        //   Same formula by mode symmetry a ↔ b:
-        //   blk[0, 0] = (cosh r)^{-(1 + oa)},
-        //   blk[0, inp] = blk[0, inp-1] * (+e^{-iφ} tanh r) * √((inp + oa) / inp).
-        blk[0] = C64::new(inv_ch.powi((1 + abs_d) as i32), 0.0);
-        for inp in 1..len {
-            blk[inp] = blk[inp - 1] * pos_zc_th * (sqrt_t[inp + abs_d] * inv_sqrt[inp]);
-        }
-
-        // Remaining rows: out = 1..len.
-        // Here ma = out + oa >= 1 and mb = out + ob >= 1 (since out >= 1!).
-        // Check: we need S[ma-1, mb; na-1, nb] (which has Δ - 1) and S[ma-1, mb-1; na, nb] (Δ).
-        // Wait: if diff == -(d - 1), len == 1, so out loop 1..1 is empty!
-        // For diff > -(d - 1), block (diff - 1) ALREADY exists at `blocks[blocks.len() - 1]`!
-        if len > 1 {
-            let prev_diff = diff - 1;
-            let prev_abs = prev_diff.unsigned_abs();
-            let prev_len = d - prev_abs;
-            let prev_oa = prev_diff.max(0) as usize;
-            let prev_blk = &blocks[blocks.len() - 1];
-
-            for out in 1..len {
-                let ma = out + oa;
-                let mb = out + ob;
-                let c_prev = inv_sqrt[ma] * inv_ch;
-                let c_same = neg_z_th * (sqrt_t[mb] * inv_sqrt[ma]);
-                let row = out * len;
-                let same_prev_row = (out - 1) * len;
-                // In block (diff - 1), state (ma - 1, mb) has row index `(ma - 1) - prev_oa`.
-                let prev_row = (ma - 1 - prev_oa) * prev_len;
-
-                for inp in 0..len {
-                    let na = inp + oa;
-                    let mut val = blk[same_prev_row + inp] * c_same;
-                    if na > 0 {
-                        // In block (diff - 1), state (na - 1, nb) has col index `(na - 1) - prev_oa`.
-                        let prev_col = na - 1 - prev_oa;
-                        val += prev_blk[prev_row + prev_col] * (sqrt_t[na] * c_prev);
-                    }
-                    blk[row + inp] = val;
-                }
-            }
-        }
-        blocks.push(blk);
-    }
+    let (sqrt_t, inv_sqrt) = fock_sqrt_tables(d);
+    let mut blocks = Vec::new();
+    two_mode_squeezing_blocks_into(r, phi, d, &mut blocks, &sqrt_t, &inv_sqrt);
     blocks
 }
 
@@ -222,12 +287,14 @@ fn quad_eigen_cache() -> &'static Mutex<HashMap<usize, Arc<QuadEigen>>> {
 }
 
 pub(crate) fn cached_quad_eigen(d: usize) -> Arc<QuadEigen> {
-    let mut map = quad_eigen_cache().lock().unwrap();
-    if let Some(entry) = map.get(&d) {
+    if let Some(entry) = quad_eigen_cache().lock().unwrap().get(&d) {
         return Arc::clone(entry);
     }
     let big = d + QUAD_PAD;
     // Build real symmetric tridiagonal matrix for x̂ = a + a†.
+    // Compute outside the cache lock because `self_adjoint_eigen` may use
+    // rayon internally, which would deadlock if rayon workers block on the
+    // mutex.
     let x = Mat::from_fn(big, big, |i, j| {
         if j == i + 1 {
             (j as f64).sqrt()
@@ -266,35 +333,60 @@ pub(crate) fn cached_quad_eigen(d: usize) -> Arc<QuadEigen> {
         }
     }
     let arc = Arc::new(QuadEigen { big, evals, vx, vp });
-    map.insert(d, Arc::clone(&arc));
-    arc
+    let mut map = quad_eigen_cache().lock().unwrap();
+    Arc::clone(map.entry(d).or_insert(arc))
+}
+
+/// Fill `out` (`d × d`, row-major) with `P(s) = exp(i s x̂² / 4)` using
+/// precomputed `qe` and caller-owned `phases` scratch (`phases.len() >= qe.big`).
+pub(crate) fn quadratic_phase_matrix_into(
+    qe: &QuadEigen,
+    s: f64,
+    d: usize,
+    phases: &mut [C64],
+    out: &mut [C64],
+) {
+    for (p, &l) in phases[..qe.big].iter_mut().zip(&qe.evals) {
+        *p = C64::from_polar(1.0, 0.25 * s * l * l);
+    }
+    x_diagonal_gate_into(qe, d, &phases[..qe.big], out);
+}
+
+/// Fill `out` (`d × d`, row-major) with `V(γ) = exp(i γ x̂³ / 6)` using
+/// precomputed `qe` and caller-owned `phases` scratch (`phases.len() >= qe.big`).
+pub(crate) fn cubic_phase_matrix_into(
+    qe: &QuadEigen,
+    gamma: f64,
+    d: usize,
+    phases: &mut [C64],
+    out: &mut [C64],
+) {
+    for (p, &l) in phases[..qe.big].iter_mut().zip(&qe.evals) {
+        *p = C64::from_polar(1.0, gamma * l * l * l / 6.0);
+    }
+    x_diagonal_gate_into(qe, d, &phases[..qe.big], out);
 }
 
 /// `P(s) = exp(i s x̂² / 4)` on `d` levels (`d × d`, row-major).
 pub(crate) fn quadratic_phase_matrix(s: f64, d: usize) -> Vec<C64> {
     let qe = cached_quad_eigen(d);
-    let phases: Vec<C64> = qe
-        .evals
-        .iter()
-        .map(|&l| C64::from_polar(1.0, 0.25 * s * l * l))
-        .collect();
-    x_diagonal_gate(&qe, d, &phases)
+    let mut phases = vec![C64::new(0.0, 0.0); qe.big];
+    let mut out = vec![C64::new(0.0, 0.0); d * d];
+    quadratic_phase_matrix_into(&qe, s, d, &mut phases, &mut out);
+    out
 }
 
 /// `V(γ) = exp(i γ x̂³ / 6)` on `d` levels (`d × d`, row-major).
 pub(crate) fn cubic_phase_matrix(gamma: f64, d: usize) -> Vec<C64> {
     let qe = cached_quad_eigen(d);
-    let phases: Vec<C64> = qe
-        .evals
-        .iter()
-        .map(|&l| C64::from_polar(1.0, gamma * l * l * l / 6.0))
-        .collect();
-    x_diagonal_gate(&qe, d, &phases)
+    let mut phases = vec![C64::new(0.0, 0.0); qe.big];
+    let mut out = vec![C64::new(0.0, 0.0); d * d];
+    cubic_phase_matrix_into(&qe, gamma, d, &mut phases, &mut out);
+    out
 }
 
-fn x_diagonal_gate(qe: &QuadEigen, d: usize, phases: &[C64]) -> Vec<C64> {
+pub(crate) fn x_diagonal_gate_into(qe: &QuadEigen, d: usize, phases: &[C64], out: &mut [C64]) {
     let big = qe.big;
-    let mut out = vec![C64::new(0.0, 0.0); d * d];
     for i in 0..d {
         let ri = &qe.vx[i * big..(i + 1) * big];
         for j in i..d {
@@ -307,7 +399,31 @@ fn x_diagonal_gate(qe: &QuadEigen, d: usize, phases: &[C64]) -> Vec<C64> {
             out[j * d + i] = acc;
         }
     }
-    out
+}
+
+/// `(2π)^{-1/4}` for Hermite-Gauss wavefunction normalisation (`ħ = 2`).
+const HERMITE_NORM0: f64 = 0.6316187777460647;
+
+/// Hermite-Gauss wavefunction values `ψ_n(q) = ⟨q|n⟩` for `n = 0..d` using
+/// precomputed `sqrt_t` and `inv_sqrt` tables (`len > d`).
+pub(crate) fn hermite_fock_wavefunctions_with_tables(
+    q: f64,
+    d: usize,
+    out: &mut [f64],
+    sqrt_t: &[f64],
+    inv_sqrt: &[f64],
+) {
+    if d == 0 {
+        return;
+    }
+    out[0] = HERMITE_NORM0 * (-0.25 * q * q).exp();
+    if d == 1 {
+        return;
+    }
+    out[1] = q * out[0];
+    for n in 1..(d - 1) {
+        out[n + 1] = (q * out[n] - sqrt_t[n] * out[n - 1]) * inv_sqrt[n + 1];
+    }
 }
 
 /// Hermite-Gauss wavefunction values `ψ_n(q) = ⟨q|n⟩` for `n = 0..d` with
@@ -319,8 +435,7 @@ pub(crate) fn hermite_fock_wavefunctions(q: f64, d: usize, out: &mut [f64]) {
     if d == 0 {
         return;
     }
-    let norm0 = std::f64::consts::TAU.powf(-0.25);
-    out[0] = norm0 * (-0.25 * q * q).exp();
+    out[0] = HERMITE_NORM0 * (-0.25 * q * q).exp();
     if d == 1 {
         return;
     }

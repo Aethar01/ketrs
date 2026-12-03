@@ -1225,35 +1225,40 @@ fn fuse_passive_op(u: &mut [C64], m: usize, op: &ModeOp) -> Result<(), Error> {
     }
 }
 
-/// Build the `(s + 1) × (s + 1)` unitary matrices for a 2-mode unitary
-/// `u2 = [u00, u01, u10, u11]` on total photon numbers `s = 0..=max_n`.
-/// Row/col `k` corresponds to `|n_a = k, n_b = s - k⟩`.
-pub(crate) fn build_two_mode_blocks(u2: &[C64; 4], max_n: usize) -> Vec<Vec<C64>> {
-    let sqrt_t: Vec<f64> = (0..=max_n).map(|k| (k as f64).sqrt()).collect();
-    let mut blocks = Vec::with_capacity(max_n + 1);
-    blocks.push(vec![C64::new(1.0, 0.0)]); // s = 0
+/// Fill pre-allocated `blocks` (`0..=max_n`, where `blocks[s]` has length
+/// `(s + 1)²`) with the 2-mode unitary blocks for `u2 = [u00, u01, u10, u11]`
+/// using precomputed `sqrt_t` (`sqrt_t.len() > max_n`).
+pub(crate) fn build_two_mode_blocks_into(
+    u2: &[C64; 4],
+    max_n: usize,
+    blocks: &mut Vec<Vec<C64>>,
+    sqrt_t: &[f64],
+) {
+    let zero = C64::new(0.0, 0.0);
+    if blocks.len() != max_n + 1 {
+        blocks.clear();
+        blocks.reserve(max_n + 1);
+        for s in 0..=max_n {
+            blocks.push(vec![zero; (s + 1) * (s + 1)]);
+        }
+    }
+    blocks[0][0] = C64::new(1.0, 0.0);
 
     let col0 = [u2[0], u2[2]]; // a_0† -> u00 a_0† + u10 a_1†
     let col1 = [u2[1], u2[3]]; // a_1† -> u01 a_0† + u11 a_1†
 
     for s in 1..=max_n {
         let s1 = s + 1;
-        let mut mat = vec![C64::new(0.0, 0.0); s1 * s1];
-        // Column `in_k` = U |in_k, s - in_k⟩ computed by s steps of 2-mode SLOS.
-        // Even better: compute column `in_k` by applying `(col0 a_0† + col1 a_1†)`
-        // once to column of `blocks[s - 1]`!!
-        // - For `in_k > 0`: `|in_k, s - in_k⟩ = (a_0† / √in_k) |in_k - 1, s - in_k⟩`
-        //   -> apply `(u00 a_0† + u10 a_1†) / √in_k` to column `in_k - 1` of `blocks[s - 1]`!
-        // - For `in_k == 0`: `|0, s⟩ = (a_1† / √s) |0, s - 1⟩`
-        //   -> apply `(u01 a_0† + u11 a_1†) / √s` to column `0` of `blocks[s - 1]`!
-        let prev = &blocks[s - 1];
+        let (head, tail) = blocks.split_at_mut(s);
+        let prev = &head[s - 1];
+        let mat = &mut tail[0];
+        mat.fill(zero);
+
         // in_k = 0: from prev col 0 with col1 / sqrt(s).
         let inv_s = 1.0 / sqrt_t[s];
         for r in 0..s {
             let v = prev[r * s] * inv_s;
-            // a_0† on |r, s - 1 - r⟩ -> sqrt(r + 1) |r + 1, s - 1 - r⟩
             mat[(r + 1) * s1] += col1[0] * sqrt_t[r + 1] * v;
-            // a_1† on |r, s - 1 - r⟩ -> sqrt(s - r) |r, s - r⟩
             mat[r * s1] += col1[1] * sqrt_t[s - r] * v;
         }
         // in_k = 1..=s: from prev col (in_k - 1) with col0 / sqrt(in_k).
@@ -1266,8 +1271,16 @@ pub(crate) fn build_two_mode_blocks(u2: &[C64; 4], max_n: usize) -> Vec<Vec<C64>
                 mat[r * s1 + in_k] += col0[1] * sqrt_t[s - r] * v;
             }
         }
-        blocks.push(mat);
     }
+}
+
+/// Build the `(s + 1) × (s + 1)` unitary matrices for a 2-mode unitary
+/// `u2 = [u00, u01, u10, u11]` on total photon numbers `s = 0..=max_n`.
+/// Row/col `k` corresponds to `|n_a = k, n_b = s - k⟩`.
+pub(crate) fn build_two_mode_blocks(u2: &[C64; 4], max_n: usize) -> Vec<Vec<C64>> {
+    let sqrt_t: Vec<f64> = (0..=max_n).map(|k| (k as f64).sqrt()).collect();
+    let mut blocks = Vec::new();
+    build_two_mode_blocks_into(u2, max_n, &mut blocks, &sqrt_t);
     blocks
 }
 

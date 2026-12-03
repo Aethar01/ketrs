@@ -9,14 +9,34 @@
 //! where `W` is the peak simultaneous active window width, rather than
 //! `cutoff^n_modes`.
 
+use super::arg::Arg;
 use super::circuit::{Measurement, ModeCircuit, ModeOp};
-use super::fock::FockState;
-use super::state::ModeState;
+use super::fixed_n::{build_two_mode_blocks, givens_decompose};
+use super::fock::{
+    HeterodyneScratch, HomodyneScratch, PackedDiffBlocks, PackedSumBlocks, PrecompiledQuadProduct2,
+    QUAD_DENSE_MAX_CUTOFF, QuadBases, QuadScratch, apply_amp_kraus_precompiled,
+    apply_cross_kerr_slice, apply_dense_1_slice, apply_diagonal_1_slice,
+    apply_diff_conserving_2_packed, apply_loss_kraus_precompiled,
+    apply_quad_product_2_dynamic_slice, apply_quad_product_2_slice, apply_sum_conserving_2_packed,
+    measure_heterodyne_and_drop, measure_homodyne_and_drop, measure_photons_and_drop,
+    precompute_homodyne_grid,
+};
+use super::fock_ops::{
+    QuadEigen, beam_splitter_blocks, beam_splitter_blocks_into, cached_quad_eigen,
+    cubic_phase_matrix, cubic_phase_matrix_into, displacement_matrix, displacement_matrix_into,
+    fock_sqrt_tables, quadratic_phase_matrix, quadratic_phase_matrix_into, squeezing_matrix,
+    squeezing_matrix_into, two_mode_squeezing_blocks, two_mode_squeezing_blocks_into,
+};
+use super::gate::{ModeGate, TwoModeGate};
+use super::noise::{CvChannel, amp_kraus_diags, loss_kraus_diags};
 use crate::error::Error;
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Minimum shot count for parallelising independent window trajectories.
 const WINDOW_PAR_MIN_SHOTS: usize = 32;
@@ -103,128 +123,1425 @@ impl WindowSampler {
             return Ok(Vec::new());
         }
 
-        let m = circuit.n_modes();
-        let ops = circuit.ops();
-        let n_results = circuit.n_results();
-        let last_use = compute_last_use(m, ops);
-        let vac_vec = ModeState::Vacuum.fock_amplitudes(cutoff).unwrap();
-
-        let run_one = |local_rng: &mut StdRng| -> Result<Vec<f64>, Error> {
-            let mut active_modes: Vec<usize> = Vec::new();
-            let mut ever_initialized = vec![false; m];
-            let mut st = FockState::vacuum(0, cutoff)?;
-            let mut results = Vec::with_capacity(n_results);
-
-            for (step, op) in ops.iter().enumerate() {
-                // Ensure every mode touched by `op` is present in `active_modes`.
-                for mode in op.modes() {
-                    if !active_modes.contains(&mode) {
-                        let init = if !ever_initialized[mode] {
-                            ever_initialized[mode] = true;
-                            &input_amps[mode]
-                        } else {
-                            // Mode was previously destructively measured -> fresh vacuum!
-                            &vac_vec
-                        };
-                        st = append_mode(&st, init)?;
-                        active_modes.push(mode);
-                    }
-                }
-
-                // Map global mode indices to local slot indices in `active_modes`.
-                match op {
-                    ModeOp::Gate { gate, mode } => {
-                        let slot = slot_of(&active_modes, *mode);
-                        let local_op = ModeOp::Gate {
-                            gate: *gate,
-                            mode: slot,
-                        };
-                        apply_local_unitary(&mut st, &local_op, &results)?;
-                    }
-                    ModeOp::TwoModeGate { gate, modes } => {
-                        let local_op = ModeOp::TwoModeGate {
-                            gate: *gate,
-                            modes: [
-                                slot_of(&active_modes, modes[0]),
-                                slot_of(&active_modes, modes[1]),
-                            ],
-                        };
-                        apply_local_unitary(&mut st, &local_op, &results)?;
-                    }
-                    ModeOp::Passive { modes, matrix } => {
-                        let local_modes: Vec<usize> =
-                            modes.iter().map(|&gm| slot_of(&active_modes, gm)).collect();
-                        st.apply_passive(&local_modes, matrix)?;
-                    }
-                    ModeOp::Channel { channel, mode } => {
-                        let slot = slot_of(&active_modes, *mode);
-                        st.apply_channel(channel, slot, local_rng)?;
-                    }
-                    ModeOp::Measure {
-                        mode, measurement, ..
-                    } => {
-                        let slot = slot_of(&active_modes, *mode);
-                        match *measurement {
-                            Measurement::PhotonCount => {
-                                let k = st.measure_photons(slot, local_rng)?;
-                                results.push(k as f64);
-                            }
-                            Measurement::Threshold => {
-                                let c = st.measure_threshold(slot, local_rng)?;
-                                results.push(if c { 1.0 } else { 0.0 });
-                            }
-                            Measurement::Homodyne { phi } => {
-                                let angle = phi.evaluate(&results)?;
-                                let q = st.measure_homodyne(slot, angle, local_rng)?;
-                                results.push(q);
-                            }
-                            Measurement::Heterodyne => {
-                                let (re, im) = st.measure_heterodyne(slot, local_rng)?;
-                                results.push(re);
-                                results.push(im);
-                            }
-                        }
-                        // Measured slot is now in exact vacuum |0⟩ -> drop it from active window!
-                        st = drop_vacuum_mode(&st, slot);
-                        active_modes.remove(slot);
-                        continue;
-                    }
-                }
-
-                // Retire any mode whose last_use == step (trace out via destructive PNR discard).
-                let to_retire: Vec<usize> = op
-                    .modes()
-                    .into_iter()
-                    .filter(|&gm| last_use[gm] == Some(step))
-                    .collect();
-                for gm in to_retire {
-                    if let Some(slot) = active_modes.iter().position(|&x| x == gm) {
-                        let _ = st.measure_photons(slot, local_rng)?;
-                        st = drop_vacuum_mode(&st, slot);
-                        active_modes.remove(slot);
-                    }
-                }
-            }
-            Ok(results)
-        };
+        let plan = CompiledWindowPlan::compile(circuit, cutoff, input_amps)?;
 
         if shots >= WINDOW_PAR_MIN_SHOTS {
             let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
+            let min_len = (shots / (4 * rayon::current_num_threads())).max(1);
             seeds
                 .into_par_iter()
-                .map(|seed| {
-                    let mut local_rng = StdRng::seed_from_u64(seed);
-                    run_one(&mut local_rng)
-                })
+                .with_min_len(min_len)
+                .map_init(
+                    || WindowWorkspace::new(&plan),
+                    |ws, seed| {
+                        let mut local_rng = StdRng::seed_from_u64(seed);
+                        plan.run_shot(ws, &mut local_rng)
+                    },
+                )
                 .collect()
         } else {
+            let mut ws = WindowWorkspace::new(&plan);
             let mut out = Vec::with_capacity(shots);
             for _ in 0..shots {
                 let mut local_rng = StdRng::seed_from_u64(rng.random());
-                out.push(run_one(&mut local_rng)?);
+                out.push(plan.run_shot(&mut ws, &mut local_rng)?);
             }
             Ok(out)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Precompiled sliding-window schedule & static Fock gate tables
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn norm_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+/// Compact compiled instruction (≤ 24 bytes) for cache-friendly shot execution.
+enum CompiledOp {
+    AppendVacuum,
+    AppendFock(u32),
+    AppendZero,
+    AppendState(u32),
+    Diag1 {
+        slot: u32,
+        table_idx: u32,
+    },
+    Dense1 {
+        slot: u32,
+        mat_idx: u32,
+    },
+    CrossKerr {
+        slot_a: u32,
+        slot_b: u32,
+        table_idx: u32,
+    },
+    SumConserving2 {
+        slot_a: u32,
+        slot_b: u32,
+        block_idx: u32,
+    },
+    DiffConserving2 {
+        slot_a: u32,
+        slot_b: u32,
+        block_idx: u32,
+    },
+    QuadProduct2 {
+        slot_a: u32,
+        slot_b: u32,
+        op_idx: u32,
+    },
+    DynamicGate {
+        slot: u32,
+        gate_idx: u32,
+    },
+    DynamicTwoModeGate {
+        slot_a: u32,
+        slot_b: u32,
+        gate_idx: u32,
+    },
+    ChannelLoss {
+        slot: u32,
+        kraus_idx: u32,
+    },
+    ChannelThermalLoss {
+        slot: u32,
+        loss_idx: u32,
+        amp_idx: Option<u32>,
+    },
+    ChannelDephasing {
+        slot: u32,
+        sigma: f64,
+    },
+    ChannelAdditiveNoise {
+        slot: u32,
+        variance: f64,
+    },
+    MeasurePnr {
+        slot: u32,
+        threshold: bool,
+    },
+    MeasureHomodyneStatic {
+        slot: u32,
+        rot_idx: Option<u32>,
+    },
+    MeasureHomodyneDynamic {
+        slot: u32,
+        arg_idx: u32,
+    },
+    MeasureHeterodyne {
+        slot: u32,
+    },
+    Retire {
+        slot: u32,
+    },
+}
+
+struct CompiledWindowPlan {
+    cutoff: usize,
+    n_results: usize,
+    max_len: usize,
+    /// `pow_d[k] = cutoff^k` for `k = 0..=max_window_width`.
+    pow_d: Vec<usize>,
+    /// Precomputed `sqrt(k)` for `k = 0..=max(cutoff, 2 * (cutoff - 1))`.
+    sqrt_t: Vec<f64>,
+    /// Precomputed `1 / sqrt(k)` for `k = 0..=cutoff` (`inv_sqrt[0] = 0`).
+    inv_sqrt: Vec<f64>,
+    input_states: Vec<Vec<C64>>,
+    phase_tables: Vec<Vec<C64>>,
+    dense_mats: Vec<Vec<C64>>,
+    sum_blocks: Vec<PackedSumBlocks>,
+    diff_blocks: Vec<PackedDiffBlocks>,
+    quad_ops: Vec<PrecompiledQuadProduct2>,
+    kraus_tables: Vec<Vec<Vec<f64>>>,
+    dyn_gates: Vec<ModeGate>,
+    dyn_two_gates: Vec<TwoModeGate>,
+    dyn_homodyne_args: Vec<Arg>,
+    /// Cached quadrature eigenbasis when any dynamic quad gate is present.
+    quad_eigen: Option<Arc<QuadEigen>>,
+    /// Parameter-independent `CX` basis matrices when dynamic `CX` is present.
+    quad_bases_cx: Option<Arc<QuadBases>>,
+    /// Parameter-independent `CZ` basis matrices when dynamic `CZ` is present.
+    quad_bases_cz: Option<Arc<QuadBases>>,
+    /// Precomputed Hermite-Gauss grid (`n_grid × cutoff`) if any homodyne op exists.
+    homodyne_psi: Vec<f64>,
+    ops: Vec<CompiledOp>,
+}
+
+struct WindowWorkspace {
+    amps: Vec<C64>,
+    scratch: Vec<C64>,
+    gate_buf: Vec<C64>,
+    dyn_mat: Vec<C64>,
+    quad_phases: Vec<C64>,
+    dyn_raw_sum: Vec<Vec<C64>>,
+    dyn_raw_diff: Vec<Vec<C64>>,
+    dyn_packed_sum: PackedSumBlocks,
+    dyn_packed_diff: PackedDiffBlocks,
+    probs: Vec<f64>,
+    mode_probs: Vec<f64>,
+    nz_indices: Vec<usize>,
+    homodyne: HomodyneScratch,
+    heterodyne: HeterodyneScratch,
+    quad: Option<QuadScratch>,
+}
+
+impl WindowWorkspace {
+    fn new(plan: &CompiledWindowPlan) -> Self {
+        let zero = C64::new(0.0, 0.0);
+        WindowWorkspace {
+            amps: vec![zero; plan.max_len],
+            scratch: vec![zero; plan.max_len],
+            gate_buf: vec![zero; plan.cutoff],
+            dyn_mat: Vec::new(),
+            quad_phases: Vec::new(),
+            dyn_raw_sum: Vec::new(),
+            dyn_raw_diff: Vec::new(),
+            dyn_packed_sum: PackedSumBlocks::from_blocks(&[], 0),
+            dyn_packed_diff: PackedDiffBlocks::from_blocks(&[]),
+            probs: vec![0.0; plan.cutoff],
+            mode_probs: vec![0.0; plan.cutoff],
+            nz_indices: Vec::with_capacity(plan.cutoff),
+            homodyne: HomodyneScratch::default(),
+            heterodyne: HeterodyneScratch::default(),
+            quad: None,
+        }
+    }
+
+    #[inline]
+    fn ensure_dyn_mat(&mut self, len: usize) -> &mut [C64] {
+        if self.dyn_mat.len() < len {
+            self.dyn_mat.resize(len, C64::new(0.0, 0.0));
+        }
+        &mut self.dyn_mat[..len]
+    }
+}
+
+enum InputKind {
+    Vacuum,
+    Fock(u32),
+    Zero,
+    General(u32),
+}
+
+impl CompiledWindowPlan {
+    fn compile(
+        circuit: &ModeCircuit,
+        cutoff: usize,
+        input_amps: Vec<Vec<C64>>,
+    ) -> Result<Self, Error> {
+        let m = circuit.n_modes();
+        let circuit_ops = circuit.ops();
+        let last_use = compute_last_use(m, circuit_ops);
+        let sqrt_len = cutoff.max(2 * cutoff.saturating_sub(1));
+        let (sqrt_t, inv_sqrt) = fock_sqrt_tables(sqrt_len);
+
+        // Classify and deduplicate per-mode input states in O(m · d).
+        let one = C64::new(1.0, 0.0);
+        let mut input_states: Vec<Vec<C64>> = Vec::new();
+        let mut input_cache: HashMap<Vec<u64>, u32> = HashMap::new();
+        let mut mode_inputs: Vec<InputKind> = Vec::with_capacity(m);
+        for amps in input_amps {
+            let mut nz_count = 0usize;
+            let mut last_nz = 0usize;
+            for (n, &c) in amps.iter().enumerate() {
+                if c.re != 0.0 || c.im != 0.0 {
+                    nz_count += 1;
+                    last_nz = n;
+                }
+            }
+            let kind = if nz_count == 0 {
+                InputKind::Zero
+            } else if nz_count == 1 && amps[last_nz] == one {
+                if last_nz == 0 {
+                    InputKind::Vacuum
+                } else {
+                    InputKind::Fock(last_nz as u32)
+                }
+            } else {
+                let mut key = Vec::with_capacity(amps.len() * 2);
+                for &c in &amps {
+                    key.push(norm_f64_bits(c.re));
+                    key.push(norm_f64_bits(c.im));
+                }
+                let idx = *input_cache.entry(key).or_insert_with(|| {
+                    let i = input_states.len() as u32;
+                    input_states.push(amps);
+                    i
+                });
+                InputKind::General(idx)
+            };
+            mode_inputs.push(kind);
+        }
+
+        // Deduplication caches for static gate operators.
+        let mut phase_tables: Vec<Vec<C64>> = Vec::new();
+        let mut phase_cache: HashMap<(u8, u64), u32> = HashMap::new();
+        let mut dense_mats: Vec<Vec<C64>> = Vec::new();
+        let mut dense_cache: HashMap<(u8, u64, u64), u32> = HashMap::new();
+        let mut sum_blocks: Vec<PackedSumBlocks> = Vec::new();
+        let mut bs_cache: HashMap<(u64, u64), u32> = HashMap::new();
+        let mut givens_cache: HashMap<[u64; 8], u32> = HashMap::new();
+        let mut diff_blocks: Vec<PackedDiffBlocks> = Vec::new();
+        let mut tms_cache: HashMap<(u64, u64), u32> = HashMap::new();
+        let mut quad_ops: Vec<PrecompiledQuadProduct2> = Vec::new();
+        let mut quad_cache: HashMap<(bool, u64), u32> = HashMap::new();
+        let mut kraus_tables: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut kraus_cache: HashMap<(u8, u64), u32> = HashMap::new();
+
+        let mut dyn_gates: Vec<ModeGate> = Vec::new();
+        let mut dyn_two_gates: Vec<TwoModeGate> = Vec::new();
+        let mut dyn_homodyne_args: Vec<Arg> = Vec::new();
+
+        let mut quad_eigen: Option<Arc<QuadEigen>> = None;
+        let mut quad_bases_cx: Option<Arc<QuadBases>> = None;
+        let mut quad_bases_cz: Option<Arc<QuadBases>> = None;
+        let mut has_homodyne = false;
+
+        let get_rot_table =
+            |phi: f64, tables: &mut Vec<Vec<C64>>, cache: &mut HashMap<(u8, u64), u32>| -> u32 {
+                let key = (0u8, norm_f64_bits(phi));
+                *cache.entry(key).or_insert_with(|| {
+                    let idx = tables.len() as u32;
+                    tables.push(
+                        (0..cutoff)
+                            .map(|n| C64::from_polar(1.0, phi * (n as f64)))
+                            .collect(),
+                    );
+                    idx
+                })
+            };
+
+        let mut active_modes: Vec<usize> = Vec::new();
+        let mut ever_initialized = vec![false; m];
+        let mut max_w = 0usize;
+        let mut compiled_ops: Vec<CompiledOp> = Vec::with_capacity(circuit_ops.len() * 2);
+
+        for (step, op) in circuit_ops.iter().enumerate() {
+            debug_assert!(!op.args().iter().any(|a| matches!(a, Arg::Parameter { .. })));
+
+            // Ensure every mode touched by `op` is present in `active_modes`.
+            let op_modes = op.modes();
+            for &mode in &op_modes {
+                if !active_modes.contains(&mode) {
+                    if !ever_initialized[mode] {
+                        ever_initialized[mode] = true;
+                        match mode_inputs[mode] {
+                            InputKind::Vacuum => compiled_ops.push(CompiledOp::AppendVacuum),
+                            InputKind::Fock(n) => compiled_ops.push(CompiledOp::AppendFock(n)),
+                            InputKind::Zero => compiled_ops.push(CompiledOp::AppendZero),
+                            InputKind::General(idx) => {
+                                compiled_ops.push(CompiledOp::AppendState(idx))
+                            }
+                        }
+                    } else {
+                        // Mode was previously destructively measured -> fresh vacuum!
+                        compiled_ops.push(CompiledOp::AppendVacuum);
+                    }
+                    active_modes.push(mode);
+                    max_w = max_w.max(active_modes.len());
+                }
+            }
+
+            match op {
+                ModeOp::Gate { gate, mode } => {
+                    let slot = slot_of(&active_modes, *mode) as u32;
+                    match *gate {
+                        ModeGate::Rotation { phi } => {
+                            if let Some(v) = phi.value() {
+                                if v != 0.0 {
+                                    let table_idx =
+                                        get_rot_table(v, &mut phase_tables, &mut phase_cache);
+                                    compiled_ops.push(CompiledOp::Diag1 { slot, table_idx });
+                                }
+                            } else {
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                        ModeGate::Kerr { kappa } => {
+                            if let Some(v) = kappa.value() {
+                                if v != 0.0 {
+                                    let key = (1u8, norm_f64_bits(v));
+                                    let table_idx = *phase_cache.entry(key).or_insert_with(|| {
+                                        let idx = phase_tables.len() as u32;
+                                        phase_tables.push(
+                                            (0..cutoff)
+                                                .map(|n| C64::from_polar(1.0, v * ((n * n) as f64)))
+                                                .collect(),
+                                        );
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::Diag1 { slot, table_idx });
+                                }
+                            } else {
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                        ModeGate::Displacement { r, phi } => {
+                            if let (Some(rv), Some(pv)) = (r.value(), phi.value()) {
+                                if rv != 0.0 {
+                                    let key = (0u8, norm_f64_bits(rv), norm_f64_bits(pv));
+                                    let mat_idx = *dense_cache.entry(key).or_insert_with(|| {
+                                        let idx = dense_mats.len() as u32;
+                                        dense_mats.push(displacement_matrix(
+                                            C64::from_polar(rv, pv),
+                                            cutoff,
+                                        ));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::Dense1 { slot, mat_idx });
+                                }
+                            } else {
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                        ModeGate::Squeezing { r, phi } => {
+                            if let (Some(rv), Some(pv)) = (r.value(), phi.value()) {
+                                if rv != 0.0 {
+                                    let key = (1u8, norm_f64_bits(rv), norm_f64_bits(pv));
+                                    let mat_idx = *dense_cache.entry(key).or_insert_with(|| {
+                                        let idx = dense_mats.len() as u32;
+                                        dense_mats.push(squeezing_matrix(rv, pv, cutoff));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::Dense1 { slot, mat_idx });
+                                }
+                            } else {
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                        ModeGate::QuadraticPhase { s } => {
+                            if let Some(sv) = s.value() {
+                                if sv != 0.0 {
+                                    let key = (2u8, norm_f64_bits(sv), 0);
+                                    let mat_idx = *dense_cache.entry(key).or_insert_with(|| {
+                                        let idx = dense_mats.len() as u32;
+                                        dense_mats.push(quadratic_phase_matrix(sv, cutoff));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::Dense1 { slot, mat_idx });
+                                }
+                            } else {
+                                quad_eigen.get_or_insert_with(|| cached_quad_eigen(cutoff));
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                        ModeGate::CubicPhase { gamma } => {
+                            if let Some(gv) = gamma.value() {
+                                if gv != 0.0 {
+                                    let key = (3u8, norm_f64_bits(gv), 0);
+                                    let mat_idx = *dense_cache.entry(key).or_insert_with(|| {
+                                        let idx = dense_mats.len() as u32;
+                                        dense_mats.push(cubic_phase_matrix(gv, cutoff));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::Dense1 { slot, mat_idx });
+                                }
+                            } else {
+                                quad_eigen.get_or_insert_with(|| cached_quad_eigen(cutoff));
+                                let gate_idx = dyn_gates.len() as u32;
+                                dyn_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicGate { slot, gate_idx });
+                            }
+                        }
+                    }
+                }
+                ModeOp::TwoModeGate { gate, modes } => {
+                    if modes[0] == modes[1] {
+                        return Err(Error::InvalidArgument(format!(
+                            "mode {} used more than once",
+                            modes[0]
+                        )));
+                    }
+                    let slot_a = slot_of(&active_modes, modes[0]) as u32;
+                    let slot_b = slot_of(&active_modes, modes[1]) as u32;
+                    match *gate {
+                        TwoModeGate::BeamSplitter { theta, phi } => {
+                            if let (Some(tv), Some(pv)) = (theta.value(), phi.value()) {
+                                if tv != 0.0 {
+                                    let key = (norm_f64_bits(tv), norm_f64_bits(pv));
+                                    let block_idx = *bs_cache.entry(key).or_insert_with(|| {
+                                        let idx = sum_blocks.len() as u32;
+                                        let raw = beam_splitter_blocks(tv, pv, cutoff);
+                                        sum_blocks.push(PackedSumBlocks::from_blocks(&raw, cutoff));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::SumConserving2 {
+                                        slot_a,
+                                        slot_b,
+                                        block_idx,
+                                    });
+                                }
+                            } else {
+                                let gate_idx = dyn_two_gates.len() as u32;
+                                dyn_two_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicTwoModeGate {
+                                    slot_a,
+                                    slot_b,
+                                    gate_idx,
+                                });
+                            }
+                        }
+                        TwoModeGate::TwoModeSqueezing { r, phi } => {
+                            if let (Some(rv), Some(pv)) = (r.value(), phi.value()) {
+                                if rv != 0.0 {
+                                    let key = (norm_f64_bits(rv), norm_f64_bits(pv));
+                                    let block_idx = *tms_cache.entry(key).or_insert_with(|| {
+                                        let idx = diff_blocks.len() as u32;
+                                        let raw = two_mode_squeezing_blocks(rv, pv, cutoff);
+                                        diff_blocks.push(PackedDiffBlocks::from_blocks(&raw));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::DiffConserving2 {
+                                        slot_a,
+                                        slot_b,
+                                        block_idx,
+                                    });
+                                }
+                            } else {
+                                let gate_idx = dyn_two_gates.len() as u32;
+                                dyn_two_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicTwoModeGate {
+                                    slot_a,
+                                    slot_b,
+                                    gate_idx,
+                                });
+                            }
+                        }
+                        TwoModeGate::CrossKerr { kappa } => {
+                            if let Some(kv) = kappa.value() {
+                                if kv != 0.0 {
+                                    let key = (2u8, norm_f64_bits(kv));
+                                    let table_idx = *phase_cache.entry(key).or_insert_with(|| {
+                                        let idx = phase_tables.len() as u32;
+                                        phase_tables.push(
+                                            (0..cutoff * cutoff)
+                                                .map(|ij| {
+                                                    let (na, nb) = (ij / cutoff, ij % cutoff);
+                                                    C64::from_polar(1.0, kv * ((na * nb) as f64))
+                                                })
+                                                .collect(),
+                                        );
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::CrossKerr {
+                                        slot_a,
+                                        slot_b,
+                                        table_idx,
+                                    });
+                                }
+                            } else {
+                                let gate_idx = dyn_two_gates.len() as u32;
+                                dyn_two_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicTwoModeGate {
+                                    slot_a,
+                                    slot_b,
+                                    gate_idx,
+                                });
+                            }
+                        }
+                        TwoModeGate::ControlledX { s } => {
+                            let qe = quad_eigen.get_or_insert_with(|| cached_quad_eigen(cutoff));
+                            if let Some(sv) = s.value() {
+                                if sv != 0.0 {
+                                    let key = (true, norm_f64_bits(sv));
+                                    let op_idx = *quad_cache.entry(key).or_insert_with(|| {
+                                        let idx = quad_ops.len() as u32;
+                                        let bases = if cutoff > QUAD_DENSE_MAX_CUTOFF {
+                                            Some(Arc::clone(quad_bases_cx.get_or_insert_with(
+                                                || Arc::new(QuadBases::new(qe, cutoff, true)),
+                                            )))
+                                        } else {
+                                            None
+                                        };
+                                        quad_ops.push(PrecompiledQuadProduct2::new(
+                                            qe, bases, cutoff, sv, true,
+                                        ));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::QuadProduct2 {
+                                        slot_a,
+                                        slot_b,
+                                        op_idx,
+                                    });
+                                }
+                            } else {
+                                quad_bases_cx.get_or_insert_with(|| {
+                                    Arc::new(QuadBases::new(qe, cutoff, true))
+                                });
+                                let gate_idx = dyn_two_gates.len() as u32;
+                                dyn_two_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicTwoModeGate {
+                                    slot_a,
+                                    slot_b,
+                                    gate_idx,
+                                });
+                            }
+                        }
+                        TwoModeGate::ControlledZ { s } => {
+                            let qe = quad_eigen.get_or_insert_with(|| cached_quad_eigen(cutoff));
+                            if let Some(sv) = s.value() {
+                                if sv != 0.0 {
+                                    let key = (false, norm_f64_bits(sv));
+                                    let op_idx = *quad_cache.entry(key).or_insert_with(|| {
+                                        let idx = quad_ops.len() as u32;
+                                        let bases = if cutoff > QUAD_DENSE_MAX_CUTOFF {
+                                            Some(Arc::clone(quad_bases_cz.get_or_insert_with(
+                                                || Arc::new(QuadBases::new(qe, cutoff, false)),
+                                            )))
+                                        } else {
+                                            None
+                                        };
+                                        quad_ops.push(PrecompiledQuadProduct2::new(
+                                            qe, bases, cutoff, sv, false,
+                                        ));
+                                        idx
+                                    });
+                                    compiled_ops.push(CompiledOp::QuadProduct2 {
+                                        slot_a,
+                                        slot_b,
+                                        op_idx,
+                                    });
+                                }
+                            } else {
+                                quad_bases_cz.get_or_insert_with(|| {
+                                    Arc::new(QuadBases::new(qe, cutoff, false))
+                                });
+                                let gate_idx = dyn_two_gates.len() as u32;
+                                dyn_two_gates.push(*gate);
+                                compiled_ops.push(CompiledOp::DynamicTwoModeGate {
+                                    slot_a,
+                                    slot_b,
+                                    gate_idx,
+                                });
+                            }
+                        }
+                    }
+                }
+                ModeOp::Passive { modes, matrix } => {
+                    let k = modes.len();
+                    if matrix.len() != k * k {
+                        return Err(Error::InvalidArgument(format!(
+                            "passive block on {k} modes needs {} entries, got {}",
+                            k * k,
+                            matrix.len()
+                        )));
+                    }
+                    for (i, &gm) in modes.iter().enumerate() {
+                        if modes[..i].contains(&gm) {
+                            return Err(Error::InvalidArgument(format!(
+                                "mode {gm} used more than once"
+                            )));
+                        }
+                    }
+                    let local_modes: Vec<u32> = modes
+                        .iter()
+                        .map(|&gm| slot_of(&active_modes, gm) as u32)
+                        .collect();
+                    if k == 1 {
+                        let phi = matrix[0].arg();
+                        if phi != 0.0 {
+                            let table_idx = get_rot_table(phi, &mut phase_tables, &mut phase_cache);
+                            compiled_ops.push(CompiledOp::Diag1 {
+                                slot: local_modes[0],
+                                table_idx,
+                            });
+                        }
+                    } else if k >= 2 {
+                        let (givens_ops, diag_phases) = givens_decompose(matrix, k);
+                        for (i, &phi) in diag_phases.iter().enumerate() {
+                            if phi.abs() > 1e-15 {
+                                let table_idx =
+                                    get_rot_table(phi, &mut phase_tables, &mut phase_cache);
+                                compiled_ops.push(CompiledOp::Diag1 {
+                                    slot: local_modes[i],
+                                    table_idx,
+                                });
+                            }
+                        }
+                        let max_n = 2 * cutoff.saturating_sub(1);
+                        for (i, j, u2) in givens_ops.into_iter().rev() {
+                            let key: [u64; 8] = std::array::from_fn(|idx| {
+                                let z = u2[idx / 2];
+                                norm_f64_bits(if idx % 2 == 0 { z.re } else { z.im })
+                            });
+                            let block_idx = *givens_cache.entry(key).or_insert_with(|| {
+                                let idx = sum_blocks.len() as u32;
+                                let raw = build_two_mode_blocks(&u2, max_n);
+                                sum_blocks.push(PackedSumBlocks::from_blocks(&raw, cutoff));
+                                idx
+                            });
+                            compiled_ops.push(CompiledOp::SumConserving2 {
+                                slot_a: local_modes[i],
+                                slot_b: local_modes[j],
+                                block_idx,
+                            });
+                        }
+                    }
+                }
+                ModeOp::Channel { channel, mode } => {
+                    channel.validate()?;
+                    let slot = slot_of(&active_modes, *mode) as u32;
+                    match *channel {
+                        CvChannel::Loss { eta } => {
+                            let key = (0u8, norm_f64_bits(eta));
+                            let kraus_idx = *kraus_cache.entry(key).or_insert_with(|| {
+                                let idx = kraus_tables.len() as u32;
+                                kraus_tables.push(loss_kraus_diags(cutoff, eta));
+                                idx
+                            });
+                            compiled_ops.push(CompiledOp::ChannelLoss { slot, kraus_idx });
+                        }
+                        CvChannel::ThermalLoss { eta, mean_photons } => {
+                            let g = 1.0 + (1.0 - eta) * mean_photons;
+                            let loss_eta = eta / g;
+                            let lkey = (0u8, norm_f64_bits(loss_eta));
+                            let loss_idx = *kraus_cache.entry(lkey).or_insert_with(|| {
+                                let idx = kraus_tables.len() as u32;
+                                kraus_tables.push(loss_kraus_diags(cutoff, loss_eta));
+                                idx
+                            });
+                            let amp_idx = if g > 1.0 + 1e-15 {
+                                let akey = (1u8, norm_f64_bits(g));
+                                Some(*kraus_cache.entry(akey).or_insert_with(|| {
+                                    let idx = kraus_tables.len() as u32;
+                                    kraus_tables.push(amp_kraus_diags(cutoff, g));
+                                    idx
+                                }))
+                            } else {
+                                None
+                            };
+                            compiled_ops.push(CompiledOp::ChannelThermalLoss {
+                                slot,
+                                loss_idx,
+                                amp_idx,
+                            });
+                        }
+                        CvChannel::Dephasing { sigma } => {
+                            if sigma > 0.0 {
+                                compiled_ops.push(CompiledOp::ChannelDephasing { slot, sigma });
+                            }
+                        }
+                        CvChannel::AdditiveNoise { variance } => {
+                            if variance > 0.0 {
+                                compiled_ops
+                                    .push(CompiledOp::ChannelAdditiveNoise { slot, variance });
+                            }
+                        }
+                    }
+                }
+                ModeOp::Measure {
+                    mode, measurement, ..
+                } => {
+                    let slot = slot_of(&active_modes, *mode);
+                    let slot_u32 = slot as u32;
+                    match *measurement {
+                        Measurement::PhotonCount => {
+                            compiled_ops.push(CompiledOp::MeasurePnr {
+                                slot: slot_u32,
+                                threshold: false,
+                            });
+                        }
+                        Measurement::Threshold => {
+                            compiled_ops.push(CompiledOp::MeasurePnr {
+                                slot: slot_u32,
+                                threshold: true,
+                            });
+                        }
+                        Measurement::Homodyne { phi } => {
+                            has_homodyne = true;
+                            if let Some(v) = phi.value() {
+                                let rot_idx = (v != 0.0).then(|| {
+                                    get_rot_table(-v, &mut phase_tables, &mut phase_cache)
+                                });
+                                compiled_ops.push(CompiledOp::MeasureHomodyneStatic {
+                                    slot: slot_u32,
+                                    rot_idx,
+                                });
+                            } else {
+                                let arg_idx = dyn_homodyne_args.len() as u32;
+                                dyn_homodyne_args.push(phi);
+                                compiled_ops.push(CompiledOp::MeasureHomodyneDynamic {
+                                    slot: slot_u32,
+                                    arg_idx,
+                                });
+                            }
+                        }
+                        Measurement::Heterodyne => {
+                            compiled_ops.push(CompiledOp::MeasureHeterodyne { slot: slot_u32 });
+                        }
+                    }
+                    active_modes.remove(slot);
+                    continue;
+                }
+            }
+
+            // Retire any mode whose last_use == step.
+            for &gm in &op_modes {
+                if last_use[gm] == Some(step)
+                    && let Some(slot) = active_modes.iter().position(|&x| x == gm)
+                {
+                    compiled_ops.push(CompiledOp::Retire { slot: slot as u32 });
+                    active_modes.remove(slot);
+                }
+            }
+        }
+
+        // Precompute `cutoff^k` for `k = 0..=max_w` with overflow and
+        // workspace allocation-size checking.
+        let mut pow_d = Vec::with_capacity(max_w + 1);
+        pow_d.push(1usize);
+        for k in 1..=max_w {
+            let next = pow_d[k - 1].checked_mul(cutoff).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "WindowSampler active state size {cutoff}^{k} overflows usize"
+                ))
+            })?;
+            pow_d.push(next);
+        }
+        let max_len = pow_d[max_w];
+        let workspace_bytes = max_len.checked_mul(2 * std::mem::size_of::<C64>());
+        if workspace_bytes.is_none_or(|b| b > isize::MAX as usize) {
+            return Err(Error::InvalidArgument(format!(
+                "WindowSampler active state size {cutoff}^{max_w} exceeds addressable memory"
+            )));
+        }
+
+        let homodyne_psi = if has_homodyne {
+            precompute_homodyne_grid(cutoff, &sqrt_t, &inv_sqrt)
+        } else {
+            Vec::new()
+        };
+
+        Ok(CompiledWindowPlan {
+            cutoff,
+            n_results: circuit.n_results(),
+            max_len,
+            pow_d,
+            sqrt_t,
+            inv_sqrt,
+            input_states,
+            phase_tables,
+            dense_mats,
+            sum_blocks,
+            diff_blocks,
+            quad_ops,
+            kraus_tables,
+            dyn_gates,
+            dyn_two_gates,
+            dyn_homodyne_args,
+            quad_eigen,
+            quad_bases_cx,
+            quad_bases_cz,
+            homodyne_psi,
+            ops: compiled_ops,
+        })
+    }
+
+    fn run_shot(&self, ws: &mut WindowWorkspace, rng: &mut StdRng) -> Result<Vec<f64>, Error> {
+        let d = self.cutoff;
+        let zero = C64::new(0.0, 0.0);
+        let one = C64::new(1.0, 0.0);
+        ws.amps[0] = one;
+        #[cfg(debug_assertions)]
+        let mut cur_n_modes = 0usize;
+        let mut cur_len = 1usize;
+        let mut results = Vec::with_capacity(self.n_results);
+
+        for op in &self.ops {
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(cur_len, self.pow_d[cur_n_modes]);
+            match *op {
+                CompiledOp::AppendVacuum => {
+                    let new_len = cur_len * d;
+                    ws.amps[cur_len..new_len].fill(zero);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes += 1;
+                    }
+                    cur_len = new_len;
+                }
+                CompiledOp::AppendFock(n) => {
+                    let n = n as usize;
+                    let new_len = cur_len * d;
+                    ws.amps.copy_within(0..cur_len, n * cur_len);
+                    ws.amps[..n * cur_len].fill(zero);
+                    ws.amps[(n + 1) * cur_len..new_len].fill(zero);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes += 1;
+                    }
+                    cur_len = new_len;
+                }
+                CompiledOp::AppendZero => {
+                    let new_len = cur_len * d;
+                    ws.amps[..new_len].fill(zero);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes += 1;
+                    }
+                    cur_len = new_len;
+                }
+                CompiledOp::AppendState(idx) => {
+                    let mode_amps = &self.input_states[idx as usize];
+                    let new_len = cur_len * d;
+                    for n in (1..d).rev() {
+                        let cn = mode_amps[n];
+                        let off = n * cur_len;
+                        if cn.re == 0.0 && cn.im == 0.0 {
+                            ws.amps[off..off + cur_len].fill(zero);
+                        } else {
+                            let (src_part, dst_part) = ws.amps.split_at_mut(off);
+                            let src = &src_part[..cur_len];
+                            let dst = &mut dst_part[..cur_len];
+                            for (y, &x) in dst.iter_mut().zip(src) {
+                                *y = x * cn;
+                            }
+                        }
+                    }
+                    let c0 = mode_amps[0];
+                    if c0.re == 0.0 && c0.im == 0.0 {
+                        ws.amps[..cur_len].fill(zero);
+                    } else if c0 != one {
+                        for z in &mut ws.amps[..cur_len] {
+                            *z *= c0;
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes += 1;
+                    }
+                    cur_len = new_len;
+                }
+                CompiledOp::Diag1 { slot, table_idx } => {
+                    apply_diagonal_1_slice(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &self.phase_tables[table_idx as usize],
+                    );
+                }
+                CompiledOp::Dense1 { slot, mat_idx } => {
+                    apply_dense_1_slice(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &self.dense_mats[mat_idx as usize],
+                        &mut ws.scratch[..cur_len],
+                    );
+                }
+                CompiledOp::CrossKerr {
+                    slot_a,
+                    slot_b,
+                    table_idx,
+                } => {
+                    apply_cross_kerr_slice(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot_a as usize],
+                        self.pow_d[slot_b as usize],
+                        &self.phase_tables[table_idx as usize],
+                    );
+                }
+                CompiledOp::SumConserving2 {
+                    slot_a,
+                    slot_b,
+                    block_idx,
+                } => {
+                    apply_sum_conserving_2_packed(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot_a as usize],
+                        self.pow_d[slot_b as usize],
+                        &self.sum_blocks[block_idx as usize],
+                        &mut ws.scratch[..cur_len],
+                        &mut ws.nz_indices,
+                    );
+                }
+                CompiledOp::DiffConserving2 {
+                    slot_a,
+                    slot_b,
+                    block_idx,
+                } => {
+                    apply_diff_conserving_2_packed(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot_a as usize],
+                        self.pow_d[slot_b as usize],
+                        &self.diff_blocks[block_idx as usize],
+                        &mut ws.scratch[..cur_len],
+                        &mut ws.nz_indices,
+                    );
+                }
+                CompiledOp::QuadProduct2 {
+                    slot_a,
+                    slot_b,
+                    op_idx,
+                } => {
+                    apply_quad_product_2_slice(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot_a as usize],
+                        self.pow_d[slot_b as usize],
+                        &self.quad_ops[op_idx as usize],
+                        &mut ws.scratch[..cur_len],
+                        &mut ws.quad,
+                    );
+                }
+                CompiledOp::DynamicGate { slot, gate_idx } => {
+                    let stride = self.pow_d[slot as usize];
+                    match self.dyn_gates[gate_idx as usize] {
+                        ModeGate::Rotation { phi } => {
+                            let v = phi.evaluate(&results)?;
+                            if v != 0.0 {
+                                for (n, p) in ws.gate_buf[..d].iter_mut().enumerate() {
+                                    *p = C64::from_polar(1.0, v * (n as f64));
+                                }
+                                apply_diagonal_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.gate_buf[..d],
+                                );
+                            }
+                        }
+                        ModeGate::Kerr { kappa } => {
+                            let v = kappa.evaluate(&results)?;
+                            if v != 0.0 {
+                                for (n, p) in ws.gate_buf[..d].iter_mut().enumerate() {
+                                    *p = C64::from_polar(1.0, v * ((n * n) as f64));
+                                }
+                                apply_diagonal_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.gate_buf[..d],
+                                );
+                            }
+                        }
+                        ModeGate::Displacement { r, phi } => {
+                            let rv = r.evaluate(&results)?;
+                            let pv = phi.evaluate(&results)?;
+                            if rv != 0.0 {
+                                let mat = ws.ensure_dyn_mat(d * d);
+                                displacement_matrix_into(
+                                    C64::from_polar(rv, pv),
+                                    d,
+                                    mat,
+                                    &self.sqrt_t,
+                                    &self.inv_sqrt,
+                                );
+                                apply_dense_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.dyn_mat[..d * d],
+                                    &mut ws.scratch[..cur_len],
+                                );
+                            }
+                        }
+                        ModeGate::Squeezing { r, phi } => {
+                            let rv = r.evaluate(&results)?;
+                            let pv = phi.evaluate(&results)?;
+                            if rv != 0.0 {
+                                let mat = ws.ensure_dyn_mat(d * d);
+                                squeezing_matrix_into(rv, pv, d, mat, &self.sqrt_t, &self.inv_sqrt);
+                                apply_dense_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.dyn_mat[..d * d],
+                                    &mut ws.scratch[..cur_len],
+                                );
+                            }
+                        }
+                        ModeGate::QuadraticPhase { s } => {
+                            let sv = s.evaluate(&results)?;
+                            if sv != 0.0 {
+                                let qe = self
+                                    .quad_eigen
+                                    .as_ref()
+                                    .expect("quad_eigen compiled for dynamic QuadraticPhase");
+                                if ws.quad_phases.len() < qe.big {
+                                    ws.quad_phases.resize(qe.big, zero);
+                                }
+                                if ws.dyn_mat.len() < d * d {
+                                    ws.dyn_mat.resize(d * d, zero);
+                                }
+                                quadratic_phase_matrix_into(
+                                    qe,
+                                    sv,
+                                    d,
+                                    &mut ws.quad_phases,
+                                    &mut ws.dyn_mat,
+                                );
+                                apply_dense_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.dyn_mat[..d * d],
+                                    &mut ws.scratch[..cur_len],
+                                );
+                            }
+                        }
+                        ModeGate::CubicPhase { gamma } => {
+                            let gv = gamma.evaluate(&results)?;
+                            if gv != 0.0 {
+                                let qe = self
+                                    .quad_eigen
+                                    .as_ref()
+                                    .expect("quad_eigen compiled for dynamic CubicPhase");
+                                if ws.quad_phases.len() < qe.big {
+                                    ws.quad_phases.resize(qe.big, zero);
+                                }
+                                if ws.dyn_mat.len() < d * d {
+                                    ws.dyn_mat.resize(d * d, zero);
+                                }
+                                cubic_phase_matrix_into(
+                                    qe,
+                                    gv,
+                                    d,
+                                    &mut ws.quad_phases,
+                                    &mut ws.dyn_mat,
+                                );
+                                apply_dense_1_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    stride,
+                                    &ws.dyn_mat[..d * d],
+                                    &mut ws.scratch[..cur_len],
+                                );
+                            }
+                        }
+                    }
+                }
+                CompiledOp::DynamicTwoModeGate {
+                    slot_a,
+                    slot_b,
+                    gate_idx,
+                } => {
+                    let sa = self.pow_d[slot_a as usize];
+                    let sb = self.pow_d[slot_b as usize];
+                    match self.dyn_two_gates[gate_idx as usize] {
+                        TwoModeGate::BeamSplitter { theta, phi } => {
+                            let tv = theta.evaluate(&results)?;
+                            let pv = phi.evaluate(&results)?;
+                            if tv != 0.0 {
+                                beam_splitter_blocks_into(
+                                    tv,
+                                    pv,
+                                    d,
+                                    &mut ws.dyn_raw_sum,
+                                    &self.sqrt_t,
+                                );
+                                ws.dyn_packed_sum.repack_from(&ws.dyn_raw_sum, d, false);
+                                apply_sum_conserving_2_packed(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    sa,
+                                    sb,
+                                    &ws.dyn_packed_sum,
+                                    &mut ws.scratch[..cur_len],
+                                    &mut ws.nz_indices,
+                                );
+                            }
+                        }
+                        TwoModeGate::TwoModeSqueezing { r, phi } => {
+                            let rv = r.evaluate(&results)?;
+                            let pv = phi.evaluate(&results)?;
+                            if rv != 0.0 {
+                                two_mode_squeezing_blocks_into(
+                                    rv,
+                                    pv,
+                                    d,
+                                    &mut ws.dyn_raw_diff,
+                                    &self.sqrt_t,
+                                    &self.inv_sqrt,
+                                );
+                                ws.dyn_packed_diff.repack_from(&ws.dyn_raw_diff, false);
+                                apply_diff_conserving_2_packed(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    sa,
+                                    sb,
+                                    &ws.dyn_packed_diff,
+                                    &mut ws.scratch[..cur_len],
+                                    &mut ws.nz_indices,
+                                );
+                            }
+                        }
+                        TwoModeGate::CrossKerr { kappa } => {
+                            let kv = kappa.evaluate(&results)?;
+                            if kv != 0.0 {
+                                let mat = ws.ensure_dyn_mat(d * d);
+                                for na in 0..d {
+                                    for nb in 0..d {
+                                        mat[na * d + nb] =
+                                            C64::from_polar(1.0, kv * ((na * nb) as f64));
+                                    }
+                                }
+                                apply_cross_kerr_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    sa,
+                                    sb,
+                                    &ws.dyn_mat[..d * d],
+                                );
+                            }
+                        }
+                        TwoModeGate::ControlledX { s } => {
+                            let sv = s.evaluate(&results)?;
+                            if sv != 0.0 {
+                                let qe = self
+                                    .quad_eigen
+                                    .as_ref()
+                                    .expect("quad_eigen compiled for dynamic CX");
+                                let bases = self
+                                    .quad_bases_cx
+                                    .as_ref()
+                                    .expect("quad_bases_cx compiled for dynamic CX");
+                                apply_quad_product_2_dynamic_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    sa,
+                                    sb,
+                                    qe,
+                                    bases,
+                                    sv,
+                                    true,
+                                    &mut ws.quad,
+                                );
+                            }
+                        }
+                        TwoModeGate::ControlledZ { s } => {
+                            let sv = s.evaluate(&results)?;
+                            if sv != 0.0 {
+                                let qe = self
+                                    .quad_eigen
+                                    .as_ref()
+                                    .expect("quad_eigen compiled for dynamic CZ");
+                                let bases = self
+                                    .quad_bases_cz
+                                    .as_ref()
+                                    .expect("quad_bases_cz compiled for dynamic CZ");
+                                apply_quad_product_2_dynamic_slice(
+                                    &mut ws.amps[..cur_len],
+                                    d,
+                                    sa,
+                                    sb,
+                                    qe,
+                                    bases,
+                                    sv,
+                                    false,
+                                    &mut ws.quad,
+                                );
+                            }
+                        }
+                    }
+                }
+                CompiledOp::ChannelLoss { slot, kraus_idx } => {
+                    apply_loss_kraus_precompiled(
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..cur_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &self.kraus_tables[kraus_idx as usize],
+                        &mut ws.probs,
+                        &mut ws.mode_probs,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                }
+                CompiledOp::ChannelThermalLoss {
+                    slot,
+                    loss_idx,
+                    amp_idx,
+                } => {
+                    let stride = self.pow_d[slot as usize];
+                    apply_loss_kraus_precompiled(
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..cur_len],
+                        d,
+                        stride,
+                        &self.kraus_tables[loss_idx as usize],
+                        &mut ws.probs,
+                        &mut ws.mode_probs,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    if let Some(a_idx) = amp_idx {
+                        apply_amp_kraus_precompiled(
+                            &ws.amps[..cur_len],
+                            &mut ws.scratch[..cur_len],
+                            d,
+                            stride,
+                            &self.kraus_tables[a_idx as usize],
+                            &mut ws.probs,
+                            &mut ws.mode_probs,
+                            rng,
+                        );
+                        std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    }
+                }
+                CompiledOp::ChannelDephasing { slot, sigma } => {
+                    let z: f64 = StandardNormal.sample(rng);
+                    let phi = sigma * z;
+                    if phi != 0.0 {
+                        for (n, p) in ws.gate_buf[..d].iter_mut().enumerate() {
+                            *p = C64::from_polar(1.0, phi * (n as f64));
+                        }
+                        apply_diagonal_1_slice(
+                            &mut ws.amps[..cur_len],
+                            d,
+                            self.pow_d[slot as usize],
+                            &ws.gate_buf[..d],
+                        );
+                    }
+                }
+                CompiledOp::ChannelAdditiveNoise { slot, variance } => {
+                    let sd = variance.sqrt();
+                    let zx: f64 = StandardNormal.sample(rng);
+                    let zp: f64 = StandardNormal.sample(rng);
+                    let alpha = C64::new(0.5 * sd * zx, 0.5 * sd * zp);
+                    if alpha.re != 0.0 || alpha.im != 0.0 {
+                        let mat = ws.ensure_dyn_mat(d * d);
+                        displacement_matrix_into(alpha, d, mat, &self.sqrt_t, &self.inv_sqrt);
+                        apply_dense_1_slice(
+                            &mut ws.amps[..cur_len],
+                            d,
+                            self.pow_d[slot as usize],
+                            &ws.dyn_mat[..d * d],
+                            &mut ws.scratch[..cur_len],
+                        );
+                    }
+                }
+                CompiledOp::MeasurePnr { slot, threshold } => {
+                    let next_len = cur_len / d;
+                    let k = measure_photons_and_drop(
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &mut ws.probs,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes -= 1;
+                    }
+                    cur_len = next_len;
+                    results.push(if threshold {
+                        if k > 0 { 1.0 } else { 0.0 }
+                    } else {
+                        k as f64
+                    });
+                }
+                CompiledOp::MeasureHomodyneStatic { slot, rot_idx } => {
+                    let next_len = cur_len / d;
+                    let rot = rot_idx.map(|i| self.phase_tables[i as usize].as_slice());
+                    let q = measure_homodyne_and_drop(
+                        &mut ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        rot,
+                        None,
+                        &self.homodyne_psi,
+                        &self.sqrt_t,
+                        &self.inv_sqrt,
+                        &mut ws.homodyne,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes -= 1;
+                    }
+                    cur_len = next_len;
+                    results.push(q);
+                }
+                CompiledOp::MeasureHomodyneDynamic { slot, arg_idx } => {
+                    let angle = self.dyn_homodyne_args[arg_idx as usize].evaluate(&results)?;
+                    let next_len = cur_len / d;
+                    let q = measure_homodyne_and_drop(
+                        &mut ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        None,
+                        Some(angle),
+                        &self.homodyne_psi,
+                        &self.sqrt_t,
+                        &self.inv_sqrt,
+                        &mut ws.homodyne,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes -= 1;
+                    }
+                    cur_len = next_len;
+                    results.push(q);
+                }
+                CompiledOp::MeasureHeterodyne { slot } => {
+                    let next_len = cur_len / d;
+                    let (re, im) = measure_heterodyne_and_drop(
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &self.inv_sqrt,
+                        &mut ws.heterodyne,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes -= 1;
+                    }
+                    cur_len = next_len;
+                    results.push(re);
+                    results.push(im);
+                }
+                CompiledOp::Retire { slot } => {
+                    let next_len = cur_len / d;
+                    let _ = measure_photons_and_drop(
+                        &ws.amps[..cur_len],
+                        &mut ws.scratch[..next_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        &mut ws.probs,
+                        rng,
+                    );
+                    std::mem::swap(&mut ws.amps, &mut ws.scratch);
+                    #[cfg(debug_assertions)]
+                    {
+                        cur_n_modes -= 1;
+                    }
+                    cur_len = next_len;
+                }
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -246,56 +1563,10 @@ fn slot_of(active: &[usize], global_mode: usize) -> usize {
         .expect("mode must be active")
 }
 
-/// Tensor-append a new mode (as the most significant digit `new_slot = st.n_modes()`)
-/// with 1-mode amplitudes `mode_amps`.
-fn append_mode(st: &FockState, mode_amps: &[C64]) -> Result<FockState, Error> {
-    let d = st.cutoff();
-    let old = st.amplitudes();
-    let old_len = old.len();
-    let new_len = old_len.checked_mul(d).ok_or_else(|| {
-        Error::InvalidArgument(format!(
-            "WindowSampler active state size {d}^{} overflows usize",
-            st.n_modes() + 1
-        ))
-    })?;
-    let mut amps = vec![C64::new(0.0, 0.0); new_len];
-    for (n, &cn) in mode_amps.iter().enumerate() {
-        if cn.re == 0.0 && cn.im == 0.0 {
-            continue;
-        }
-        let dst = &mut amps[n * old_len..(n + 1) * old_len];
-        for (y, &x) in dst.iter_mut().zip(old) {
-            *y = x * cn;
-        }
-    }
-    Ok(FockState::from_raw(st.n_modes() + 1, d, amps))
-}
-
-/// Remove `slot` from `st` assuming `slot` is already projected onto vacuum `|0⟩`.
-fn drop_vacuum_mode(st: &FockState, slot: usize) -> FockState {
-    let d = st.cutoff();
-    let old_m = st.n_modes();
-    let stride = d.pow(slot as u32);
-    let block = stride * d;
-    let old = st.amplitudes();
-    let n_outer = old.len() / block;
-    let mut amps = Vec::with_capacity(old.len() / d);
-    for outer in 0..n_outer {
-        let base = outer * block;
-        // Keep only n_slot == 0 slice: [base .. base + stride].
-        amps.extend_from_slice(&old[base..base + stride]);
-    }
-    FockState::from_raw(old_m - 1, d, amps)
-}
-
-fn apply_local_unitary(st: &mut FockState, op: &ModeOp, results: &[f64]) -> Result<(), Error> {
-    st.apply_op_with_results(op, results)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cv::FixedNFockState;
+    use crate::cv::{FixedNFockState, ModeState};
     use std::collections::HashMap;
     use std::f64::consts::FRAC_PI_4;
 
@@ -408,5 +1679,557 @@ mod tests {
         }
         tvd *= 0.5;
         assert!(tvd < 0.02, "WindowSampler TVD={tvd}");
+    }
+
+    #[test]
+    fn precompiled_all_static_gates_and_passive_match_fock_state() {
+        use crate::cv::FockState;
+
+        // 3-mode circuit (W = 3) exercising EVERY static gate family, real &
+        // complex 2-mode blocks on both (0,1) [s_lo=1] and (1,2) [s_lo=d],
+        // and a 3-mode Passive unitary block.
+        let mut c_unitary = ModeCircuit::new(3);
+        c_unitary
+            .set_input(0, ModeState::Fock(1))
+            .unwrap()
+            .set_input(1, ModeState::Coherent { r: 0.35, phi: -0.4 })
+            .unwrap()
+            .set_input(2, ModeState::Squeezed { r: 0.25, phi: 0.3 })
+            .unwrap()
+            // Identity-parameter gates (must preserve liveness & no-op cleanly)
+            .rotation(0.0, 0)
+            .displace(0.0, 0.5, 1)
+            .beam_splitter(0.0, 0.0, 0, 1)
+            // Real BS on (0,1) [s_lo=1] and (1,2) [s_lo=d]
+            .beam_splitter(0.45, 0.0, 0, 1)
+            .beam_splitter(0.35, 0.0, 1, 2)
+            // Complex BS on (0,1) and (1,2)
+            .beam_splitter(0.3, 0.6, 0, 1)
+            .beam_splitter(0.25, -0.5, 1, 2)
+            // Real and complex TMS on (0,1) and (1,2)
+            .two_mode_squeeze(0.15, 0.0, 0, 1)
+            .two_mode_squeeze(0.12, 0.7, 1, 2)
+            // Single-mode static gates (diagonal + dense)
+            .rotation(0.4, 0)
+            .kerr(0.25, 1)
+            .displace(0.2, 0.3, 2)
+            .squeeze(0.15, -0.4, 0)
+            .quadratic_phase(0.18, 1)
+            .cubic_phase(0.04, 2)
+            // Remaining two-mode static gates: CrossKerr, CX, CZ
+            .cross_kerr(-0.3, 0, 2)
+            .cx(0.12, 0, 1)
+            .cz(-0.1, 1, 2);
+
+        // 3x3 DFT unitary as a ModeOp::Passive block
+        let s3 = 1.0 / 3.0f64.sqrt();
+        let w = C64::from_polar(1.0, std::f64::consts::TAU / 3.0);
+        let dft3 = vec![
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            w * s3,
+            w * w * s3,
+            C64::new(s3, 0.0),
+            w * w * s3,
+            w * s3,
+        ];
+        c_unitary.passive(&[0, 1, 2], dft3).unwrap();
+        // Also 1-mode passive block
+        c_unitary
+            .passive(&[1], vec![C64::from_polar(1.0, 0.37)])
+            .unwrap();
+
+        let d = 10;
+        let exact = FockState::from_circuit(&c_unitary, d).unwrap();
+        assert!(exact.truncation_error() < 1e-2);
+
+        let mut c_meas = c_unitary.clone();
+        c_meas.measure_photons(0);
+        c_meas.measure_photons(1);
+        c_meas.measure_photons(2);
+
+        assert_eq!(WindowSampler::max_window_width(&c_meas), 3);
+
+        let mut rng = StdRng::seed_from_u64(1234);
+        let shots = 8_000;
+        let samples = WindowSampler::sample(&c_meas, d, shots, &mut rng).unwrap();
+        assert_eq!(samples.len(), shots);
+
+        let mut counts: HashMap<[usize; 3], usize> = HashMap::new();
+        for row in samples {
+            let pat = [row[0] as usize, row[1] as usize, row[2] as usize];
+            *counts.entry(pat).or_insert(0) += 1;
+        }
+
+        let norm = exact.norm_sqr();
+        let mut tvd = 0.0;
+        for n0 in 0..d {
+            for n1 in 0..d {
+                for n2 in 0..d {
+                    let p_exact = exact.probability(&[n0, n1, n2]).unwrap() / norm;
+                    let p_emp = (*counts.get(&[n0, n1, n2]).unwrap_or(&0) as f64) / (shots as f64);
+                    tvd += (p_emp - p_exact).abs();
+                }
+            }
+        }
+        tvd *= 0.5;
+        assert!(tvd < 0.03, "all-static-gates TVD={tvd}");
+    }
+
+    #[test]
+    fn dynamic_feedforward_gates_and_homodyne_match_fock_state() {
+        use crate::cv::FockState;
+
+        // Measure mode 0 (HOM bunched 0 or 2 photons), feed forward into
+        // dynamic displacement, rotation, Kerr, squeezing, BS, TMS, CrossKerr,
+        // CX, CZ, and dynamic homodyne angle!
+        let mut c = ModeCircuit::new(3);
+        c.set_input(0, ModeState::Fock(1)).unwrap();
+        c.set_input(1, ModeState::Fock(1)).unwrap();
+        c.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        let m0 = c.measure_photons(0);
+        // Feed-forward on remaining modes (1, 2):
+        c.displace(0.25 * m0, 0.1 * m0, 1);
+        c.rotation(0.15 * m0, 1);
+        c.kerr(0.05 * m0, 1);
+        c.squeeze(0.1 * m0, 0.0, 2);
+        c.quadratic_phase(0.05 * m0, 2);
+        c.cubic_phase(0.01 * m0, 2);
+        c.beam_splitter(0.2 * m0, 0.1, 1, 2);
+        c.two_mode_squeeze(0.08 * m0, 0.0, 1, 2);
+        c.cross_kerr(0.05 * m0, 1, 2);
+        c.cx(0.05 * m0, 1, 2);
+        c.cz(0.05 * m0, 1, 2);
+        c.measure_photons(1);
+        c.measure_homodyne(0.25 * m0 + 0.1, 2);
+
+        let d = 8;
+        let shots = 400;
+        let mut rng_w = StdRng::seed_from_u64(55);
+        let mut rng_f = StdRng::seed_from_u64(99);
+        let w_samples = WindowSampler::sample(&c, d, shots, &mut rng_w).unwrap();
+        let f_samples = FockState::sample(&c, d, shots, &mut rng_f).unwrap();
+
+        assert_eq!(w_samples.len(), shots);
+        for col in 0..3 {
+            let mw: f64 = w_samples.iter().map(|r| r[col]).sum::<f64>() / shots as f64;
+            let mf: f64 = f_samples.iter().map(|r| r[col]).sum::<f64>() / shots as f64;
+            assert!(
+                (mw - mf).abs() < 0.18,
+                "feedforward col {col}: window={mw:.4} vs fock={mf:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_all_cv_channels_match_density_matrix() {
+        use crate::cv::{CvChannel, FockDensityMatrix};
+
+        let mut c_dm = ModeCircuit::new(2);
+        c_dm.set_input(0, ModeState::Fock(2)).unwrap();
+        c_dm.set_input(1, ModeState::Coherent { r: 0.6, phi: 0.2 })
+            .unwrap();
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.75 }, 0)
+            .unwrap();
+        c_dm.apply_channel(
+            CvChannel::ThermalLoss {
+                eta: 0.8,
+                mean_photons: 0.3,
+            },
+            1,
+        )
+        .unwrap();
+        c_dm.apply_channel(CvChannel::Dephasing { sigma: 0.5 }, 1)
+            .unwrap();
+        c_dm.apply_channel(CvChannel::AdditiveNoise { variance: 0.25 }, 0)
+            .unwrap();
+        c_dm.beam_splitter(0.5, 0.2, 0, 1);
+
+        let d = 14;
+        let dm = FockDensityMatrix::from_circuit(&c_dm, d).unwrap();
+        let want_n0 = dm.mean_photons(0).unwrap();
+        let want_n1 = dm.mean_photons(1).unwrap();
+        let want_x0 = dm.mean_x(0).unwrap();
+
+        let mut c_pnr = c_dm.clone();
+        c_pnr.measure_photons(0);
+        c_pnr.measure_photons(1);
+
+        let mut rng = StdRng::seed_from_u64(314);
+        let shots = 4_000;
+        let samples = WindowSampler::sample(&c_pnr, d, shots, &mut rng).unwrap();
+        let got_n0: f64 = samples.iter().map(|r| r[0]).sum::<f64>() / shots as f64;
+        let got_n1: f64 = samples.iter().map(|r| r[1]).sum::<f64>() / shots as f64;
+        assert!(
+            (got_n0 - want_n0).abs() < 0.08,
+            "mode 0 mean_n: got {got_n0:.4}, want {want_n0:.4}"
+        );
+        assert!(
+            (got_n1 - want_n1).abs() < 0.08,
+            "mode 1 mean_n: got {got_n1:.4}, want {want_n1:.4}"
+        );
+
+        let mut c_hom = c_dm.clone();
+        c_hom.measure_homodyne(0.0, 0);
+        c_hom.measure_photons(1);
+        let hom_samples = WindowSampler::sample(&c_hom, d, 3_000, &mut rng).unwrap();
+        let got_x0: f64 = hom_samples.iter().map(|r| r[0]).sum::<f64>() / 3_000.0;
+        assert!(
+            (got_x0 - want_x0).abs() < 0.12,
+            "mode 0 mean_x: got {got_x0:.4}, want {want_x0:.4}"
+        );
+    }
+
+    #[test]
+    fn all_four_measurement_types_match_exact_moments() {
+        use crate::cv::GaussianState;
+
+        // 4 independent squeezed-displaced modes measured sequentially with
+        // all 4 detectors so the sliding window stays at width W = 1.
+        let mut c_g = ModeCircuit::new(4);
+        let mut c = ModeCircuit::new(4);
+        for m in 0..4 {
+            let phi_sq = 0.2 * (m as f64);
+            let phi_d = -0.3 + 0.15 * (m as f64);
+            c_g.squeeze(0.35, phi_sq, m).displace(0.55, phi_d, m);
+            c.squeeze(0.35, phi_sq, m).displace(0.55, phi_d, m);
+            match m {
+                0 => {
+                    c.measure_photons(0);
+                }
+                1 => {
+                    c.measure_threshold(1);
+                }
+                2 => {
+                    c.measure_homodyne(0.4, 2);
+                }
+                3 => {
+                    c.measure_heterodyne(3);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let g = GaussianState::from_circuit(&c_g).unwrap();
+
+        assert_eq!(WindowSampler::max_window_width(&c), 1);
+
+        let mut rng = StdRng::seed_from_u64(808);
+        let shots = 3_000;
+        let samples = WindowSampler::sample(&c, 16, shots, &mut rng).unwrap();
+        assert_eq!(samples.len(), shots);
+        assert!(samples.iter().all(|r| r.len() == 5));
+
+        let mean_n0: f64 = samples.iter().map(|r| r[0]).sum::<f64>() / shots as f64;
+        let click_p1: f64 = samples.iter().map(|r| r[1]).sum::<f64>() / shots as f64;
+        let mean_q2: f64 = samples.iter().map(|r| r[2]).sum::<f64>() / shots as f64;
+        let mean_re3: f64 = samples.iter().map(|r| r[3]).sum::<f64>() / shots as f64;
+        let mean_im3: f64 = samples.iter().map(|r| r[4]).sum::<f64>() / shots as f64;
+
+        let want_n0 = g.mean_photons(0);
+        // Exact vacuum probability on mode 1 via single-mode GaussianState:
+        let mut c1 = ModeCircuit::new(1);
+        c1.squeeze(0.35, 0.2, 0).displace(0.55, -0.15, 0);
+        let p0_m1 = GaussianState::from_circuit(&c1)
+            .unwrap()
+            .fock_probability(&[0])
+            .unwrap();
+        let want_q2 = g.mean_x(2) * 0.4f64.cos() + g.mean_p(2) * 0.4f64.sin();
+
+        assert!((mean_n0 - want_n0).abs() < 0.08, "{mean_n0} vs {want_n0}");
+        assert!(
+            (click_p1 - (1.0 - p0_m1)).abs() < 0.04,
+            "{click_p1} vs {}",
+            1.0 - p0_m1
+        );
+        assert!((mean_q2 - want_q2).abs() < 0.08, "{mean_q2} vs {want_q2}");
+        assert!(
+            (mean_re3 - 0.5 * g.mean_x(3)).abs() < 0.08,
+            "{mean_re3} vs {}",
+            0.5 * g.mean_x(3)
+        );
+        assert!(
+            (mean_im3 - 0.5 * g.mean_p(3)).abs() < 0.08,
+            "{mean_im3} vs {}",
+            0.5 * g.mean_p(3)
+        );
+    }
+
+    #[test]
+    fn mode_reuse_after_destructive_measurement_resets_to_vacuum() {
+        // Mode 0 starts in |2⟩, is measured (always 2, resets to |0⟩), then
+        // reused with a displacement D(0.7) -> mean photon number must be |0.7|² = 0.49
+        // (NOT |2⟩ displaced!), and measured again.
+        let mut c = ModeCircuit::new(2);
+        c.set_input(0, ModeState::Fock(2)).unwrap();
+        c.set_input(1, ModeState::Fock(1)).unwrap();
+        c.measure_photons(0);
+        // Mode 0 is now fresh vacuum |0⟩; interfere with mode 1 (|1⟩) on 50:50 BS!
+        c.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        c.measure_photons(0);
+        c.measure_photons(1);
+        // Reuse mode 0 a second time: displace vacuum by 0.7 and measure PNR.
+        c.displace(0.7, 0.0, 0);
+        c.measure_photons(0);
+
+        assert_eq!(WindowSampler::max_window_width(&c), 2);
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let shots = 2_000;
+        let samples = WindowSampler::sample(&c, 10, shots, &mut rng).unwrap();
+        for row in &samples {
+            assert_eq!(row.len(), 4);
+            // First measurement always sees the initial |2⟩.
+            assert_eq!(row[0], 2.0);
+            // After reset to |0⟩, BS with |1⟩ conserves 1 photon total!
+            assert_eq!(row[1] + row[2], 1.0);
+        }
+        let mean_reused: f64 = samples.iter().map(|r| r[3]).sum::<f64>() / shots as f64;
+        assert!(
+            (mean_reused - 0.49).abs() < 0.05,
+            "reused mode mean_n={mean_reused:.4}, expected 0.49"
+        );
+    }
+
+    #[test]
+    fn edge_cases_and_validation() {
+        let mut rng = StdRng::seed_from_u64(1);
+
+        // Empty circuit
+        let empty = ModeCircuit::new(3);
+        assert_eq!(WindowSampler::max_window_width(&empty), 0);
+        let res = WindowSampler::sample(&empty, 4, 10, &mut rng).unwrap();
+        assert_eq!(res.len(), 10);
+        assert!(res.iter().all(Vec::is_empty));
+
+        // Zero shots
+        let res0 = WindowSampler::sample(&empty, 4, 0, &mut rng).unwrap();
+        assert!(res0.is_empty());
+
+        // cutoff == 0 rejected
+        assert!(WindowSampler::sample(&empty, 0, 1, &mut rng).is_err());
+
+        // Mixed input rejected
+        let mut mixed = ModeCircuit::new(1);
+        mixed
+            .set_input(0, ModeState::Thermal { mean_photons: 0.5 })
+            .unwrap();
+        assert!(WindowSampler::sample(&mixed, 4, 1, &mut rng).is_err());
+
+        // Zero-temperature thermal state is pure vacuum and succeeds
+        let mut zero_th = ModeCircuit::new(1);
+        zero_th
+            .set_input(0, ModeState::Thermal { mean_photons: 0.0 })
+            .unwrap();
+        zero_th.measure_photons(0);
+        let res_th = WindowSampler::sample(&zero_th, 1, 5, &mut rng).unwrap();
+        assert_eq!(res_th, vec![vec![0.0]; 5]);
+
+        // Unmeasured modes retired together on a two-mode gate + truncated Fock input
+        let mut c_retire = ModeCircuit::new(3);
+        c_retire.set_input(0, ModeState::Fock(1)).unwrap();
+        c_retire.set_input(1, ModeState::Fock(1)).unwrap();
+        c_retire.set_input(2, ModeState::Fock(1)).unwrap();
+        c_retire.beam_splitter(FRAC_PI_4, 0.0, 0, 1); // both 0 and 1 retired here!
+        c_retire.measure_photons(2);
+        let res_r = WindowSampler::sample(&c_retire, 4, 10, &mut rng).unwrap();
+        assert_eq!(res_r, vec![vec![1.0]; 10]);
+
+        // Deterministic reproducibility (both sequential < 32 and parallel >= 32)
+        let mut c_det = ModeCircuit::new(4);
+        for i in 0..4 {
+            c_det.set_input(i, ModeState::Fock(1)).unwrap();
+        }
+        for i in 0..3 {
+            c_det.beam_splitter(0.6, 0.2, i, i + 1);
+            c_det.measure_photons(i);
+        }
+        c_det.measure_photons(3);
+
+        for &n_shots in &[10usize, 64usize] {
+            let mut r1 = StdRng::seed_from_u64(999);
+            let mut r2 = StdRng::seed_from_u64(999);
+            let s1 = WindowSampler::sample(&c_det, 6, n_shots, &mut r1).unwrap();
+            let s2 = WindowSampler::sample(&c_det, 6, n_shots, &mut r2).unwrap();
+            assert_eq!(s1, s2);
+        }
+
+        // Truncated Fock input (`AppendZero`: Fock(10) with cutoff = 4)
+        let mut c_trunc = ModeCircuit::new(2);
+        c_trunc.set_input(0, ModeState::Fock(10)).unwrap();
+        c_trunc.set_input(1, ModeState::Fock(1)).unwrap();
+        c_trunc.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        c_trunc.measure_photons(0);
+        c_trunc.measure_photons(1);
+        let res_trunc = WindowSampler::sample(&c_trunc, 4, 5, &mut rng).unwrap();
+        assert_eq!(res_trunc, vec![vec![0.0, 0.0]; 5]);
+
+        // cutoff == 1 with two-mode gates (BS, TMS, CrossKerr, CX, CZ)
+        let mut c_d1 = ModeCircuit::new(2);
+        c_d1.beam_splitter(0.5, 0.2, 0, 1)
+            .two_mode_squeeze(0.3, 0.1, 1, 0)
+            .cross_kerr(0.4, 1, 0)
+            .cx(0.2, 1, 0)
+            .cz(0.2, 0, 1);
+        c_d1.measure_photons(0);
+        c_d1.measure_photons(1);
+        let res_d1 = WindowSampler::sample(&c_d1, 1, 4, &mut rng).unwrap();
+        assert_eq!(res_d1, vec![vec![0.0, 0.0]; 4]);
+
+        // Deduplicated general input reused across multiple modes + Loss(0), Loss(1),
+        // ThermalLoss(0, 0.5)
+        let mut c_ch = ModeCircuit::new(3);
+        let sq = ModeState::Squeezed { r: 0.3, phi: 0.1 };
+        c_ch.set_input(0, sq.clone()).unwrap();
+        c_ch.set_input(1, sq).unwrap();
+        c_ch.set_input(2, ModeState::Fock(2)).unwrap();
+        c_ch.apply_channel(CvChannel::Loss { eta: 0.0 }, 2).unwrap();
+        c_ch.apply_channel(CvChannel::Loss { eta: 1.0 }, 0).unwrap();
+        c_ch.apply_channel(
+            CvChannel::ThermalLoss {
+                eta: 0.0,
+                mean_photons: 0.5,
+            },
+            1,
+        )
+        .unwrap();
+        c_ch.measure_photons(2);
+        c_ch.measure_photons(0);
+        c_ch.measure_photons(1);
+        let res_ch = WindowSampler::sample(&c_ch, 8, 20, &mut rng).unwrap();
+        // Mode 2 went through complete loss (eta = 0) -> always 0 photons!
+        assert!(res_ch.iter().all(|r| r[0] == 0.0));
+
+        // Workspace size overflow (`usize` overflow AND `isize::MAX` byte limit)
+        // returns Err instead of panicking.
+        let mut c_big = ModeCircuit::new(20);
+        for i in 0..19 {
+            c_big.beam_splitter(0.5, 0.0, i, i + 1);
+        }
+        for i in 0..20 {
+            c_big.measure_photons(i);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c_big), 20);
+        assert!(WindowSampler::sample(&c_big, 16, 1, &mut rng).is_err());
+
+        // 4^29 = 2^58 fits in usize and 2 * 16 * 2^58 = 2^63 fits in usize
+        // without overflow, but exceeds isize::MAX (2^63 - 1).
+        let mut c_oom = ModeCircuit::new(29);
+        for i in 0..28 {
+            c_oom.beam_splitter(0.5, 0.0, i, i + 1);
+        }
+        for i in 0..29 {
+            c_oom.measure_photons(i);
+        }
+        assert_eq!(WindowSampler::max_window_width(&c_oom), 29);
+        assert!(WindowSampler::sample(&c_oom, 4, 1, &mut rng).is_err());
+    }
+
+    #[test]
+    fn compiled_plan_exact_amplitudes_nonsequential_order_and_reversed_pairs() {
+        use crate::cv::FockState;
+
+        // 4-mode unitary circuit touching modes in order [2, 0, 3, 1] with
+        // reversed two-mode pairs (sa > sb), deduplicated Passive blocks, and
+        // static Factored CX/CZ tested separately at d = 14.
+        let mut c = ModeCircuit::new(4);
+        c.set_input(0, ModeState::Fock(1)).unwrap();
+        c.set_input(1, ModeState::Coherent { r: 0.3, phi: 0.2 })
+            .unwrap();
+        c.set_input(2, ModeState::Squeezed { r: 0.2, phi: -0.3 })
+            .unwrap();
+        c.set_input(3, ModeState::Coherent { r: 0.3, phi: 0.2 })
+            .unwrap();
+
+        // First touch order: 2, 0, 3, 1 -> local slots: 2->0, 0->1, 3->2, 1->3.
+        c.beam_splitter(0.5, 0.25, 2, 0)
+            .beam_splitter(0.4, 0.0, 3, 2) // reversed local slots (2, 0) -> sa > sb!
+            .two_mode_squeeze(0.15, 0.3, 1, 0) // local slots (3, 1) -> sa > sb!
+            .cross_kerr(0.2, 3, 1)
+            .cx(0.1, 1, 2)
+            .cz(-0.1, 3, 0);
+
+        let s3 = 1.0 / 3.0f64.sqrt();
+        let w = C64::from_polar(1.0, std::f64::consts::TAU / 3.0);
+        let dft3 = vec![
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            C64::new(s3, 0.0),
+            w * s3,
+            w * w * s3,
+            C64::new(s3, 0.0),
+            w * w * s3,
+            w * s3,
+        ];
+        // Apply identical Passive block twice to exercise Givens deduplication!
+        c.passive(&[3, 0, 2], dft3.clone()).unwrap();
+        c.passive(&[3, 0, 2], dft3).unwrap();
+
+        let d = 5;
+        let exact = FockState::from_circuit(&c, d).unwrap();
+        let input_amps: Vec<Vec<C64>> = c
+            .inputs()
+            .iter()
+            .map(|s| s.fock_amplitudes(d).unwrap())
+            .collect();
+        let mut plan = CompiledWindowPlan::compile(&c, d, input_amps).unwrap();
+        // Verify deduplication: 2 identical general inputs (modes 1 and 3) -> 1 entry.
+        assert_eq!(plan.input_states.len(), 2);
+        // Remove Retire ops so the final 4-mode state remains in `ws.amps`.
+        plan.ops
+            .retain(|op| !matches!(op, CompiledOp::Retire { .. }));
+        let mut ws = WindowWorkspace::new(&plan);
+        let mut rng = StdRng::seed_from_u64(0);
+        let _ = plan.run_shot(&mut ws, &mut rng).unwrap();
+
+        // Slot permutation: local slot [0, 1, 2, 3] == global mode [2, 0, 3, 1].
+        for g0 in 0..d {
+            for g1 in 0..d {
+                for g2 in 0..d {
+                    for g3 in 0..d {
+                        let want = exact.amplitude(&[g0, g1, g2, g3]).unwrap();
+                        let local_idx = g2 + g0 * d + g3 * d * d + g1 * d * d * d;
+                        let got = ws.amps[local_idx];
+                        assert!(
+                            (got - want).norm() < 1e-12,
+                            "mismatch at [{g0},{g1},{g2},{g3}]: {got} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also test static Factored CX/CZ at d = 14 (> QUAD_DENSE_MAX_CUTOFF = 12).
+        let mut c14 = ModeCircuit::new(2);
+        c14.set_input(0, ModeState::Fock(1)).unwrap();
+        c14.set_input(1, ModeState::Coherent { r: 0.4, phi: 0.1 })
+            .unwrap();
+        c14.cx(0.2, 1, 0).cz(-0.15, 0, 1);
+        let d14 = 14;
+        let exact14 = FockState::from_circuit(&c14, d14).unwrap();
+        let in14: Vec<Vec<C64>> = c14
+            .inputs()
+            .iter()
+            .map(|s| s.fock_amplitudes(d14).unwrap())
+            .collect();
+        let mut plan14 = CompiledWindowPlan::compile(&c14, d14, in14).unwrap();
+        plan14
+            .ops
+            .retain(|op| !matches!(op, CompiledOp::Retire { .. }));
+        let mut ws14 = WindowWorkspace::new(&plan14);
+        let _ = plan14.run_shot(&mut ws14, &mut rng).unwrap();
+        // First touched by cx(1, 0): local slot 0 = global mode 1, local slot 1 = global mode 0!
+        for g0 in 0..d14 {
+            for g1 in 0..d14 {
+                let want = exact14.amplitude(&[g0, g1]).unwrap();
+                let got = ws14.amps[g1 + g0 * d14];
+                assert!(
+                    (got - want).norm() < 1e-12,
+                    "d=14 mismatch at [{g0},{g1}]: {got} vs {want}"
+                );
+            }
+        }
     }
 }
