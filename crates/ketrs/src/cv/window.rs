@@ -29,11 +29,12 @@ use super::fock_ops::{
 };
 use super::gate::{ModeGate, TwoModeGate};
 use super::noise::{CvChannel, amp_kraus_diags, loss_kraus_diags};
+use super::state::ModeState;
 use crate::error::Error;
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rand_distr::{Distribution, StandardNormal};
+use rand_distr::{Binomial, Distribution, StandardNormal};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,10 +86,14 @@ impl WindowSampler {
     }
 
     /// Sample `shots` independent measurement trajectories from a bound
-    /// `ModeCircuit` using the sliding-window cutoff Fock engine.
+    /// `ModeCircuit` using the sliding-window engine.
     ///
-    /// Supports all gates, all 4 measurement types (homodyne, heterodyne,
-    /// photon counting, threshold), and arbitrary mid-circuit feed-forward.
+    /// Automatically dispatches passive Fock-input circuits whose beam
+    /// splitters collapse to product Fock states after each step (such as
+    /// single-loop time-bin interferometers) to an exact, cutoff-free scalar
+    /// Fock-Markov kernel, falling back to the general cutoff Fock engine for
+    /// arbitrary gates, all 4 measurement types (homodyne, heterodyne,
+    /// photon counting, threshold), and mid-circuit feed-forward.
     pub fn sample<R: Rng + ?Sized>(
         circuit: &ModeCircuit,
         cutoff: usize,
@@ -105,7 +110,25 @@ impl WindowSampler {
                 "Fock cutoff must be at least 1".into(),
             ));
         }
-        // Validate all inputs are pure Fock-representable.
+        // Validate all inputs are pure.
+        for (m, s) in circuit.inputs().iter().enumerate() {
+            if !s.is_pure() {
+                return Err(Error::InvalidArgument(format!(
+                    "WindowSampler requires pure inputs, mode {m} is {s:?}"
+                )));
+            }
+        }
+
+        if shots == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Fast path 1: exact scalar product-Fock / classical-Markov execution
+        // (zero Fock-cutoff truncation, O(S) per beam splitter).
+        if let Some(markov_plan) = CompiledMarkovPlan::try_compile(circuit)? {
+            return markov_plan.sample(shots, rng);
+        }
+
         let input_amps: Vec<Vec<C64>> = circuit
             .inputs()
             .iter()
@@ -118,10 +141,6 @@ impl WindowSampler {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-
-        if shots == 0 {
-            return Ok(Vec::new());
-        }
 
         let plan = CompiledWindowPlan::compile(circuit, cutoff, input_amps)?;
 
@@ -145,6 +164,818 @@ impl WindowSampler {
             for _ in 0..shots {
                 let mut local_rng = StdRng::seed_from_u64(rng.random());
                 out.push(plan.run_shot(&mut ws, &mut local_rng)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast path 1: Product-Fock / Classical-Markov scalar sampler (exact, no cutoff)
+// ---------------------------------------------------------------------------
+
+/// Maximum total photon number `S = n_a + n_b` cached in flat per-angle CDF
+/// tables for static beam splitters in [`CompiledMarkovPlan`].
+const MARKOV_CACHE_MAX_S: usize = 12;
+
+/// Number of `f64` entries in a flat CDF table covering `0 <= s <= max_s`,
+/// where sector `s` stores `(s + 1) × (s + 1)` CDF values.
+#[inline]
+const fn markov_table_offset(s: usize, n_a: usize) -> usize {
+    s * (s + 1) * (2 * s + 1) / 6 + n_a * (s + 1)
+}
+
+const MARKOV_TABLE_LEN: usize =
+    (MARKOV_CACHE_MAX_S + 1) * (MARKOV_CACHE_MAX_S + 2) * (2 * MARKOV_CACHE_MAX_S + 3) / 6;
+
+struct MarkovBsTable {
+    /// Energy transmissivity `T = cos²(θ) ∈ (0, 1)`.
+    t: f64,
+    /// Energy reflectivity `R = sin²(θ) ∈ (0, 1)` (stored separately to avoid
+    /// `1 - T` cancellation when `θ` is small).
+    r: f64,
+    /// Flat CDF rows for all `s = n_a + n_b <= MARKOV_CACHE_MAX_S`, `0 <= n_a <= s`.
+    cdfs: Vec<f64>,
+}
+
+impl MarkovBsTable {
+    fn new(t: f64, r: f64) -> Self {
+        let mut cdfs = vec![0.0f64; MARKOV_TABLE_LEN];
+        let mut scratch = BsPmfScratch::default();
+        let mut pmf = Vec::with_capacity(MARKOV_CACHE_MAX_S + 1);
+        for s in 0..=MARKOV_CACHE_MAX_S {
+            let s1 = s + 1;
+            for n_a in 0..=s {
+                let n_b = s - n_a;
+                bs_fock_pmf(n_a, n_b, t, r, &mut pmf, &mut scratch);
+                let off = markov_table_offset(s, n_a);
+                let mut acc = 0.0;
+                for (k, &p) in pmf.iter().enumerate() {
+                    acc += p;
+                    cdfs[off + k] = acc;
+                }
+                cdfs[off + s1 - 1] = 1.0;
+            }
+        }
+        MarkovBsTable { t, r, cdfs }
+    }
+}
+
+#[derive(Default)]
+struct BsPmfScratch {
+    a: Vec<f64>,
+    e: Vec<f64>,
+    d_plus: Vec<f64>,
+    d_minus: Vec<f64>,
+    l: Vec<f64>,
+    u: Vec<f64>,
+    z: Vec<f64>,
+    pmf: Vec<f64>,
+}
+
+/// Fill `out` (length `n_a + n_b + 1`) with the exact beam-splitter transition
+/// probabilities `P(k | n_a, n_b, θ) = |⟨k, S - k | BS(θ, φ) | n_a, n_b⟩|²`
+/// where `t = cos²(θ)`, `r = sin²(θ)`, `t + r = 1`, and `S = n_a + n_b`.
+///
+/// Uses an overflow-free `O(S)` twisted `LDLᵀ / UDUᵀ` factorization of the
+/// rotated Schwinger angular-momentum tridiagonal operator `2(H - λI)`, whose
+/// eigenvalues are exact integers separated by 2.
+fn bs_fock_pmf(n_a: usize, n_b: usize, t: f64, r: f64, out: &mut Vec<f64>, ws: &mut BsPmfScratch) {
+    let s = n_a + n_b;
+    let len = s + 1;
+    out.clear();
+    out.resize(len, 0.0);
+
+    if s == 0 {
+        out[0] = 1.0;
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let r = r.clamp(0.0, 1.0);
+    if r <= 1e-30 {
+        out[n_a] = 1.0;
+        return;
+    }
+    if t <= 1e-30 {
+        out[n_b] = 1.0;
+        return;
+    }
+
+    // Exact overflow-free Binomial PMF when one input mode is vacuum.
+    if n_a == 0 || n_b == 0 {
+        let (p, q) = if n_b == 0 { (t, r) } else { (r, t) };
+        let mode = (((s + 1) as f64) * p).floor() as usize;
+        let mode = mode.min(s);
+        out[mode] = 1.0;
+        let ratio_up = p / q;
+        for k in (mode + 1)..=s {
+            out[k] = out[k - 1] * ((s - k + 1) as f64 / k as f64) * ratio_up;
+        }
+        let ratio_dn = q / p;
+        for k in (0..mode).rev() {
+            out[k] = out[k + 1] * ((k + 1) as f64 / (s - k) as f64) * ratio_dn;
+        }
+        let sum: f64 = out.iter().sum();
+        let inv = 1.0 / sum;
+        for v in out.iter_mut() {
+            *v *= inv;
+        }
+        return;
+    }
+
+    // Special O(1) closed form for Hong-Ou-Mandel (1, 1).
+    if n_a == 1 && n_b == 1 {
+        let p0 = 2.0 * t * r;
+        let d = t - r;
+        out[0] = p0;
+        out[1] = d * d;
+        out[2] = p0;
+        return;
+    }
+
+    // General n_a >= 1, n_b >= 1: twisted factorization of 2(H - λI), where
+    // H = cos(2θ) J_z + sin(2θ) J_x, λ = (n_a - n_b)/2, gap = 2.0.
+    let cos2t = t - r;
+    let sin2t = 2.0 * (t * r).sqrt();
+    let diff = (n_a as f64) - (n_b as f64);
+
+    if ws.a.len() < len {
+        ws.a.resize(len, 0.0);
+        ws.d_plus.resize(len, 0.0);
+        ws.d_minus.resize(len, 0.0);
+        ws.z.resize(len, 0.0);
+    }
+    if ws.e.len() < s {
+        ws.e.resize(s, 0.0);
+        ws.l.resize(s, 0.0);
+        ws.u.resize(s, 0.0);
+    }
+
+    let a = &mut ws.a[..len];
+    let e = &mut ws.e[..s];
+    let d_plus = &mut ws.d_plus[..len];
+    let d_minus = &mut ws.d_minus[..len];
+    let l = &mut ws.l[..s];
+    let u = &mut ws.u[..s];
+    let z = &mut ws.z[..len];
+
+    for (k, ak) in a.iter_mut().enumerate() {
+        *ak = ((2 * k) as f64 - (s as f64)) * cos2t - diff;
+    }
+    for (k, ek) in e.iter_mut().enumerate() {
+        *ek = sin2t * (((k + 1) * (s - k)) as f64).sqrt();
+    }
+
+    const ZERO_PIVOT: f64 = 1e-120;
+
+    // Forward LDL^T pass.
+    d_plus[0] = a[0];
+    for k in 0..s {
+        let dp = d_plus[k];
+        if dp.is_infinite() {
+            l[k] = 0.0;
+            d_plus[k + 1] = a[k + 1];
+        } else if dp.abs() > ZERO_PIVOT {
+            let lk = e[k] / dp;
+            l[k] = lk;
+            d_plus[k + 1] = a[k + 1] - e[k] * lk;
+        } else {
+            l[k] = f64::INFINITY;
+            d_plus[k + 1] = f64::INFINITY;
+        }
+    }
+
+    // Backward UDU^T pass.
+    d_minus[s] = a[s];
+    for k in (1..=s).rev() {
+        let dm = d_minus[k];
+        if dm.is_infinite() {
+            u[k - 1] = 0.0;
+            d_minus[k - 1] = a[k - 1];
+        } else if dm.abs() > ZERO_PIVOT {
+            let uk = e[k - 1] / dm;
+            u[k - 1] = uk;
+            d_minus[k - 1] = a[k - 1] - e[k - 1] * uk;
+        } else {
+            u[k - 1] = f64::INFINITY;
+            d_minus[k - 1] = f64::INFINITY;
+        }
+    }
+
+    // Choose twist index minimizing |γ_k| = |d_plus[k] + d_minus[k] - a[k]|.
+    let mut r_idx = 0usize;
+    let mut best_gamma = f64::INFINITY;
+    for k in 0..len {
+        let dp = d_plus[k];
+        let dm = d_minus[k];
+        if dp.is_finite() && dm.is_finite() {
+            let g = (dp + dm - a[k]).abs();
+            if g < best_gamma {
+                best_gamma = g;
+                r_idx = k;
+            }
+        }
+    }
+
+    // Reconstruct eigenvector z outward from r_idx with dynamic rescaling to
+    // prevent overflow even for extreme photon numbers.
+    z[r_idx] = 1.0;
+    for k in (0..r_idx).rev() {
+        let val = if l[k].is_finite() {
+            -l[k] * z[k + 1]
+        } else {
+            -(e[k + 1] / e[k]) * z[k + 2]
+        };
+        z[k] = val;
+        if val.abs() > 1e100 {
+            let scale = 1.0 / val.abs();
+            for v in &mut z[k..=r_idx] {
+                *v *= scale;
+            }
+        }
+    }
+    for k in (r_idx + 1)..len {
+        let val = if u[k - 1].is_finite() {
+            -u[k - 1] * z[k - 1]
+        } else {
+            -(e[k - 2] / e[k - 1]) * z[k - 2]
+        };
+        z[k] = val;
+        if val.abs() > 1e100 {
+            let scale = 1.0 / val.abs();
+            for v in &mut z[..=k] {
+                *v *= scale;
+            }
+        }
+    }
+
+    let max_abs = z.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        out[n_a] = 1.0;
+        return;
+    }
+    let inv_max = 1.0 / max_abs;
+    let mut sum = 0.0;
+    for (dst, &zk) in out.iter_mut().zip(z.iter()) {
+        let s_val = zk * inv_max;
+        let p = s_val * s_val;
+        *dst = p;
+        sum += p;
+    }
+    let inv_sum = 1.0 / sum;
+    for p in out.iter_mut() {
+        *p *= inv_sum;
+    }
+}
+
+#[inline]
+fn sample_binomial(n: usize, p: f64, rng: &mut StdRng) -> usize {
+    if n == 0 || p <= 0.0 {
+        return 0;
+    }
+    if p >= 1.0 {
+        return n;
+    }
+    if n <= 32 {
+        let mut k = 0usize;
+        for _ in 0..n {
+            if rng.random::<f64>() < p {
+                k += 1;
+            }
+        }
+        k
+    } else {
+        Binomial::new(n as u64, p)
+            .expect("valid binomial parameters")
+            .sample(rng) as usize
+    }
+}
+
+#[inline]
+fn sample_bs_fock_static(
+    n_a: usize,
+    n_b: usize,
+    table: &MarkovBsTable,
+    ws: &mut BsPmfScratch,
+    rng: &mut StdRng,
+) -> usize {
+    let s = n_a + n_b;
+    if s == 0 {
+        return 0;
+    }
+    if n_b == 0 {
+        return if table.r < 0.5 {
+            n_a - sample_binomial(n_a, table.r, rng)
+        } else {
+            sample_binomial(n_a, table.t, rng)
+        };
+    }
+    if n_a == 0 {
+        return if table.t < 0.5 {
+            n_b - sample_binomial(n_b, table.t, rng)
+        } else {
+            sample_binomial(n_b, table.r, rng)
+        };
+    }
+    if n_a == 1 && n_b == 1 {
+        let p0 = 2.0 * table.t * table.r;
+        let u = rng.random::<f64>();
+        return if u < p0 {
+            0
+        } else if u < 1.0 - p0 {
+            1
+        } else {
+            2
+        };
+    }
+    if s <= MARKOV_CACHE_MAX_S {
+        let off = markov_table_offset(s, n_a);
+        let cdf = &table.cdfs[off..off + s + 1];
+        let u = rng.random::<f64>();
+        for (k, &c) in cdf.iter().enumerate() {
+            if u < c {
+                return k;
+            }
+        }
+        return s;
+    }
+    sample_bs_fock_dynamic(n_a, n_b, table.t, table.r, ws, rng)
+}
+
+fn sample_bs_fock_dynamic(
+    n_a: usize,
+    n_b: usize,
+    t: f64,
+    r: f64,
+    ws: &mut BsPmfScratch,
+    rng: &mut StdRng,
+) -> usize {
+    let s = n_a + n_b;
+    if s == 0 {
+        return 0;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let r = r.clamp(0.0, 1.0);
+    if r <= 1e-30 {
+        return n_a;
+    }
+    if t <= 1e-30 {
+        return n_b;
+    }
+    if n_b == 0 {
+        return if r < 0.5 {
+            n_a - sample_binomial(n_a, r, rng)
+        } else {
+            sample_binomial(n_a, t, rng)
+        };
+    }
+    if n_a == 0 {
+        return if t < 0.5 {
+            n_b - sample_binomial(n_b, t, rng)
+        } else {
+            sample_binomial(n_b, r, rng)
+        };
+    }
+    if n_a == 1 && n_b == 1 {
+        let p0 = 2.0 * t * r;
+        let u = rng.random::<f64>();
+        return if u < p0 {
+            0
+        } else if u < 1.0 - p0 {
+            1
+        } else {
+            2
+        };
+    }
+    let mut pmf = std::mem::take(&mut ws.pmf);
+    bs_fock_pmf(n_a, n_b, t, r, &mut pmf, ws);
+    let u = rng.random::<f64>();
+    let mut cum = 0.0;
+    let mut chosen = s;
+    for (k, &p) in pmf.iter().enumerate() {
+        cum += p;
+        if u < cum {
+            chosen = k;
+            break;
+        }
+    }
+    ws.pmf = pmf;
+    chosen
+}
+
+enum MarkovOp {
+    SetSlot {
+        slot: u32,
+        count: usize,
+    },
+    Swap {
+        slot_a: u32,
+        slot_b: u32,
+    },
+    BeamSplitterStatic {
+        slot_a: u32,
+        slot_b: u32,
+        table_idx: u32,
+    },
+    BeamSplitterDynamic {
+        slot_a: u32,
+        slot_b: u32,
+        theta: Arg,
+    },
+    Loss {
+        slot: u32,
+        eta: f64,
+    },
+    MeasurePnr {
+        slot: u32,
+        threshold: bool,
+    },
+}
+
+struct CompiledMarkovPlan {
+    n_slots: usize,
+    n_results: usize,
+    bs_tables: Vec<MarkovBsTable>,
+    ops: Vec<MarkovOp>,
+}
+
+struct MarkovWorkspace {
+    counts: Vec<usize>,
+    bs_scratch: BsPmfScratch,
+}
+
+impl MarkovWorkspace {
+    fn new(plan: &CompiledMarkovPlan) -> Self {
+        MarkovWorkspace {
+            counts: vec![0usize; plan.n_slots],
+            bs_scratch: BsPmfScratch::default(),
+        }
+    }
+}
+
+impl CompiledMarkovPlan {
+    /// Detect and compile a product-Fock / classical-Markov execution plan.
+    ///
+    /// Returns `Ok(Some(plan))` when every mode starts in a definite Fock state,
+    /// every gate is a 2-mode passive beam splitter (or diagonal Fock phase gate
+    /// `Rotation`, `Kerr`, `CrossKerr`, `Dephasing`, or pure `Loss`), every
+    /// measurement is `PhotonCount` or `Threshold`, and no mode participating in
+    /// a non-trivial beam splitter enters another entangling 2-mode gate before
+    /// one of the two entangled modes is collapsed in the Fock basis (measured
+    /// or retired).
+    fn try_compile(circuit: &ModeCircuit) -> Result<Option<Self>, Error> {
+        let m = circuit.n_modes();
+        let mut init_counts = Vec::with_capacity(m);
+        for s in circuit.inputs() {
+            match *s {
+                ModeState::Vacuum | ModeState::Thermal { mean_photons: 0.0 } => {
+                    init_counts.push(0usize);
+                }
+                ModeState::Fock(n) => init_counts.push(n),
+                _ => return Ok(None),
+            }
+        }
+
+        let circuit_ops = circuit.ops();
+        let last_use = compute_last_use(m, circuit_ops);
+
+        let mut mode_slot: Vec<Option<u32>> = vec![None; m];
+        let mut free_slots: Vec<u32> = Vec::new();
+        let mut n_slots = 0usize;
+        let mut ever_initialized = vec![false; m];
+        let mut entangled_partner: Vec<Option<usize>> = vec![None; m];
+
+        let mut bs_tables: Vec<MarkovBsTable> = Vec::new();
+        let mut bs_cache: HashMap<(u64, u64), u32> = HashMap::new();
+        let mut ops: Vec<MarkovOp> = Vec::with_capacity(circuit_ops.len() * 2);
+
+        let alloc_slot = |mode: usize,
+                          mode_slot: &mut [Option<u32>],
+                          free_slots: &mut Vec<u32>,
+                          n_slots: &mut usize,
+                          ever_initialized: &mut [bool],
+                          ops: &mut Vec<MarkovOp>|
+         -> u32 {
+            if let Some(slot) = mode_slot[mode] {
+                return slot;
+            }
+            let slot = if let Some(s) = free_slots.pop() {
+                s
+            } else {
+                let s = *n_slots as u32;
+                *n_slots += 1;
+                s
+            };
+            mode_slot[mode] = Some(slot);
+            let count = if !ever_initialized[mode] {
+                ever_initialized[mode] = true;
+                init_counts[mode]
+            } else {
+                0
+            };
+            ops.push(MarkovOp::SetSlot { slot, count });
+            slot
+        };
+
+        let collapse_mode = |mode: usize, entangled_partner: &mut [Option<usize>]| {
+            if let Some(partner) = entangled_partner[mode].take() {
+                entangled_partner[partner] = None;
+            }
+        };
+
+        let get_bs_table = |t: f64,
+                            r: f64,
+                            bs_tables: &mut Vec<MarkovBsTable>,
+                            bs_cache: &mut HashMap<(u64, u64), u32>|
+         -> u32 {
+            let key = (norm_f64_bits(t), norm_f64_bits(r));
+            *bs_cache.entry(key).or_insert_with(|| {
+                let idx = bs_tables.len() as u32;
+                bs_tables.push(MarkovBsTable::new(t, r));
+                idx
+            })
+        };
+
+        for (step, op) in circuit_ops.iter().enumerate() {
+            let op_modes = op.modes();
+            for &mode in &op_modes {
+                alloc_slot(
+                    mode,
+                    &mut mode_slot,
+                    &mut free_slots,
+                    &mut n_slots,
+                    &mut ever_initialized,
+                    &mut ops,
+                );
+            }
+
+            match op {
+                ModeOp::Gate { gate, .. } => match *gate {
+                    ModeGate::Rotation { .. } | ModeGate::Kerr { .. } => {
+                        // Diagonal in the Fock basis: phase-only, no effect on Fock
+                        // transition probabilities or collapsed Fock states.
+                    }
+                    _ => return Ok(None),
+                },
+                ModeOp::TwoModeGate { gate, modes } => {
+                    let [a, b] = *modes;
+                    if a == b {
+                        return Err(Error::InvalidArgument(format!(
+                            "mode {a} used more than once"
+                        )));
+                    }
+                    match *gate {
+                        TwoModeGate::CrossKerr { .. } => {
+                            // Diagonal in the Fock basis: phase-only.
+                        }
+                        TwoModeGate::BeamSplitter { theta, .. } => {
+                            let slot_a = mode_slot[a].expect("mode must be active");
+                            let slot_b = mode_slot[b].expect("mode must be active");
+                            if let Some(tv) = theta.value() {
+                                let (sv, cv) = tv.sin_cos();
+                                let t = (cv * cv).clamp(0.0, 1.0);
+                                let r = (sv * sv).clamp(0.0, 1.0);
+                                if r <= 1e-30 {
+                                    // Identity on Fock probabilities and creates no entanglement.
+                                } else if t <= 1e-30 {
+                                    // Pure SWAP: only safe if neither mode is currently entangled.
+                                    if entangled_partner[a].is_some()
+                                        || entangled_partner[b].is_some()
+                                    {
+                                        return Ok(None);
+                                    }
+                                    ops.push(MarkovOp::Swap { slot_a, slot_b });
+                                } else {
+                                    if entangled_partner[a].is_some()
+                                        || entangled_partner[b].is_some()
+                                    {
+                                        return Ok(None);
+                                    }
+                                    entangled_partner[a] = Some(b);
+                                    entangled_partner[b] = Some(a);
+                                    let table_idx =
+                                        get_bs_table(t, r, &mut bs_tables, &mut bs_cache);
+                                    ops.push(MarkovOp::BeamSplitterStatic {
+                                        slot_a,
+                                        slot_b,
+                                        table_idx,
+                                    });
+                                }
+                            } else {
+                                if entangled_partner[a].is_some() || entangled_partner[b].is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                entangled_partner[a] = Some(b);
+                                entangled_partner[b] = Some(a);
+                                ops.push(MarkovOp::BeamSplitterDynamic {
+                                    slot_a,
+                                    slot_b,
+                                    theta,
+                                });
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ModeOp::Passive { modes, matrix } => {
+                    let k = modes.len();
+                    if matrix.len() != k * k {
+                        return Err(Error::InvalidArgument(format!(
+                            "passive block on {k} modes needs {} entries, got {}",
+                            k * k,
+                            matrix.len()
+                        )));
+                    }
+                    for (i, &gm) in modes.iter().enumerate() {
+                        if modes[..i].contains(&gm) {
+                            return Err(Error::InvalidArgument(format!(
+                                "mode {gm} used more than once"
+                            )));
+                        }
+                    }
+                    if k <= 1 {
+                        // 0- or 1-mode passive block is just a diagonal phase.
+                    } else if k == 2 {
+                        let a = modes[0];
+                        let b = modes[1];
+                        let slot_a = mode_slot[a].expect("mode must be active");
+                        let slot_b = mode_slot[b].expect("mode must be active");
+                        let t = matrix[0].norm_sqr().clamp(0.0, 1.0);
+                        let r = matrix[2].norm_sqr().clamp(0.0, 1.0);
+                        if r <= 1e-30 {
+                            // Diagonal phase only.
+                        } else if t <= 1e-30 {
+                            if entangled_partner[a].is_some() || entangled_partner[b].is_some() {
+                                return Ok(None);
+                            }
+                            ops.push(MarkovOp::Swap { slot_a, slot_b });
+                        } else {
+                            if entangled_partner[a].is_some() || entangled_partner[b].is_some() {
+                                return Ok(None);
+                            }
+                            entangled_partner[a] = Some(b);
+                            entangled_partner[b] = Some(a);
+                            let inv = 1.0 / (t + r);
+                            let table_idx =
+                                get_bs_table(t * inv, r * inv, &mut bs_tables, &mut bs_cache);
+                            ops.push(MarkovOp::BeamSplitterStatic {
+                                slot_a,
+                                slot_b,
+                                table_idx,
+                            });
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                ModeOp::Channel { channel, mode } => {
+                    channel.validate()?;
+                    match *channel {
+                        CvChannel::Loss { eta } => {
+                            if eta < 1.0 {
+                                let slot = mode_slot[*mode].expect("mode must be active");
+                                ops.push(MarkovOp::Loss { slot, eta });
+                            }
+                        }
+                        CvChannel::Dephasing { .. } => {
+                            // Random Fock-diagonal phase: no effect on Fock probabilities.
+                        }
+                        CvChannel::ThermalLoss {
+                            eta,
+                            mean_photons: 0.0,
+                        } => {
+                            if eta < 1.0 {
+                                let slot = mode_slot[*mode].expect("mode must be active");
+                                ops.push(MarkovOp::Loss { slot, eta });
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                ModeOp::Measure {
+                    mode, measurement, ..
+                } => {
+                    let threshold = match *measurement {
+                        Measurement::PhotonCount => false,
+                        Measurement::Threshold => true,
+                        _ => return Ok(None),
+                    };
+                    let slot = mode_slot[*mode].take().expect("mode must be active");
+                    collapse_mode(*mode, &mut entangled_partner);
+                    ops.push(MarkovOp::MeasurePnr { slot, threshold });
+                    free_slots.push(slot);
+                    continue;
+                }
+            }
+
+            // Retire modes whose last use was this step.
+            for &gm in &op_modes {
+                if last_use[gm] == Some(step)
+                    && let Some(slot) = mode_slot[gm].take()
+                {
+                    collapse_mode(gm, &mut entangled_partner);
+                    free_slots.push(slot);
+                }
+            }
+        }
+
+        Ok(Some(CompiledMarkovPlan {
+            n_slots,
+            n_results: circuit.n_results(),
+            bs_tables,
+            ops,
+        }))
+    }
+
+    fn run_shot(&self, ws: &mut MarkovWorkspace, rng: &mut StdRng) -> Result<Vec<f64>, Error> {
+        let mut results = Vec::with_capacity(self.n_results);
+        for op in &self.ops {
+            match *op {
+                MarkovOp::SetSlot { slot, count } => {
+                    ws.counts[slot as usize] = count;
+                }
+                MarkovOp::Swap { slot_a, slot_b } => {
+                    ws.counts.swap(slot_a as usize, slot_b as usize);
+                }
+                MarkovOp::BeamSplitterStatic {
+                    slot_a,
+                    slot_b,
+                    table_idx,
+                } => {
+                    let na = ws.counts[slot_a as usize];
+                    let nb = ws.counts[slot_b as usize];
+                    let s = na + nb;
+                    if s > 0 {
+                        let k = sample_bs_fock_static(
+                            na,
+                            nb,
+                            &self.bs_tables[table_idx as usize],
+                            &mut ws.bs_scratch,
+                            rng,
+                        );
+                        ws.counts[slot_a as usize] = k;
+                        ws.counts[slot_b as usize] = s - k;
+                    }
+                }
+                MarkovOp::BeamSplitterDynamic {
+                    slot_a,
+                    slot_b,
+                    theta,
+                } => {
+                    let tv = theta.evaluate(&results)?;
+                    let (sv, cv) = tv.sin_cos();
+                    let t = (cv * cv).clamp(0.0, 1.0);
+                    let r = (sv * sv).clamp(0.0, 1.0);
+                    let na = ws.counts[slot_a as usize];
+                    let nb = ws.counts[slot_b as usize];
+                    let s = na + nb;
+                    if s > 0 {
+                        let k = sample_bs_fock_dynamic(na, nb, t, r, &mut ws.bs_scratch, rng);
+                        ws.counts[slot_a as usize] = k;
+                        ws.counts[slot_b as usize] = s - k;
+                    }
+                }
+                MarkovOp::Loss { slot, eta } => {
+                    let n = ws.counts[slot as usize];
+                    if n > 0 {
+                        ws.counts[slot as usize] = sample_binomial(n, eta, rng);
+                    }
+                }
+                MarkovOp::MeasurePnr { slot, threshold } => {
+                    let k = ws.counts[slot as usize];
+                    results.push(if threshold {
+                        if k > 0 { 1.0 } else { 0.0 }
+                    } else {
+                        k as f64
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn sample<R: Rng + ?Sized>(&self, shots: usize, rng: &mut R) -> Result<Vec<Vec<f64>>, Error> {
+        if shots >= WINDOW_PAR_MIN_SHOTS {
+            let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
+            let min_len = (shots / (4 * rayon::current_num_threads())).max(1);
+            seeds
+                .into_par_iter()
+                .with_min_len(min_len)
+                .map_init(
+                    || MarkovWorkspace::new(self),
+                    |ws, seed| {
+                        let mut local_rng = StdRng::seed_from_u64(seed);
+                        self.run_shot(ws, &mut local_rng)
+                    },
+                )
+                .collect()
+        } else {
+            let mut ws = MarkovWorkspace::new(self);
+            let mut out = Vec::with_capacity(shots);
+            for _ in 0..shots {
+                let mut local_rng = StdRng::seed_from_u64(rng.random());
+                out.push(self.run_shot(&mut ws, &mut local_rng)?);
             }
             Ok(out)
         }
@@ -2055,10 +2886,13 @@ mod tests {
             assert_eq!(s1, s2);
         }
 
-        // Truncated Fock input (`AppendZero`: Fock(10) with cutoff = 4)
+        // Truncated Fock input in the dense path (`AppendZero`: Fock(10) with cutoff = 4
+        // paired with a non-Fock Coherent input so the dense cutoff Fock engine runs).
         let mut c_trunc = ModeCircuit::new(2);
         c_trunc.set_input(0, ModeState::Fock(10)).unwrap();
-        c_trunc.set_input(1, ModeState::Fock(1)).unwrap();
+        c_trunc
+            .set_input(1, ModeState::Coherent { r: 0.4, phi: 0.0 })
+            .unwrap();
         c_trunc.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
         c_trunc.measure_photons(0);
         c_trunc.measure_photons(1);
@@ -2230,6 +3064,225 @@ mod tests {
                     "d=14 mismatch at [{g0},{g1}]: {got} vs {want}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bs_fock_pmf_matches_fixed_n_and_handles_large_n_without_overflow() {
+        let mut ws = BsPmfScratch::default();
+        let mut pmf = Vec::new();
+        let thetas = [
+            0.0,
+            1e-7,
+            0.25,
+            FRAC_PI_4,
+            1.1,
+            std::f64::consts::FRAC_PI_2 - 1e-7,
+            std::f64::consts::FRAC_PI_2,
+        ];
+
+        // Exact agreement with FixedNFockState across all small/medium (n_a, n_b).
+        for &theta in &thetas {
+            let (sv, cv) = theta.sin_cos();
+            let t = cv * cv;
+            let r = sv * sv;
+            for n_a in 0..=8 {
+                for n_b in 0..=8 {
+                    let s = n_a + n_b;
+                    bs_fock_pmf(n_a, n_b, t, r, &mut pmf, &mut ws);
+                    assert_eq!(pmf.len(), s + 1);
+                    let sum: f64 = pmf.iter().sum();
+                    assert!((sum - 1.0).abs() < 1e-12, "sum={sum}");
+
+                    let mut st = FixedNFockState::from_fock(&[n_a, n_b]).unwrap();
+                    st.beam_splitter(theta, 0.37, 0, 1).unwrap();
+                    for (k, &p) in pmf.iter().enumerate() {
+                        let want = st.probability(&[k, s - k]).unwrap();
+                        assert!(
+                            (p - want).abs() < 1e-11,
+                            "theta={theta} ({n_a},{n_b}) k={k}: got={p} want={want}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // Large photon counts (n_a, n_b up to 120): exact normalization, symmetry,
+        // and mean photon number E[k] = n_a * T + n_b * R without overflow/NaN!
+        for &(n_a, n_b) in &[(50, 50), (100, 100), (120, 1), (1, 120), (80, 35)] {
+            for &theta in &[0.05, 0.4, FRAC_PI_4, 1.3] {
+                let (sv, cv) = theta.sin_cos();
+                let t = cv * cv;
+                let r = sv * sv;
+                let s = n_a + n_b;
+                bs_fock_pmf(n_a, n_b, t, r, &mut pmf, &mut ws);
+                assert!(pmf.iter().all(|p| p.is_finite() && *p >= 0.0));
+                let sum: f64 = pmf.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-11, "sum={sum}");
+                let mean_k: f64 = pmf.iter().enumerate().map(|(k, &p)| k as f64 * p).sum();
+                let want_mean = n_a as f64 * t + n_b as f64 * r;
+                assert!(
+                    (mean_k - want_mean).abs() < 1e-9,
+                    "({n_a},{n_b}) theta={theta}: mean={mean_k} want={want_mean}"
+                );
+                // Symmetry: P(k | n_a, n_b, theta) == P(S - k | n_b, n_a, theta).
+                let mut pmf_rev = Vec::new();
+                bs_fock_pmf(n_b, n_a, t, r, &mut pmf_rev, &mut ws);
+                for k in 0..=s {
+                    assert!(
+                        (pmf[k] - pmf_rev[s - k]).abs() < 1e-10,
+                        "sym mismatch at ({n_a},{n_b}) theta={theta} k={k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markov_fast_path_detection_and_exact_no_cutoff_truncation() {
+        // 1. Single-loop TBI with photon counts >> cutoff (exact, no truncation!).
+        let mut c = ModeCircuit::new(4);
+        c.set_input(0, ModeState::Fock(10)).unwrap();
+        c.set_input(1, ModeState::Fock(8)).unwrap();
+        c.set_input(2, ModeState::Fock(7)).unwrap();
+        c.set_input(3, ModeState::Fock(5)).unwrap();
+        c.beam_splitter(0.6, 0.3, 0, 1).rotation(0.5, 0);
+        c.measure_photons(0);
+        c.beam_splitter(FRAC_PI_4, -0.2, 1, 2);
+        c.measure_photons(1);
+        c.beam_splitter(0.9, 0.1, 2, 3);
+        c.measure_photons(2);
+        c.measure_photons(3);
+
+        assert!(CompiledMarkovPlan::try_compile(&c).unwrap().is_some());
+
+        // Even with cutoff = 2 (far below 30 total photons!), Markov path is exact.
+        let mut rng = StdRng::seed_from_u64(12345);
+        let samples = WindowSampler::sample(&c, 2, 200, &mut rng).unwrap();
+        assert_eq!(samples.len(), 200);
+        for row in &samples {
+            assert_eq!(row.len(), 4);
+            assert_eq!(row.iter().sum::<f64>(), 30.0);
+        }
+
+        // 2. Two coherent beam splitters on the same pair (Mach-Zehnder) MUST NOT
+        //    use the Markov path because relative phases interfere!
+        let mut mz = ModeCircuit::new(2);
+        mz.set_input(0, ModeState::Fock(1)).unwrap();
+        mz.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        mz.rotation(std::f64::consts::PI, 0);
+        mz.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        mz.measure_photons(0);
+        mz.measure_photons(1);
+        assert!(CompiledMarkovPlan::try_compile(&mz).unwrap().is_none());
+        let mz_samples = WindowSampler::sample(&mz, 4, 20, &mut rng).unwrap();
+        // Destructive interference returns the photon to mode 0 every time.
+        assert!(mz_samples.iter().all(|r| r == &[1.0, 0.0]));
+
+        // 3. Multi-loop circuit (BS(0,1) then BS(1,2) before measuring 0) MUST NOT
+        //    use the Markov path.
+        let mut multi = ModeCircuit::new(3);
+        multi.set_input(0, ModeState::Fock(1)).unwrap();
+        multi.set_input(1, ModeState::Fock(1)).unwrap();
+        multi.beam_splitter(FRAC_PI_4, 0.0, 0, 1);
+        multi.beam_splitter(FRAC_PI_4, 0.0, 1, 2);
+        multi.measure_photons(0);
+        multi.measure_photons(1);
+        multi.measure_photons(2);
+        assert!(CompiledMarkovPlan::try_compile(&multi).unwrap().is_none());
+    }
+
+    #[test]
+    fn markov_lossy_and_threshold_feedforward_match_exact() {
+        use crate::cv::{CvChannel, FockDensityMatrix, FockState};
+
+        // Lossy 3-mode single-loop TBI with loss before AND after BS, compared
+        // against exact FockDensityMatrix full joint distribution (TVD).
+        let mut c_dm = ModeCircuit::new(3);
+        c_dm.set_input(0, ModeState::Fock(2)).unwrap();
+        c_dm.set_input(1, ModeState::Fock(1)).unwrap();
+        c_dm.set_input(2, ModeState::Fock(2)).unwrap();
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.8 }, 0).unwrap();
+        c_dm.beam_splitter(0.65, 0.4, 0, 1);
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.75 }, 0)
+            .unwrap();
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.85 }, 1)
+            .unwrap();
+        c_dm.beam_splitter(0.9, -0.3, 1, 2);
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.7 }, 1).unwrap();
+        c_dm.apply_channel(CvChannel::Loss { eta: 0.9 }, 2).unwrap();
+
+        let d = 6;
+        let dm = FockDensityMatrix::from_circuit(&c_dm, d).unwrap();
+
+        // Interleaved measurements matching the same CPTP map (measurement on mode 0
+        // commutes with subsequent ops on modes 1, 2).
+        let mut c_mk = ModeCircuit::new(3);
+        c_mk.set_input(0, ModeState::Fock(2)).unwrap();
+        c_mk.set_input(1, ModeState::Fock(1)).unwrap();
+        c_mk.set_input(2, ModeState::Fock(2)).unwrap();
+        c_mk.apply_channel(CvChannel::Loss { eta: 0.8 }, 0).unwrap();
+        c_mk.beam_splitter(0.65, 0.4, 0, 1);
+        c_mk.apply_channel(CvChannel::Loss { eta: 0.75 }, 0)
+            .unwrap();
+        c_mk.apply_channel(CvChannel::Loss { eta: 0.85 }, 1)
+            .unwrap();
+        c_mk.measure_photons(0);
+        c_mk.beam_splitter(0.9, -0.3, 1, 2);
+        c_mk.apply_channel(CvChannel::Loss { eta: 0.7 }, 1).unwrap();
+        c_mk.apply_channel(CvChannel::Loss { eta: 0.9 }, 2).unwrap();
+        c_mk.measure_photons(1);
+        c_mk.measure_photons(2);
+
+        assert!(CompiledMarkovPlan::try_compile(&c_mk).unwrap().is_some());
+
+        let shots = 25_000;
+        let mut rng = StdRng::seed_from_u64(777);
+        let samples = WindowSampler::sample(&c_mk, 2, shots, &mut rng).unwrap();
+        let mut counts: HashMap<[usize; 3], usize> = HashMap::new();
+        for row in samples {
+            *counts
+                .entry([row[0] as usize, row[1] as usize, row[2] as usize])
+                .or_insert(0) += 1;
+        }
+
+        let mut tvd = 0.0;
+        for n0 in 0..d {
+            for n1 in 0..d {
+                for n2 in 0..d {
+                    let p_exact = dm.probability(&[n0, n1, n2]).unwrap();
+                    let p_emp = (*counts.get(&[n0, n1, n2]).unwrap_or(&0) as f64) / shots as f64;
+                    tvd += (p_emp - p_exact).abs();
+                }
+            }
+        }
+        tvd *= 0.5;
+        assert!(tvd < 0.02, "lossy Markov TVD={tvd}");
+
+        // Threshold + dynamic feed-forward BS angle compared against FockState.
+        let mut c_ff = ModeCircuit::new(3);
+        c_ff.set_input(0, ModeState::Fock(2)).unwrap();
+        c_ff.set_input(1, ModeState::Fock(1)).unwrap();
+        c_ff.set_input(2, ModeState::Fock(1)).unwrap();
+        c_ff.beam_splitter(0.7, 0.2, 0, 1);
+        let m0 = c_ff.measure_threshold(0);
+        c_ff.beam_splitter(0.4 * m0 + 0.3, 0.1, 1, 2);
+        c_ff.measure_photons(1);
+        c_ff.measure_photons(2);
+        assert!(CompiledMarkovPlan::try_compile(&c_ff).unwrap().is_some());
+
+        let ff_shots = 8_000;
+        let mut r_w = StdRng::seed_from_u64(11);
+        let mut r_f = StdRng::seed_from_u64(22);
+        let s_w = WindowSampler::sample(&c_ff, 2, ff_shots, &mut r_w).unwrap();
+        let s_f = FockState::sample(&c_ff, 6, ff_shots, &mut r_f).unwrap();
+        for col in 0..3 {
+            let mw: f64 = s_w.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            let mf: f64 = s_f.iter().map(|r| r[col]).sum::<f64>() / ff_shots as f64;
+            assert!(
+                (mw - mf).abs() < 0.06,
+                "threshold-FF col {col}: markov={mw:.4} vs fock={mf:.4}"
+            );
         }
     }
 }
