@@ -4,15 +4,17 @@
 use super::{PyParameter, rng_from_seed, to_py_err};
 use ketrs::Complex64 as C64;
 use ketrs::cv::{
-    Arg, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel, CvPlan, FixedNFockState,
-    FockDensityMatrix, FockState, GaussianMixture, GaussianState, HybridCircuit, HybridState,
-    Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate, ModeOp, ModeState, PlanOptions,
-    TwoModeGate, WindowSampler, boson_sample as rust_boson_sample, hafnian as rust_hafnian,
-    hafnian_repeated as rust_hafnian_repeated, loop_hafnian as rust_loop_hafnian,
-    loop_hafnian_batch as rust_loop_hafnian_batch,
+    Arg, BosonSampleOptions, BosonSampler, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel,
+    CvPlan, FixedNFockState, FockDensityMatrix, FockState, GaussianMixture, GaussianState,
+    HybridCircuit, HybridState, Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate,
+    ModeOp, ModeState, PlanOptions, TbiMeasure, TbiOptions, TwoModeGate, WindowSampler,
+    hafnian as rust_hafnian, hafnian_repeated as rust_hafnian_repeated,
+    loop_hafnian as rust_loop_hafnian, loop_hafnian_batch as rust_loop_hafnian_batch,
     loop_hafnian_repeated as rust_loop_hafnian_repeated, permanent as rust_permanent,
-    plan_circuit as rust_plan_circuit, sample_gbs_pnr as rust_sample_gbs_pnr,
-    sample_gbs_threshold as rust_sample_gbs_threshold, torontonian as rust_torontonian,
+    plan_circuit as rust_plan_circuit, pseudo_pnr as rust_pseudo_pnr,
+    sample_gbs_pnr as rust_sample_gbs_pnr, sample_gbs_threshold as rust_sample_gbs_threshold,
+    time_bin_interferometer as rust_time_bin_interferometer,
+    time_bin_unitary as rust_time_bin_unitary, torontonian as rust_torontonian,
 };
 #[cfg(feature = "gpu")]
 use ketrs::cv::{GpuFockState, permanent_gpu as rust_permanent_gpu};
@@ -21,6 +23,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 use rand::rngs::StdRng;
 
 /// A measurement result slot, or a linear form `scale·m + offset` of one,
@@ -1940,16 +1943,102 @@ fn permanent(py: Python<'_>, matrix: Matrix2C<'_>) -> PyResult<C64> {
     py.detach(|| rust_permanent(&a, n)).map_err(to_py_err)
 }
 
-/// Exact boson sampling via Clifford & Clifford (2018 / 2020) with simultaneous
-/// Glynn Gray-code Laplace permanents. Returns shape `(shots, m)`.
+/// Reusable boson sampler that validates and preprocesses an `m × m` unitary
+/// or lossy sub-unitary (`U†U ≼ I`) linear-optical transfer matrix once across
+/// repeated sampling calls.
+#[pyclass(name = "BosonSampler", module = "ketrs", frozen)]
+pub(crate) struct PyBosonSampler {
+    inner: BosonSampler,
+}
+
+#[pymethods]
+impl PyBosonSampler {
+    #[new]
+    fn new(py: Python<'_>, unitary: Matrix2C<'_>) -> PyResult<Self> {
+        let (u, m) = unitary.to_square_vec()?;
+        let inner = py.detach(|| BosonSampler::new(&u, m)).map_err(to_py_err)?;
+        Ok(PyBosonSampler { inner })
+    }
+
+    #[getter]
+    fn n_modes(&self) -> usize {
+        self.inner.n_modes()
+    }
+
+    #[getter]
+    fn is_unitary(&self) -> bool {
+        self.inner.is_unitary()
+    }
+
+    #[getter]
+    fn max_transmission(&self) -> f64 {
+        self.inner.max_transmission()
+    }
+
+    /// Draw `shots` output occupation vectors of shape `(shots, n_modes)`.
+    #[pyo3(signature = (input, shots, seed=None, *, input_loss=0.0, detector_efficiency=1.0, distinguishable=false, min_photons=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        input: Vec<usize>,
+        shots: usize,
+        seed: Option<u64>,
+        input_loss: f64,
+        detector_efficiency: f64,
+        distinguishable: bool,
+        min_photons: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray2<usize>>> {
+        let m = self.inner.n_modes();
+        let opts = BosonSampleOptions {
+            input_loss,
+            detector_efficiency,
+            distinguishable,
+            min_photons,
+        };
+        let mut rng = rng_from_seed(seed);
+        let rows = py
+            .detach(|| {
+                self.inner
+                    .sample_with_options(&input, shots, &opts, &mut rng)
+            })
+            .map_err(to_py_err)?;
+        let mut flat = Vec::with_capacity(shots * m);
+        for row in rows {
+            flat.extend_from_slice(&row);
+        }
+        PyArray1::from_vec(py, flat).reshape([shots, m])
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BosonSampler(n_modes={}, is_unitary={}, max_transmission={:.4})",
+            self.inner.n_modes(),
+            self.inner.is_unitary(),
+            self.inner.max_transmission()
+        )
+    }
+}
+
+/// Exact boson sampling via Clifford & Clifford (2018 / 2020 Algorithm B) with
+/// repeated-multiplicity Glynn Gray-code Laplace permanents. Returns shape `(shots, m)`.
+///
+/// Accepts both unitary (`U†U = I`) and lossy sub-unitary (`U†U ≼ I`) transfer
+/// matrices, plus optional `input_loss`, `detector_efficiency`, `distinguishable`
+/// classical sampling, and `min_photons` postselection.
 #[pyfunction]
-#[pyo3(signature = (unitary, input, shots, seed=None))]
+#[pyo3(signature = (unitary, input, shots, seed=None, *, input_loss=0.0, detector_efficiency=1.0, distinguishable=false, min_photons=None))]
+#[allow(clippy::too_many_arguments)]
 fn boson_sample<'py>(
     py: Python<'py>,
     unitary: Matrix2C<'_>,
     input: Vec<usize>,
     shots: usize,
     seed: Option<u64>,
+    input_loss: f64,
+    detector_efficiency: f64,
+    distinguishable: bool,
+    min_photons: Option<usize>,
 ) -> PyResult<Bound<'py, PyArray2<usize>>> {
     let (u, m) = unitary.to_square_vec()?;
     if m != input.len() {
@@ -1958,9 +2047,18 @@ fn boson_sample<'py>(
             input.len()
         )));
     }
+    let opts = BosonSampleOptions {
+        input_loss,
+        detector_efficiency,
+        distinguishable,
+        min_photons,
+    };
     let mut rng = rng_from_seed(seed);
     let rows = py
-        .detach(|| rust_boson_sample(&u, &input, shots, &mut rng))
+        .detach(|| {
+            let sampler = BosonSampler::new(&u, m)?;
+            sampler.sample_with_options(&input, shots, &opts, &mut rng)
+        })
         .map_err(to_py_err)?;
     let mut flat = Vec::with_capacity(shots * m);
     for row in rows {
@@ -2012,6 +2110,258 @@ fn sample_gbs_threshold<'py>(
         flat.extend_from_slice(&row);
     }
     PyArray1::from_vec(py, flat).reshape([shots, m])
+}
+
+fn extract_photon_samples(samples: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<usize>>, usize)> {
+    const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+    if samples.extract::<PyReadonlyArray2<'_, bool>>().is_ok() {
+        return Err(PyValueError::new_err(
+            "pseudo_pnr samples must be integer photon counts, not bool",
+        ));
+    }
+    macro_rules! try_uint_array {
+        ($ty:ty) => {
+            if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, $ty>>() {
+                let view = arr.as_array();
+                let (rows, cols) = view.dim();
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut row = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let v = usize::try_from(view[(r, c)]).map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "photon count at ({r}, {c}) overflows usize"
+                            ))
+                        })?;
+                        row.push(v);
+                    }
+                    out.push(row);
+                }
+                return Ok((out, cols));
+            }
+        };
+    }
+    macro_rules! try_int_array {
+        ($ty:ty) => {
+            if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, $ty>>() {
+                let view = arr.as_array();
+                let (rows, cols) = view.dim();
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut row = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let v = view[(r, c)];
+                        if v < 0 {
+                            return Err(PyValueError::new_err(format!(
+                                "photon count at ({r}, {c}) must be non-negative, got {v}"
+                            )));
+                        }
+                        row.push(v as usize);
+                    }
+                    out.push(row);
+                }
+                return Ok((out, cols));
+            }
+        };
+    }
+    try_uint_array!(usize);
+    try_uint_array!(u64);
+    try_uint_array!(u32);
+    try_uint_array!(u16);
+    try_uint_array!(u8);
+    try_int_array!(i64);
+    try_int_array!(i32);
+    try_int_array!(i16);
+    try_int_array!(i8);
+    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, f64>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let v = view[(r, c)];
+                if !v.is_finite()
+                    || v < 0.0
+                    || v > MAX_EXACT_FLOAT_INT
+                    || (v - v.round()).abs() > 1e-9
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "photon count at ({r}, {c}) must be a non-negative integer <= 2^53, got {v}"
+                    )));
+                }
+                row.push(v.round() as usize);
+            }
+            out.push(row);
+        }
+        return Ok((out, cols));
+    }
+    if let Ok(arr) = samples.extract::<PyReadonlyArray2<'_, f32>>() {
+        let view = arr.as_array();
+        let (rows, cols) = view.dim();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let v = view[(r, c)] as f64;
+                if !v.is_finite() || v < 0.0 || v > 16_777_216.0 || (v - v.round()).abs() > 1e-6 {
+                    return Err(PyValueError::new_err(format!(
+                        "photon count at ({r}, {c}) must be a non-negative integer, got {v}"
+                    )));
+                }
+                row.push(v.round() as usize);
+            }
+            out.push(row);
+        }
+        return Ok((out, cols));
+    }
+    let py_rows: Vec<Vec<Bound<'_, PyAny>>> = samples.extract()?;
+    let cols = py_rows.first().map_or(0, Vec::len);
+    let mut rows = Vec::with_capacity(py_rows.len());
+    for (r, py_row) in py_rows.into_iter().enumerate() {
+        if py_row.len() != cols {
+            return Err(PyValueError::new_err(format!(
+                "row {r} length {} does not match expected width {cols}",
+                py_row.len()
+            )));
+        }
+        let mut row = Vec::with_capacity(cols);
+        for (c, item) in py_row.into_iter().enumerate() {
+            if item.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!(
+                    "photon count at ({r}, {c}) must be an integer, not bool"
+                )));
+            }
+            row.push(item.extract::<usize>()?);
+        }
+        rows.push(row);
+    }
+    Ok((rows, cols))
+}
+
+/// Convert ideal photon-number samples into multiplexed pseudo-PNR click counts,
+/// shape `(shots, n_modes)`.
+#[pyfunction]
+#[pyo3(signature = (samples, n_detectors, efficiency=1.0, seed=None))]
+fn pseudo_pnr<'py>(
+    py: Python<'py>,
+    samples: &Bound<'py, PyAny>,
+    n_detectors: usize,
+    efficiency: f64,
+    seed: Option<u64>,
+) -> PyResult<Bound<'py, PyArray2<usize>>> {
+    let (in_rows, cols) = extract_photon_samples(samples)?;
+    let n_shots = in_rows.len();
+    let mut rng = rng_from_seed(seed);
+    let rows = py
+        .detach(|| rust_pseudo_pnr(&in_rows, n_detectors, efficiency, &mut rng))
+        .map_err(to_py_err)?;
+    let mut flat = Vec::with_capacity(n_shots * cols);
+    for row in rows {
+        flat.extend_from_slice(&row);
+    }
+    PyArray1::from_vec(py, flat).reshape([n_shots, cols])
+}
+
+/// Build a multi-loop time-bin interferometer `ModeCircuit`.
+#[pyfunction]
+#[pyo3(signature = (
+    n_modes,
+    loop_lengths,
+    thetas,
+    loop_phases=None,
+    bs_loss=0.0,
+    input_loss=0.0,
+    detector_efficiency=1.0,
+    input_state=None,
+    measure=Some("photons"),
+))]
+#[allow(clippy::too_many_arguments)]
+fn time_bin_interferometer(
+    n_modes: usize,
+    loop_lengths: Vec<usize>,
+    thetas: Vec<f64>,
+    loop_phases: Option<Vec<f64>>,
+    bs_loss: f64,
+    input_loss: f64,
+    detector_efficiency: f64,
+    input_state: Option<Vec<Bound<'_, PyAny>>>,
+    measure: Option<&str>,
+) -> PyResult<PyModeCircuit> {
+    let parsed_inputs = match input_state {
+        None => None,
+        Some(items) => {
+            let mut vec = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(
+                        "input_state entries must be ModeState or non-negative int, not bool",
+                    ));
+                }
+                if let Ok(st) = item.extract::<PyRef<'_, PyModeState>>() {
+                    vec.push(st.inner.clone());
+                } else if let Ok(n) = item.extract::<usize>() {
+                    vec.push(ModeState::Fock(n));
+                } else {
+                    return Err(PyValueError::new_err(
+                        "input_state entries must be ModeState or non-negative int",
+                    ));
+                }
+            }
+            Some(vec)
+        }
+    };
+    let meas = match measure {
+        None => TbiMeasure::None,
+        Some(name) => TbiMeasure::parse(name).map_err(to_py_err)?,
+    };
+    let opts = TbiOptions {
+        loop_phases: loop_phases.as_deref(),
+        bs_loss,
+        input_loss,
+        detector_efficiency,
+        input_state: parsed_inputs.as_deref(),
+        measure: meas,
+    };
+    let inner =
+        rust_time_bin_interferometer(n_modes, &loop_lengths, &thetas, &opts).map_err(to_py_err)?;
+    Ok(PyModeCircuit { inner })
+}
+
+/// Compute the `n_modes × n_modes` unitary or lossy contraction transfer matrix
+/// of a multi-loop time-bin interferometer.
+#[pyfunction]
+#[pyo3(signature = (
+    n_modes,
+    loop_lengths,
+    thetas,
+    loop_phases=None,
+    bs_loss=0.0,
+    input_loss=0.0,
+    detector_efficiency=1.0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn time_bin_unitary<'py>(
+    py: Python<'py>,
+    n_modes: usize,
+    loop_lengths: Vec<usize>,
+    thetas: Vec<f64>,
+    loop_phases: Option<Vec<f64>>,
+    bs_loss: f64,
+    input_loss: f64,
+    detector_efficiency: f64,
+) -> PyResult<Bound<'py, PyArray2<C64>>> {
+    let opts = TbiOptions {
+        loop_phases: loop_phases.as_deref(),
+        bs_loss,
+        input_loss,
+        detector_efficiency,
+        input_state: None,
+        measure: TbiMeasure::None,
+    };
+    let mat = rust_time_bin_unitary(n_modes, &loop_lengths, &thetas, &opts).map_err(to_py_err)?;
+    PyArray1::from_vec(py, mat).reshape([n_modes, n_modes])
 }
 
 /// Linear-combination-of-Gaussians (Bourassa et al. 2021) simulator for
@@ -3752,6 +4102,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHybridCircuit>()?;
     m.add_class::<PyHybridState>()?;
     m.add_class::<PyWindowSampler>()?;
+    m.add_class::<PyBosonSampler>()?;
     #[cfg(feature = "gpu")]
     {
         m.add_class::<PyGpuFockState>()?;
@@ -3765,7 +4116,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(torontonian, m)?)?;
     m.add_function(wrap_pyfunction!(permanent, m)?)?;
     m.add_function(wrap_pyfunction!(boson_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(pseudo_pnr, m)?)?;
     m.add_function(wrap_pyfunction!(sample_gbs_pnr, m)?)?;
     m.add_function(wrap_pyfunction!(sample_gbs_threshold, m)?)?;
+    m.add_function(wrap_pyfunction!(time_bin_interferometer, m)?)?;
+    m.add_function(wrap_pyfunction!(time_bin_unitary, m)?)?;
     Ok(())
 }

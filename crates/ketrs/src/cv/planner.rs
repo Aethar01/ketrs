@@ -128,7 +128,8 @@ pub struct CvPlan {
     pub cutoff: Option<usize>,
     /// Recommended MPS bond dimension (if `BosonicMps` was chosen).
     pub max_bond: Option<usize>,
-    /// Active liveness window width (if `WindowSampler` was chosen).
+    /// Active causal window width (reported for `WindowSampler` and local/time-bin
+    /// `GbsSampler` circuits).
     pub window_width: Option<usize>,
 }
 
@@ -217,9 +218,24 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     };
 
     // 1. Pure Gaussian circuits (homodyne/heterodyne or unitary) -> GaussianState;
-    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler.
+    //    Gaussian + terminal PNR/threshold sampling -> GbsSampler (reporting
+    //    narrow causal window width for local / time-bin circuits).
     if all_gaussian_inputs && all_gaussian_gates {
         if has_pnr_or_thresh && !has_hom_or_het && terminal_measurements_only && options.sampling {
+            if m > 1 {
+                let width = WindowSampler::max_window_width(circuit);
+                if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
+                    return CvPlan {
+                        backend: CvBackend::GbsSampler,
+                        reason: format!(
+                            "local/time-bin Gaussian circuit on {m} modes with causal window width {width} (GBS PNR/threshold sampling)"
+                        ),
+                        cutoff: None,
+                        max_bond: None,
+                        window_width: Some(width),
+                    };
+                }
+            }
             return CvPlan {
                 backend: CvBackend::GbsSampler,
                 reason: "Gaussian circuit with terminal PNR/threshold sampling".into(),
@@ -239,7 +255,8 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
         }
     }
 
-    // 2. Photon-number-conserving circuits with Fock inputs -> FixedN or BosonSampler.
+    // 2. Photon-number-conserving circuits with Fock inputs -> WindowSampler
+    //    (narrow causal window on large sampling workloads), FixedN, or BosonSampler.
     if all_fock_inputs && circuit.conserves_photons() && !has_hom_or_het {
         let total_n: usize = inputs
             .iter()
@@ -249,6 +266,20 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
             })
             .sum();
         let dim = super::fixed_n::FixedNFockState::basis_dim(m, total_n);
+        if options.sampling && has_measurements && m > 1 && dim > MAX_FIXED_N_SAMPLING_DIM {
+            let width = WindowSampler::max_window_width(circuit);
+            if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
+                return CvPlan {
+                    backend: CvBackend::WindowSampler,
+                    reason: format!(
+                        "streaming Fock circuit on {m} modes has narrow causal window width {width} (N={total_n})"
+                    ),
+                    cutoff: None,
+                    max_bond: None,
+                    window_width: Some(width),
+                };
+            }
+        }
         if options.sampling
             && circuit.is_passive()
             && terminal_measurements_only
@@ -481,12 +512,16 @@ mod tests {
             CvBackend::FixedN
         );
 
+        // Dense multi-layer 20-mode passive interferometer (irreducible W = 20) -> BosonSampler
         let mut big_bs = ModeCircuit::new(20);
         for i in 0..8 {
             big_bs.set_input(i, ModeState::Fock(1)).unwrap();
         }
         for i in 0..19 {
             big_bs.beam_splitter(FRAC_PI_4, 0.0, i, i + 1);
+        }
+        for i in (0..19).rev() {
+            big_bs.beam_splitter(0.6, 0.2, i, i + 1);
         }
         for i in 0..20 {
             big_bs.measure_photons(i);
@@ -502,6 +537,75 @@ mod tests {
             .backend,
             CvBackend::BosonSampler
         );
+
+        // Loop-by-loop single-loop and 2-loop Fock TBIs with terminal measurements
+        // automatically collapse via causal liveness scheduling to WindowSampler!
+        let mut tbi_1 = ModeCircuit::new(32);
+        for i in 0..16 {
+            tbi_1.set_input(2 * i, ModeState::Fock(1)).unwrap();
+        }
+        for i in 0..31 {
+            tbi_1.beam_splitter(FRAC_PI_4, 0.0, i, i + 1);
+        }
+        for i in 0..32 {
+            tbi_1.measure_photons(i);
+        }
+        let plan_tbi1 = plan_circuit(
+            &tbi_1,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan_tbi1.backend, CvBackend::WindowSampler);
+        assert_eq!(plan_tbi1.window_width, Some(2));
+
+        let mut tbi_12 = ModeCircuit::new(32);
+        for i in 0..16 {
+            tbi_12.set_input(2 * i, ModeState::Fock(1)).unwrap();
+        }
+        for i in 0..31 {
+            tbi_12.beam_splitter(0.6, 0.1, i, i + 1);
+        }
+        for i in 0..30 {
+            tbi_12.beam_splitter(0.7, -0.2, i, i + 2);
+        }
+        for i in 0..32 {
+            tbi_12.measure_photons(i);
+        }
+        let plan_tbi12 = plan_circuit(
+            &tbi_12,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan_tbi12.backend, CvBackend::WindowSampler);
+        assert_eq!(plan_tbi12.window_width, Some(4));
+
+        // Lossy loop-by-loop Fock TBI also discovers W = 2 -> WindowSampler.
+        let mut tbi_lossy = ModeCircuit::new(24);
+        for i in 0..24 {
+            tbi_lossy.set_input(i, ModeState::Fock(1)).unwrap();
+            tbi_lossy
+                .apply_channel(crate::cv::CvChannel::Loss { eta: 0.85 }, i)
+                .unwrap();
+        }
+        for i in 0..23 {
+            tbi_lossy.beam_splitter(FRAC_PI_4, 0.0, i, i + 1);
+        }
+        for i in 0..24 {
+            tbi_lossy.measure_photons(i);
+        }
+        let plan_lossy = plan_circuit(
+            &tbi_lossy,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan_lossy.backend, CvBackend::WindowSampler);
+        assert_eq!(plan_lossy.window_width, Some(2));
 
         // 5. Streaming time-bin loop with non-Gaussian Kerr -> WindowSampler
         let mut loop_c = ModeCircuit::new(20);
@@ -621,5 +725,33 @@ mod tests {
             plan_circuit(&huge_fock, &PlanOptions::default()).backend,
             CvBackend::FixedN
         );
+
+        // 11. Local Gaussian TBI with non-uniform squeezing routes to GbsSampler and reports window_width=2
+        let sq_inputs: Vec<ModeState> = (0..16)
+            .map(|i| ModeState::Squeezed {
+                r: 0.25 + 0.05 * ((i % 4) as f64),
+                phi: if i % 2 == 0 { 0.0 } else { 0.4 },
+            })
+            .collect();
+        let gbs_tbi = crate::cv::time_bin_interferometer(
+            16,
+            &[1],
+            &[0.6; 15],
+            &crate::cv::TbiOptions {
+                input_state: Some(&sq_inputs),
+                measure: crate::cv::TbiMeasure::Photons,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan_gbs_tbi = plan_circuit(
+            &gbs_tbi,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan_gbs_tbi.backend, CvBackend::GbsSampler);
+        assert_eq!(plan_gbs_tbi.window_width, Some(2));
     }
 }

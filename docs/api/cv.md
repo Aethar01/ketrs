@@ -10,6 +10,10 @@
 
 ::: ketrs.CvChannel
 
+::: ketrs.time_bin_interferometer
+
+::: ketrs.time_bin_unitary
+
 ## Backend Planner
 
 ::: ketrs.CvPlan
@@ -40,11 +44,15 @@
 
 ## Exact Samplers & Matrix Functions
 
+::: ketrs.BosonSampler
+
 ::: ketrs.boson_sample
 
 ::: ketrs.sample_gbs_pnr
 
 ::: ketrs.sample_gbs_threshold
+
+::: ketrs.pseudo_pnr
 
 ::: ketrs.hafnian
 
