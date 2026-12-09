@@ -12,7 +12,7 @@
 //! the tiled kernels. Other channels (amplitude and phase damping) read
 //! their probabilities from the reduced density matrix of their qubits.
 
-use super::kernels::{BLOCK, PARALLEL_THRESHOLD};
+use super::kernels::{BLOCK, PARALLEL_THRESHOLD, for_each_pair};
 use super::krylov::scale;
 use super::{DenseState, Step};
 use crate::circuit::Circuit;
@@ -139,6 +139,10 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
         self.state.n_qubits
     }
 
+    fn state_bytes(&self) -> usize {
+        self.state.amps.len().saturating_mul(std::mem::size_of::<T>())
+    }
+
     fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
         self.state.run(gates)
     }
@@ -176,26 +180,9 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
     }
 
     fn flip_qubit(&mut self, qubit: usize) -> Result<(), Error> {
-        let stride = 1usize << qubit;
-        let amps = &mut self.state.amps;
-        if amps.len() >= PARALLEL_THRESHOLD {
-            if 2 * stride < amps.len() {
-                amps.par_chunks_exact_mut(2 * stride).for_each(|chunk| {
-                    let (lo, hi) = chunk.split_at_mut(stride);
-                    lo.swap_with_slice(hi);
-                });
-            } else {
-                let (lo, hi) = amps.split_at_mut(stride);
-                lo.par_chunks_mut(BLOCK)
-                    .zip(hi.par_chunks_mut(BLOCK))
-                    .for_each(|(a, b)| a.swap_with_slice(b));
-            }
-        } else {
-            for chunk in amps.chunks_exact_mut(2 * stride) {
-                let (lo, hi) = chunk.split_at_mut(stride);
-                lo.swap_with_slice(hi);
-            }
-        }
+        for_each_pair(&mut self.state.amps, qubit, 1, |_, lo, hi| {
+            lo.swap_with_slice(hi);
+        });
         Ok(())
     }
 
@@ -279,19 +266,18 @@ impl<T: Scalar> DenseState<T> {
 
         let mut rho = if len >= PARALLEL_THRESHOLD {
             let n_chunks = len / BLOCK;
-            (0..n_chunks)
+            let partials: Vec<Vec<C64>> = (0..n_chunks)
                 .into_par_iter()
                 .filter(|&c| ((c * BLOCK) & mask) == 0)
                 .map(|c| accumulate_range(c * BLOCK, BLOCK))
-                .reduce(
-                    || vec![C64::new(0.0, 0.0); dim * dim],
-                    |mut a, b| {
-                        for (ai, bi) in a.iter_mut().zip(b) {
-                            *ai += bi;
-                        }
-                        a
-                    },
-                )
+                .collect();
+            let mut total = vec![C64::new(0.0, 0.0); dim * dim];
+            for part in partials {
+                for (ai, bi) in total.iter_mut().zip(part) {
+                    *ai += bi;
+                }
+            }
+            total
         } else {
             accumulate_range(0, len)
         };
@@ -318,9 +304,16 @@ impl<T: Scalar> DenseState<T> {
             }
             (r00, r11, r01)
         };
+        let sum_triples = |parts: Vec<(f64, f64, C64)>| {
+            parts.into_iter().fold(
+                (0.0f64, 0.0f64, C64::new(0.0, 0.0)),
+                |(a0, b0, c0), (a1, b1, c1)| (a0 + a1, b0 + b1, c0 + c1),
+            )
+        };
         let (r00, r11, r01) = if amps.len() >= PARALLEL_THRESHOLD {
             if stride < BLOCK {
-                amps.par_chunks_exact(BLOCK)
+                let parts: Vec<(f64, f64, C64)> = amps
+                    .par_chunks_exact(BLOCK)
                     .map(|block| {
                         let (mut s00, mut s11, mut s01) = (0.0f64, 0.0f64, C64::new(0.0, 0.0));
                         for chunk in block.chunks_exact(2 * stride) {
@@ -332,25 +325,24 @@ impl<T: Scalar> DenseState<T> {
                         }
                         (s00, s11, s01)
                     })
-                    .reduce(
-                        || (0.0, 0.0, C64::new(0.0, 0.0)),
-                        |(a0, b0, c0), (a1, b1, c1)| (a0 + a1, b0 + b1, c0 + c1),
-                    )
+                    .collect();
+                sum_triples(parts)
             } else {
                 let blocks_per_half = stride / BLOCK;
                 let total_tasks = amps.len() / (2 * BLOCK);
-                (0..total_tasks)
+                let parts: Vec<(f64, f64, C64)> = (0..total_tasks)
                     .into_par_iter()
                     .map(|t| {
                         let h = t / blocks_per_half;
                         let b = (t % blocks_per_half) * BLOCK;
                         let base = h * (2 * stride) + b;
-                        pair_acc(&amps[base..base + BLOCK], &amps[base + stride..base + stride + BLOCK])
+                        pair_acc(
+                            &amps[base..base + BLOCK],
+                            &amps[base + stride..base + stride + BLOCK],
+                        )
                     })
-                    .reduce(
-                        || (0.0, 0.0, C64::new(0.0, 0.0)),
-                        |(a0, b0, c0), (a1, b1, c1)| (a0 + a1, b0 + b1, c0 + c1),
-                    )
+                    .collect();
+                sum_triples(parts)
             }
         } else {
             let (mut s00, mut s11, mut s01) = (0.0f64, 0.0f64, C64::new(0.0, 0.0));

@@ -850,7 +850,10 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
         let est_bytes = n_segs
             .saturating_mul(groups.len())
             .saturating_mul(std::mem::size_of::<SegmentGroup>());
-        let seg_groups = (!groups.is_empty() && est_bytes <= SEGMENT_TABLE_BYTES).then(|| {
+        let seg_groups = (tabulate_diagonal
+            && !groups.is_empty()
+            && est_bytes <= SEGMENT_TABLE_BYTES)
+            .then(|| {
             let mut offsets = Vec::with_capacity(n_segs + 1);
             let mut entries = Vec::new();
             offsets.push(0);

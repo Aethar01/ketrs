@@ -22,6 +22,19 @@ use std::rc::Rc;
 /// than hang on a condition that never fails.
 const MAX_LOOP_PASSES: usize = 1_000_000;
 
+/// Maximum per-trajectory state size (bytes) for running independent
+/// non-deterministic shots in parallel (up to ~17q `C64`). Larger states run
+/// shots sequentially reusing one state buffer so inner Rayon kernels use all
+/// cores with 1× memory and no nested-Rayon contention.
+const PARALLEL_SHOT_MAX_STATE_BYTES: usize = 2 << 20;
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// Fast, deterministic per-shot PRNG (`xoshiro256++` seeded via `SplitMix64`)
 /// so parallel noisy trajectories are reproducible from the caller's RNG
 /// regardless of thread count.
@@ -31,13 +44,11 @@ struct ShotRng {
 
 impl ShotRng {
     fn from_seed(base_seed: u64, shot: u64) -> Self {
-        let mut z = base_seed ^ shot.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut z = splitmix64(base_seed)
+            ^ splitmix64(shot.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
         let mut next = || {
             z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut x = z;
-            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            x ^ (x >> 31)
+            splitmix64(z)
         };
         ShotRng {
             s: [next(), next(), next(), next()],
@@ -86,6 +97,11 @@ pub(crate) trait Trajectory: Sized + Send + Sync {
     const DETERMINISTIC: bool = true;
 
     fn n_qubits(&self) -> usize;
+    /// Approximate size of one trajectory's state in bytes, used to decide
+    /// whether independent shots may be duplicated across threads.
+    fn state_bytes(&self) -> usize {
+        0
+    }
     /// Run a circuit of gates only.
     fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error>;
     /// Run the circuit's gates as part of a trajectory, with any noise.
@@ -163,12 +179,18 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
     if !E::DETERMINISTIC {
         let n_clbits = circuit.n_clbits();
         let base_seed: u64 = rng.random();
-        if shots == 1 {
+        if shots == 1 || engine.state_bytes() > PARALLEL_SHOT_MAX_STATE_BYTES {
             let mut state = engine.duplicate()?;
             let mut clbits = vec![false; n_clbits];
-            let mut shot_rng = ShotRng::from_seed(base_seed, 0);
-            top_level(follow(&mut state, &pieces, &mut clbits, &mut shot_rng)?)?;
-            *counts.entry(pack_bits(&clbits)).or_insert(0) += 1;
+            for shot in 0..shots {
+                if shot > 0 {
+                    state.copy_from(engine)?;
+                    clbits.fill(false);
+                }
+                let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
+                top_level(follow(&mut state, &pieces, &mut clbits, &mut shot_rng)?)?;
+                *counts.entry(pack_bits(&clbits)).or_insert(0) += 1;
+            }
             return Ok(counts);
         }
         return (0..shots)
@@ -637,4 +659,19 @@ fn sample_tail<E: Trajectory, R: Rng>(
         *counts.entry(pack_bits(&bits)).or_insert(0) += n;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shot_rng_does_not_collide_at_zero_seed() {
+        let mut r0 = ShotRng::from_seed(0, 0);
+        let mut r1 = ShotRng::from_seed(0, 1);
+        for w0 in r0.s {
+            assert!(!r1.s.contains(&w0), "shared state word between shot 0 and 1");
+        }
+        assert_ne!(r0.next_u64(), r1.next_u64());
+    }
 }
