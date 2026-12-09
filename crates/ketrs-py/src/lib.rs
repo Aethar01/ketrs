@@ -84,6 +84,7 @@ mod density;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod mps;
+mod qudit;
 mod sector;
 
 use ketrs::SectorState;
@@ -1679,6 +1680,7 @@ fn _ketrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySectorBasis>()?;
     m.add_class::<PySectorStatevector>()?;
     mps::register(m)?;
+    qudit::register(m)?;
     density::register(m)?;
     cv::register(m)?;
     #[cfg(feature = "gpu")]

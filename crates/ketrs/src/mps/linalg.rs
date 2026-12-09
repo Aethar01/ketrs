@@ -383,6 +383,161 @@ fn all_finite(a: MatRef<'_, C64>) -> bool {
     (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| a[(i, j)].is_finite()))
 }
 
+/// Real `f64` matrix product `a · b`.
+pub(crate) fn matmul_f64(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    let mut out = Mat::<f64>::zeros(a.nrows(), b.ncols());
+    let flops = a.nrows() * a.ncols() * b.ncols();
+    let par_mode = if flops >= 1 << 26 {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    };
+    faer_matmul(out.as_mut(), Accum::Replace, a, b, 1.0, par_mode);
+    out
+}
+
+/// Real `f64` thin QR factorisation `a = Q R` (`Q` is `m × k`, `R` is
+/// `k × n` with `k = min(m, n)`).
+pub(crate) fn thin_qr_f64(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
+    let (m, n) = (a.nrows(), a.ncols());
+    let k = m.min(n);
+    if k == 0 {
+        return (Mat::zeros(m, 0), Mat::zeros(0, n));
+    }
+    let par = if m * n >= QR_PARALLEL_SIZE {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    };
+    let mut factors = a.to_owned();
+    let block = recommended_block_size::<f64>(m, n);
+    let mut coeffs = Mat::<f64>::zeros(block, k);
+    let req = qr_in_place_scratch::<f64>(m, n, block, par, Default::default());
+    let mut buffer = MemBuffer::new(req);
+    qr_in_place(
+        factors.as_mut(),
+        coeffs.as_mut(),
+        par,
+        MemStack::new(&mut buffer),
+        Default::default(),
+    );
+    let r = Mat::from_fn(k, n, |i, j| if i <= j { factors[(i, j)] } else { 0.0 });
+    let mut q = Mat::<f64>::from_fn(m, k, |i, j| if i == j { 1.0 } else { 0.0 });
+    let req_q = apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(m, block, k);
+    let mut buf_q = MemBuffer::new(req_q);
+    apply_block_householder_sequence_on_the_left_in_place_with_conj(
+        factors.as_ref().subcols(0, k),
+        coeffs.as_ref(),
+        Conj::No,
+        q.as_mut(),
+        par,
+        MemStack::new(&mut buf_q),
+    );
+    (q, r)
+}
+
+/// `(U, s, V)` of a real thin SVD.
+type SvdF64 = (Mat<f64>, Vec<f64>, Mat<f64>);
+
+/// Real `f64` thin SVD `a = U diag(s) Vᵀ` with singular values in decreasing
+/// order and the same numerical fallbacks as [`thin_svd`].
+pub(crate) fn thin_svd_f64(a: MatRef<'_, f64>) -> SvdF64 {
+    if let Ok(out) = try_svd_f64(a, Default::default()) {
+        return out;
+    }
+    assert!(
+        all_finite_f64(a),
+        "MPS tensor has non-finite entries: the state has diverged"
+    );
+    let mut params = <SvdParams as faer::Auto<f64>>::auto();
+    params.recursion_threshold = usize::MAX;
+    if let Ok(out) = try_svd_f64(a, params.into()) {
+        return out;
+    }
+    if let Some(out) = svd_via_qr_f64(a) {
+        return out;
+    }
+    svd_via_gram_f64(a)
+}
+
+fn try_svd_f64(a: MatRef<'_, f64>, params: Spec<SvdParams, f64>) -> Result<SvdF64, SvdError> {
+    let (m, n) = (a.nrows(), a.ncols());
+    let k = m.min(n);
+    if k == 0 {
+        return Ok((Mat::zeros(m, 0), Vec::new(), Mat::zeros(n, 0)));
+    }
+    let par = par(m * n);
+    let mut u = Mat::<f64>::zeros(m, k);
+    let mut v = Mat::<f64>::zeros(n, k);
+    let mut s = Diag::<f64>::zeros(k);
+    let req = svd_scratch::<f64>(
+        m,
+        n,
+        ComputeSvdVectors::Thin,
+        ComputeSvdVectors::Thin,
+        par,
+        params,
+    );
+    let mut buffer = MemBuffer::new(req);
+    faer_svd(
+        a,
+        s.as_mut(),
+        Some(u.as_mut()),
+        Some(v.as_mut()),
+        par,
+        MemStack::new(&mut buffer),
+        params,
+    )?;
+    let s: Vec<f64> = (0..k).map(|i| s.column_vector()[i]).collect();
+    if !(s.iter().all(|x| x.is_finite()) && all_finite_f64(u.as_ref()) && all_finite_f64(v.as_ref()))
+    {
+        return Err(SvdError::NoConvergence);
+    }
+    Ok((u, s, v))
+}
+
+fn svd_via_qr_f64(a: MatRef<'_, f64>) -> Option<(Mat<f64>, Vec<f64>, Mat<f64>)> {
+    if a.nrows() >= a.ncols() {
+        let (q, r) = thin_qr_f64(a);
+        let (ur, s, v) = try_svd_f64(r.as_ref(), Default::default()).ok()?;
+        Some((matmul_f64(q.as_ref(), ur.as_ref()), s, v))
+    } else {
+        let (q, r) = thin_qr_f64(a.transpose());
+        let rt = r.transpose().to_owned();
+        let (u, s, w) = try_svd_f64(rt.as_ref(), Default::default()).ok()?;
+        Some((u, s, matmul_f64(q.as_ref(), w.as_ref())))
+    }
+}
+
+fn svd_via_gram_f64(a: MatRef<'_, f64>) -> (Mat<f64>, Vec<f64>, Mat<f64>) {
+    let wide = a.nrows() < a.ncols();
+    let b = if wide {
+        a.transpose().to_owned()
+    } else {
+        a.to_owned()
+    };
+    let gram = matmul_f64(b.transpose(), b.as_ref());
+    let (eigvals, eigvecs) = symmetric_evd_f64(gram.as_ref());
+    let k = b.ncols();
+    let order: Vec<usize> = (0..k).rev().collect();
+    let s: Vec<f64> = order.iter().map(|&i| eigvals[i].max(0.0).sqrt()).collect();
+    let v = Mat::<f64>::from_fn(k, k, |i, j| eigvecs[(i, order[j])]);
+    let bv = matmul_f64(b.as_ref(), v.as_ref());
+    let (mut u, r) = thin_qr_f64(bv.as_ref());
+    for j in 0..k {
+        if r[(j, j)] < 0.0 {
+            for i in 0..u.nrows() {
+                u[(i, j)] = -u[(i, j)];
+            }
+        }
+    }
+    if wide { (v, s, u) } else { (u, s, v) }
+}
+
+fn all_finite_f64(a: MatRef<'_, f64>) -> bool {
+    (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| a[(i, j)].is_finite()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +653,34 @@ mod tests {
         check(&a, thin_svd(a.as_ref()), 1e-12);
         check(&a, svd_via_qr(a.as_ref()).unwrap(), 1e-12);
         check(&a, svd_via_gram(a.as_ref()), 1e-7);
+    }
+
+    #[test]
+    fn real_qr_and_svd_reconstruct_tall_wide_and_rank_deficient_matrices() {
+        let mut x = 19u64;
+        let mut next = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        for (m, n) in [(32, 12), (12, 32), (20, 20)] {
+            let a = Mat::<f64>::from_fn(m, n, |_, _| next());
+            let (q, r) = thin_qr_f64(a.as_ref());
+            assert!((matmul_f64(q.as_ref(), r.as_ref()) - &a).norm_max() < 1e-12);
+            let k = m.min(n);
+            assert!(
+                (matmul_f64(q.transpose(), q.as_ref()) - Mat::<f64>::identity(k, k)).norm_max()
+                    < 1e-12
+            );
+            for (u, s, v) in [
+                thin_svd_f64(a.as_ref()),
+                svd_via_qr_f64(a.as_ref()).unwrap(),
+                svd_via_gram_f64(a.as_ref()),
+            ] {
+                let us = Mat::from_fn(m, k, |i, j| u[(i, j)] * s[j]);
+                assert!((matmul_f64(us.as_ref(), v.transpose()) - &a).norm_max() < 1e-10);
+            }
+        }
     }
 }

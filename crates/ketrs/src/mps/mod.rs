@@ -30,6 +30,7 @@ pub(crate) mod linalg;
 mod measure;
 mod mpo;
 mod periodic;
+pub mod qudit;
 mod symmetric;
 mod symmetric_expand;
 mod tdvp;
@@ -39,6 +40,11 @@ use linalg::{matmul, thin_svd};
 pub use charges::Charge;
 pub use dmrg::{DmrgOptions, DmrgResult};
 pub use periodic::PeriodicMps;
+pub use qudit::{
+    LocalChain, QuditDmrgOptions, QuditDmrgResult, QuditMpo, QuditMpoDenseSite, QuditMpoEntry,
+    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditTdvpOptions,
+    QuditTdvpStepOptions,
+};
 pub use symmetric::MAX_CHARGE_LEAK;
 
 use crate::circuit::{Circuit, Operation};

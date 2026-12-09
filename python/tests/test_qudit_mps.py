@@ -1,0 +1,299 @@
+"""Tests for mixed-dimension QuditMps and QuditMpo Python bindings."""
+
+from __future__ import annotations
+
+import copy
+
+import numpy as np
+import pytest
+from scipy.linalg import expm
+
+import ketrs
+
+
+def spin_x(d: int) -> np.ndarray:
+    s = (d - 1) / 2.0
+    m = np.zeros((d, d), dtype=np.float64)
+    for k in range(d - 1):
+        mv = s - (k + 1)
+        c = 0.5 * np.sqrt(s * (s + 1) - mv * (mv + 1))
+        m[k, k + 1] = c
+        m[k + 1, k] = c
+    return m
+
+
+def spin_y(d: int) -> np.ndarray:
+    s = (d - 1) / 2.0
+    m = np.zeros((d, d), dtype=np.complex128)
+    for k in range(d - 1):
+        mv = s - (k + 1)
+        c = 0.5 * np.sqrt(s * (s + 1) - mv * (mv + 1))
+        m[k, k + 1] = -1j * c
+        m[k + 1, k] = 1j * c
+    return m
+
+
+def spin_z(d: int) -> np.ndarray:
+    s = (d - 1) / 2.0
+    return np.diag([s - k for k in range(d)]).astype(np.float64)
+
+
+def shift_sym(d: int) -> np.ndarray:
+    m = np.zeros((d, d), dtype=np.float64)
+    for k in range(d):
+        nxt = (k + 1) % d
+        m[k, nxt] += 0.5
+        m[nxt, k] += 0.5
+    return m
+
+
+def build_mixed_mpo(dims: list[int], complex_terms: bool = False) -> ketrs.QuditMpo:
+    n = len(dims)
+    one_site = {i: (0.3 + 0.12 * i) * spin_z(d) for i, d in enumerate(dims)}
+    chains = []
+    for i in range(n - 1):
+        chains.append((0.6, [(i, spin_z(dims[i])), (i + 1, spin_z(dims[i + 1]))]))
+        chains.append((-0.45, i, [spin_x(dims[i]), spin_x(dims[i + 1])]))
+    if n >= 3:
+        chains.append((-0.3, [(0, shift_sym(dims[0])), (1, spin_x(dims[1])), (2, shift_sym(dims[2]))]))
+    if n >= 4:
+        chains.append((-0.55, 0, [shift_sym(dims[i]) for i in range(4)]))
+    if n >= 5:
+        # Non-contiguous chain with a gap at site 2.
+        chains.append((-0.25, [(1, spin_x(dims[1])), (3, spin_z(dims[3])), (4, shift_sym(dims[4]))]))
+    if complex_terms:
+        one_site[0] = one_site[0].astype(np.complex128) + 0.4 * spin_y(dims[0])
+        chains.append((0.35, [(0, spin_x(dims[0])), (1, spin_y(dims[1]))]))
+    return ketrs.QuditMpo.from_local_terms(dims, one_site_ops=one_site, local_chains=chains)
+
+
+def test_mpo_constructors_and_norm_balancing():
+    dims = [2, 3, 4, 2]
+    mpo = build_mixed_mpo(dims)
+    assert mpo.n_sites == 4
+    assert len(mpo) == 4
+    assert mpo.site_dims == dims
+    assert len(mpo.bond_dims) == 3
+    assert mpo.is_real
+    assert mpo.nnz > 0
+
+    # Round-trip through 4D tensors (real float64 and complex128).
+    tensors = mpo.to_tensors()
+    assert len(tensors) == 4
+    assert all(t.dtype == np.float64 for t in tensors)
+    mpo_rt = ketrs.QuditMpo(tensors)
+    assert mpo_rt.is_real
+    np.testing.assert_allclose(mpo_rt.to_matrix(), mpo.to_matrix(), atol=1e-12)
+
+    mpo_c = ketrs.QuditMpo.from_tensors([t.astype(np.complex128) for t in tensors])
+    assert mpo_c.is_real  # zero imaginary parts detected automatically
+    np.testing.assert_allclose(mpo_c.to_matrix(), mpo.to_matrix(), atol=1e-12)
+
+    # Alternative one_site_ops and local_chains input formats.
+    mpo_alt = ketrs.QuditMpo.from_local_terms(
+        [2, 3, 2],
+        one_site_ops=[spin_z(2), None, spin_x(2)],
+        local_chains=[
+            [(0, spin_x(2)), (1, spin_z(3))],
+            (1, [spin_z(3), spin_z(2)]),
+        ],
+    )
+    h_exact = (
+        np.kron(np.kron(spin_z(2), np.eye(3)), np.eye(2))
+        + np.kron(np.kron(np.eye(2), np.eye(3)), spin_x(2))
+        + np.kron(np.kron(spin_x(2), spin_z(3)), np.eye(2))
+        + np.kron(np.kron(np.eye(2), spin_z(3)), spin_z(2))
+    )
+    np.testing.assert_allclose(mpo_alt.to_matrix(), h_exact, atol=1e-12)
+
+    # Compression and norm balancing on long mixed-dim chain (N=25, d in [6, 9, 12]).
+    long_dims = [[6, 9, 12][i % 3] for i in range(25)]
+    long_mpo = ketrs.QuditMpo.from_local_terms(
+        long_dims,
+        one_site_ops=[(i, spin_z(d)) for i, d in enumerate(long_dims)],
+        local_chains=[(0.5, i, [spin_x(long_dims[i]), spin_x(long_dims[i + 1])]) for i in range(24)],
+    )
+    norms = [np.linalg.norm(t) for t in long_mpo.to_tensors()]
+    assert all(np.isfinite(x) and x > 0 for x in norms)
+    assert max(norms) / min(norms) < 1.0 + 1e-9
+
+    recomp = long_mpo.compress(tol=1e-10)
+    assert recomp.site_dims == long_dims
+
+
+def test_mps_utilities_observables_sampling_and_zip_up():
+    dims = [3, 2, 4, 2]
+    mpo = build_mixed_mpo(dims)
+    h_mat = mpo.to_matrix()
+
+    psi = ketrs.QuditMps.random(dims, bond=8, seed=11, real=True)
+    assert psi.dims == dims
+    assert psi.n_sites == 4
+    assert psi.is_real
+    assert abs(psi.norm() - 1.0) < 1e-13
+
+    # Round-trip to_tensors / from_tensors / copy.
+    psi_rt = ketrs.QuditMps.from_tensors(psi.to_tensors())
+    assert abs(psi.inner(psi_rt) - 1.0) < 1e-13
+    psi_cp = copy.deepcopy(psi)
+    assert abs(psi.inner(psi_cp) - 1.0) < 1e-13
+
+    # Zip-up apply_mpo vs exact dense H @ psi.
+    hpsi = psi.apply_mpo(mpo, max_bond=64, cutoff=0.0)
+    assert hpsi.is_real
+    np.testing.assert_allclose(hpsi.to_statevector(), h_mat @ psi.to_statevector(), atol=1e-11)
+
+    # Expectation value.
+    sv = psi.to_statevector()
+    exact_exp = float(np.real(sv.conj() @ (h_mat @ sv)))
+    assert abs(psi.expectation(mpo) - exact_exp) < 1e-12
+
+    # Local probabilities on complex entangled state.
+    psi_c = ketrs.QuditMps.random(dims, bond=8, seed=29, real=False)
+    assert not psi_c.is_real
+    probs = psi_c.local_probabilities()
+    svc = psi_c.to_statevector().reshape(dims)
+    for site, d in enumerate(dims):
+        axes = tuple(a for a in range(len(dims)) if a != site)
+        exact_p = np.sum(np.abs(svc) ** 2, axis=axes)
+        np.testing.assert_allclose(probs[site], exact_p, atol=1e-12)
+
+    # Parallel Ferris-Vidal sampling marginals.
+    n_shots = 30_000
+    samples = psi_c.sample(n_shots, seed=77)
+    assert samples.shape == (n_shots, len(dims))
+    assert samples.dtype == np.int64
+    np.testing.assert_array_equal(samples[:100], psi_c.sample(100, seed=77))
+    for site, d in enumerate(dims):
+        counts = np.bincount(samples[:, site], minlength=d) / n_shots
+        exact = probs[site]
+        sigma = np.maximum(np.sqrt(exact * (1.0 - exact) / n_shots), 1e-4)
+        assert np.all(np.abs(counts - exact) < 5.0 * sigma + 1e-3)
+
+    # add_superposition + compress + canonicalize_right.
+    a = ketrs.QuditMps.product_state(dims, [0, 1, 2, 0])
+    b = ketrs.QuditMps.product_state(dims, [2, 0, 3, 1])
+    sup = a.add_superposition(b, 0.6, 0.8j, normalize=True)
+    assert not sup.is_real
+    assert abs(sup.norm() - 1.0) < 1e-13
+    assert abs(sup.inner(a) - 0.6) < 1e-13
+    assert abs(sup.inner(b) - (-0.8j)) < 1e-13
+    assert abs(b.inner(sup) - 0.8j) < 1e-13
+    sup.compress(max_bond=4, cutoff=1e-14)
+    sup.canonicalize_right()
+    assert abs(sup.norm() - 1.0) < 1e-13
+
+
+@pytest.mark.parametrize("complex_terms", [False, True])
+def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
+    dims = [2, 3, 4, 3, 2] if not complex_terms else [2, 3, 2, 3]
+    mpo = build_mixed_mpo(dims, complex_terms=complex_terms)
+    evals, evecs = np.linalg.eigh(mpo.to_matrix())
+    e_ed = float(evals[0])
+    psi_ed = evecs[:, 0]
+
+    # 2-site DMRG.
+    psi_2s = ketrs.QuditMps.product_state(dims, [0] * len(dims))
+    e_2s, sweeps_2s, conv_2s = psi_2s.dmrg(
+        mpo,
+        max_bond=32,
+        cutoff=1e-12,
+        n_sweeps=10,
+        tol=1e-12,
+        gse_sweeps=2,
+        one_site=False,
+        krylov_dim=12,
+    )
+    assert len(sweeps_2s) >= 2
+    assert psi_2s.is_real == (not complex_terms)
+    assert abs(e_2s - e_ed) < 1e-10
+    fid_2s = abs(np.vdot(psi_ed, psi_2s.to_statevector())) ** 2
+    assert fid_2s > 1.0 - 1e-10
+
+    # GSE-1-site DMRG (with explicit gse_mpo).
+    psi_1s = ketrs.QuditMps.product_state(dims, [0] * len(dims))
+    e_1s, sweeps_1s, conv_1s = psi_1s.dmrg(
+        mpo,
+        max_bond=32,
+        cutoff=1e-12,
+        n_sweeps=12,
+        tol=1e-12,
+        gse_mpo=mpo,
+        gse_sweeps=3,
+        one_site=True,
+        krylov_dim=12,
+    )
+    assert len(sweeps_1s) >= 3
+    assert psi_1s.is_real == (not complex_terms)
+    assert abs(e_1s - e_ed) < 1e-10
+    fid_1s = abs(np.vdot(psi_ed, psi_1s.to_statevector())) ** 2
+    assert fid_1s > 1.0 - 1e-10
+
+
+def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
+    dims = [2, 3, 2, 3]
+    mpo = build_mixed_mpo(dims)
+    h_mat = mpo.to_matrix()
+
+    psi0 = ketrs.QuditMps.product_state(dims, [0, 1, 0, 2])
+    sv0 = psi0.to_statevector().astype(np.complex128)
+    e0 = psi0.expectation(mpo)
+
+    t_max = 0.4
+    exact_sv = expm(-1j * h_mat * t_max) @ sv0
+
+    # 2-site TDVP.
+    psi_2s = psi0.copy()
+    psi_2s.tdvp(mpo, t_max, n_steps=20, max_bond=36, cutoff=0.0, gse_steps=3, one_site=False)
+    np.testing.assert_allclose(psi_2s.to_statevector(), exact_sv, atol=1e-6)
+    assert abs(psi_2s.norm() - 1.0) < 1e-12
+    assert abs(psi_2s.expectation(mpo) - e0) < 1e-12
+
+    # GSE-1-site TDVP.
+    psi_1s = psi0.copy()
+    psi_1s.tdvp(mpo, t_max, n_steps=20, max_bond=36, cutoff=0.0, gse_steps=4, one_site=True)
+    np.testing.assert_allclose(psi_1s.to_statevector(), exact_sv, atol=1e-5)
+    assert abs(psi_1s.norm() - 1.0) < 1e-12
+    assert abs(psi_1s.expectation(mpo) - e0) < 1e-12
+
+    # Time-dependent ramp H(s) = (1 - s) H_A + s H_B via tdvp_step.
+    mpo_a = ketrs.QuditMpo.from_local_terms(
+        dims, one_site_ops={i: spin_z(d) for i, d in enumerate(dims)}
+    )
+    ha = mpo_a.to_matrix()
+    hb = h_mat
+    n_steps = 16
+    dt = 0.025
+    sv_exact = sv0.copy()
+    psi_ramp = psi0.copy()
+    for step in range(n_steps):
+        s = (step + 0.5) / n_steps
+        one_s = {i: ((1.0 - s) + s * (0.3 + 0.12 * i)) * spin_z(d) for i, d in enumerate(dims)}
+        chains_s = [
+            (s * 0.6, [(i, spin_z(dims[i])), (i + 1, spin_z(dims[i + 1]))]) for i in range(3)
+        ] + [
+            (-s * 0.45, i, [spin_x(dims[i]), spin_x(dims[i + 1])]) for i in range(3)
+        ] + [
+            (-s * 0.3, [(0, shift_sym(2)), (1, spin_x(3)), (2, shift_sym(2))]),
+            (-s * 0.55, 0, [shift_sym(dims[i]) for i in range(4)]),
+        ]
+        mpo_s = ketrs.QuditMpo.from_local_terms(dims, one_site_ops=one_s, local_chains=chains_s)
+        sv_exact = expm(-1j * ((1.0 - s) * ha + s * hb) * dt) @ sv_exact
+        if step < 4:
+            psi_ramp.enrich_krylov(mpo_s, eps=1e-5, max_bond=36)
+        psi_ramp.tdvp_step(mpo_s, dt, max_bond=36, cutoff=0.0, krylov_dim=14, one_site=True)
+
+    np.testing.assert_allclose(psi_ramp.to_statevector(), sv_exact, atol=1e-4)
+
+
+def test_validation_errors():
+    with pytest.raises(ValueError):
+        ketrs.QuditMps.product_state([2, 3], [0, 3])
+    with pytest.raises(ValueError):
+        ketrs.QuditMps.product_state([], [])
+    with pytest.raises(ValueError):
+        ketrs.QuditMpo([])
+    psi = ketrs.QuditMps.product_state([2, 3], [0, 0])
+    mpo = ketrs.QuditMpo.from_local_terms([2, 4], one_site_ops={0: spin_z(2)})
+    with pytest.raises(ValueError):
+        psi.expectation(mpo)
