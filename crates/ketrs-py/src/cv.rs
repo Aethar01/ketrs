@@ -3287,6 +3287,18 @@ impl PyGpuFockState {
         Ok(PyGpuFockState { inner })
     }
 
+    /// Apply a bound, measurement-free `ModeCircuit` to this VRAM state in one batch.
+    fn run<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let circ = &circuit.inner;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.run(circ)).map_err(to_py_err)?;
+        Ok(slf)
+    }
+
     #[getter]
     fn n_modes(&self) -> usize {
         self.inner.n_modes()
