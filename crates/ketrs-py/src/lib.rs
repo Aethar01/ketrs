@@ -1248,8 +1248,9 @@ impl PyStatevector {
     /// The all-zero state on `n_qubits` qubits.
     #[new]
     #[pyo3(signature = (n_qubits, seed=None, dtype="complex"))]
-    fn new(n_qubits: usize, seed: Option<u64>, dtype: &str) -> PyResult<Self> {
-        let state = by_dtype!(State, DType::parse(dtype)?, T => DenseState::<T>::zero(n_qubits));
+    fn new(py: Python<'_>, n_qubits: usize, seed: Option<u64>, dtype: &str) -> PyResult<Self> {
+        let dtype = DType::parse(dtype)?;
+        let state = by_dtype!(State, dtype, T => py.detach(|| DenseState::<T>::zero(n_qubits)));
         Ok(Self::wrap(state, rng_from_seed(seed)))
     }
 
@@ -1273,20 +1274,28 @@ impl PyStatevector {
     /// (complex128, float64, complex64 or float32) sets the state's.
     #[staticmethod]
     #[pyo3(signature = (amplitudes, seed=None))]
-    fn from_amplitudes(amplitudes: Amplitudes<'_>, seed: Option<u64>) -> PyResult<Self> {
+    fn from_amplitudes(
+        py: Python<'_>,
+        amplitudes: Amplitudes<'_>,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
+        macro_rules! build_state {
+            ($arr:expr, $state_ty:ty, $variant:ident) => {{
+                let vec = match $arr.as_slice() {
+                    Ok(s) => py.detach(|| s.to_vec()),
+                    Err(_) => $arr.as_array().to_vec(),
+                };
+                State::$variant(
+                    py.detach(|| <$state_ty>::from_amplitudes(vec))
+                        .map_err(to_py_err)?,
+                )
+            }};
+        }
         let state = match amplitudes {
-            Amplitudes::Complex(a) => State::Complex(
-                Statevector::from_amplitudes(a.as_array().to_vec()).map_err(to_py_err)?,
-            ),
-            Amplitudes::Real(a) => State::Real(
-                RealStatevector::from_amplitudes(a.as_array().to_vec()).map_err(to_py_err)?,
-            ),
-            Amplitudes::Complex32(a) => State::Complex32(
-                Statevector32::from_amplitudes(a.as_array().to_vec()).map_err(to_py_err)?,
-            ),
-            Amplitudes::Real32(a) => State::Real32(
-                RealStatevector32::from_amplitudes(a.as_array().to_vec()).map_err(to_py_err)?,
-            ),
+            Amplitudes::Complex(a) => build_state!(a, Statevector, Complex),
+            Amplitudes::Real(a) => build_state!(a, RealStatevector, Real),
+            Amplitudes::Complex32(a) => build_state!(a, Statevector32, Complex32),
+            Amplitudes::Real32(a) => build_state!(a, RealStatevector32, Real32),
         };
         Ok(Self::wrap(state, rng_from_seed(seed)))
     }
@@ -1377,13 +1386,14 @@ impl PyStatevector {
 
     /// Measurement probability of each basis state.
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, dispatch!(State, &self.state, s => s.probabilities()))
+        let probs = dispatch!(State, &self.state, s => py.detach(|| s.probabilities()));
+        PyArray1::from_vec(py, probs)
     }
 
     /// `⟨self|other⟩`. Both states must have the same dtype.
-    fn inner(&self, other: PyRef<'_, PyStatevector>) -> PyResult<C64> {
+    fn inner(&self, py: Python<'_>, other: PyRef<'_, PyStatevector>) -> PyResult<C64> {
         same_dtype!(State, &self.state, &other.state, (a, b) => {
-            a.inner(b).map(Scalar::to_complex).map_err(to_py_err)
+            py.detach(|| a.inner(b)).map(Scalar::to_complex).map_err(to_py_err)
         })
     }
 
@@ -1477,14 +1487,16 @@ impl PyStatevector {
     }
 
     /// Probability that measuring `qubit` gives 1.
-    fn probability_one(&self, qubit: usize) -> PyResult<f64> {
-        dispatch!(State, &self.state, s => s.probability_one(qubit)).map_err(to_py_err)
+    fn probability_one(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        dispatch!(State, &self.state, s => py.detach(|| s.probability_one(qubit)))
+            .map_err(to_py_err)
     }
 
     /// Draw `shots` basis-state indices without changing the state.
     fn sample<'py>(&mut self, py: Python<'py>, shots: usize) -> Bound<'py, PyArray1<usize>> {
-        let rng = &mut self.rng;
-        PyArray1::from_vec(py, dispatch!(State, &self.state, s => s.sample(shots, rng)))
+        let Self { state, rng } = self;
+        let samples = dispatch!(State, state, s => py.detach(|| s.sample(shots, rng)));
+        PyArray1::from_vec(py, samples)
     }
 
     /// Counts keyed by bitstring, most significant qubit first (Qiskit style).
@@ -1494,8 +1506,8 @@ impl PyStatevector {
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let n = self.n_qubits();
-        let rng = &mut self.rng;
-        let counts = dispatch!(State, &self.state, s => s.sample_counts(shots, rng));
+        let Self { state, rng } = self;
+        let counts = dispatch!(State, state, s => py.detach(|| s.sample_counts(shots, rng)));
         let dict = PyDict::new(py);
         for (index, count) in counts {
             dict.set_item(format!("{index:0n$b}"), count)?;
@@ -1504,23 +1516,23 @@ impl PyStatevector {
     }
 
     /// Measure `qubit`, collapsing the state. Returns 0 or 1.
-    fn measure(&mut self, qubit: usize) -> PyResult<u8> {
-        let rng = &mut self.rng;
+    fn measure(&mut self, py: Python<'_>, qubit: usize) -> PyResult<u8> {
+        let Self { state, rng } = self;
         let one =
-            dispatch!(State, &mut self.state, s => s.measure(qubit, rng)).map_err(to_py_err)?;
+            dispatch!(State, state, s => py.detach(|| s.measure(qubit, rng))).map_err(to_py_err)?;
         Ok(one as u8)
     }
 
     /// Measure every qubit, collapsing to a basis state. Returns its index.
-    fn measure_all(&mut self) -> usize {
-        let rng = &mut self.rng;
-        dispatch!(State, &mut self.state, s => s.measure_all(rng))
+    fn measure_all(&mut self, py: Python<'_>) -> usize {
+        let Self { state, rng } = self;
+        dispatch!(State, state, s => py.detach(|| s.measure_all(rng)))
     }
 
     /// Measure `qubit` and flip it to `|0⟩` if the outcome was 1.
-    fn reset(&mut self, qubit: usize) -> PyResult<()> {
-        let rng = &mut self.rng;
-        dispatch!(State, &mut self.state, s => s.reset(qubit, rng)).map_err(to_py_err)
+    fn reset(&mut self, py: Python<'_>, qubit: usize) -> PyResult<()> {
+        let Self { state, rng } = self;
+        dispatch!(State, state, s => py.detach(|| s.reset(qubit, rng))).map_err(to_py_err)
     }
 }
 

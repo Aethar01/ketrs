@@ -168,9 +168,9 @@ impl PyDensityMatrix {
     /// |0…0⟩⟨0…0| on `n_qubits` qubits.
     #[new]
     #[pyo3(signature = (n_qubits, seed=None))]
-    fn new(n_qubits: usize, seed: Option<u64>) -> Self {
+    fn new(py: Python<'_>, n_qubits: usize, seed: Option<u64>) -> Self {
         PyDensityMatrix {
-            inner: DensityMatrix::zero(n_qubits),
+            inner: py.detach(|| DensityMatrix::zero(n_qubits)),
             rng: rng_from_seed(seed),
         }
     }
@@ -178,14 +178,18 @@ impl PyDensityMatrix {
     /// |ψ⟩⟨ψ| for a complex statevector.
     #[staticmethod]
     #[pyo3(signature = (state, seed=None))]
-    fn from_statevector(state: PyRef<'_, PyStatevector>, seed: Option<u64>) -> PyResult<Self> {
+    fn from_statevector(
+        py: Python<'_>,
+        state: PyRef<'_, PyStatevector>,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
         let State::Complex(psi) = &state.state else {
             return Err(PyValueError::new_err(
                 "density matrices are built from complex128 statevectors",
             ));
         };
         Ok(PyDensityMatrix {
-            inner: DensityMatrix::from_statevector(psi),
+            inner: py.detach(|| DensityMatrix::from_statevector(psi)),
             rng: rng_from_seed(seed),
         })
     }
@@ -194,17 +198,29 @@ impl PyDensityMatrix {
     /// a valid state).
     #[staticmethod]
     #[pyo3(signature = (matrix, seed=None))]
-    fn from_matrix(matrix: PyReadonlyArray2<'_, C64>, seed: Option<u64>) -> PyResult<Self> {
+    fn from_matrix(
+        py: Python<'_>,
+        matrix: PyReadonlyArray2<'_, C64>,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
         let dim = matrix.shape()[0];
         if matrix.shape()[1] != dim || !dim.is_power_of_two() {
             return Err(PyValueError::new_err(
                 "expected a square array with a power-of-two size",
             ));
         }
-        let rho: Vec<C64> = matrix.as_array().iter().copied().collect();
+        let n_qubits = dim.trailing_zeros() as usize;
+        let inner = if matrix.is_c_contiguous()
+            && let Ok(slice) = matrix.as_slice()
+        {
+            py.detach(|| DensityMatrix::from_matrix(n_qubits, slice))
+        } else {
+            let rho: Vec<C64> = matrix.as_array().iter().copied().collect();
+            py.detach(|| DensityMatrix::from_matrix(n_qubits, &rho))
+        }
+        .map_err(to_py_err)?;
         Ok(PyDensityMatrix {
-            inner: DensityMatrix::from_matrix(dim.trailing_zeros() as usize, &rho)
-                .map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -236,46 +252,54 @@ impl PyDensityMatrix {
     }
 
     /// Apply `channel` to `qubits`.
-    fn apply_channel(&mut self, channel: PyRef<'_, PyChannel>, qubits: Vec<usize>) -> PyResult<()> {
-        self.inner
-            .apply_channel(&channel.inner, &qubits)
+    fn apply_channel(
+        &mut self,
+        py: Python<'_>,
+        channel: PyRef<'_, PyChannel>,
+        qubits: Vec<usize>,
+    ) -> PyResult<()> {
+        let (rho, ch) = (&mut self.inner, &channel.inner);
+        py.detach(|| rho.apply_channel(ch, &qubits))
             .map_err(to_py_err)
     }
 
     /// The matrix as a 2-D complex array.
     fn to_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
         let dim = 1 << self.inner.n_qubits();
-        PyArray1::from_vec(py, self.inner.to_matrix()).reshape([dim, dim])
+        let mat = py.detach(|| self.inner.to_matrix());
+        PyArray1::from_vec(py, mat).reshape([dim, dim])
     }
 
     /// Measurement probability of each basis state.
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.probabilities())
+        let probs = py.detach(|| self.inner.probabilities());
+        PyArray1::from_vec(py, probs)
     }
 
     /// Tr(ρH). Accepts a `PauliSum`, a label, or `(label, coefficient)`
     /// pairs.
-    fn expectation(&self, observable: Observable) -> PyResult<f64> {
+    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
         let sum = observable.into_sum()?;
-        self.inner.expectation(&sum).map_err(to_py_err)
+        py.detach(|| self.inner.expectation(&sum))
+            .map_err(to_py_err)
     }
 
     /// Tr ρ.
-    fn trace(&self) -> f64 {
-        self.inner.trace()
+    fn trace(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.trace())
     }
 
     /// Tr ρ².
-    fn purity(&self) -> f64 {
-        self.inner.purity()
+    fn purity(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.purity())
     }
 
     /// ⟨ψ|ρ|ψ⟩ for a complex statevector.
-    fn fidelity(&self, state: PyRef<'_, PyStatevector>) -> PyResult<f64> {
+    fn fidelity(&self, py: Python<'_>, state: PyRef<'_, PyStatevector>) -> PyResult<f64> {
         let State::Complex(psi) = &state.state else {
             return Err(PyValueError::new_err("expected a complex128 statevector"));
         };
-        self.inner.fidelity(psi).map_err(to_py_err)
+        py.detach(|| self.inner.fidelity(psi)).map_err(to_py_err)
     }
 
     /// Counts of `shots` measurements of every qubit, as bitstrings with
@@ -286,10 +310,14 @@ impl PyDensityMatrix {
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let n = self.inner.n_qubits();
-        let mut counts = std::collections::BTreeMap::new();
-        for index in self.inner.sample(shots, &mut self.rng) {
-            *counts.entry(index).or_insert(0usize) += 1;
-        }
+        let Self { inner, rng } = self;
+        let counts = py.detach(|| {
+            let mut counts = std::collections::BTreeMap::new();
+            for index in inner.sample(shots, rng) {
+                *counts.entry(index).or_insert(0usize) += 1;
+            }
+            counts
+        });
         let dict = PyDict::new(py);
         for (index, count) in counts {
             dict.set_item(format!("{index:0n$b}"), count)?;

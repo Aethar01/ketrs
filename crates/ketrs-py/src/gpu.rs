@@ -34,8 +34,8 @@ fn precision(ctx: &GpuContext, dtype: Option<&str>) -> PyResult<GpuPrecision> {
 
 /// The name of the GPU ketrs would use, or None if there is no Vulkan GPU.
 #[pyfunction]
-fn gpu_device() -> Option<String> {
-    context().ok().map(|ctx| ctx.device_name().to_owned())
+fn gpu_device(py: Python<'_>) -> Option<String> {
+    py.detach(|| context().ok().map(|ctx| ctx.device_name().to_owned()))
 }
 
 /// A statevector in GPU memory, simulated with Vulkan compute on any NVIDIA,
@@ -56,12 +56,19 @@ impl PyGpuStatevector {
     /// 27 qubits) are split across several, up to 31 qubits.
     #[new]
     #[pyo3(signature = (n_qubits, seed=None, dtype=None))]
-    fn new(n_qubits: usize, seed: Option<u64>, dtype: Option<&str>) -> PyResult<Self> {
-        let ctx = context()?;
+    fn new(
+        py: Python<'_>,
+        n_qubits: usize,
+        seed: Option<u64>,
+        dtype: Option<&str>,
+    ) -> PyResult<Self> {
+        let ctx = py.detach(context)?;
         let precision = precision(&ctx, dtype)?;
+        let inner = py
+            .detach(|| GpuStatevector::zero_with_precision(&ctx, n_qubits, precision))
+            .map_err(to_py_err)?;
         Ok(PyGpuStatevector {
-            inner: GpuStatevector::zero_with_precision(&ctx, n_qubits, precision)
-                .map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -96,16 +103,19 @@ impl PyGpuStatevector {
     #[staticmethod]
     #[pyo3(signature = (amplitudes, seed=None, dtype=None))]
     fn from_amplitudes(
+        py: Python<'_>,
         amplitudes: PyReadonlyArray1<'_, C64>,
         seed: Option<u64>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
         let amps = amplitudes.as_slice()?;
-        let ctx = context()?;
+        let ctx = py.detach(context)?;
         let precision = precision(&ctx, dtype)?;
+        let inner = py
+            .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, amps, precision))
+            .map_err(to_py_err)?;
         Ok(PyGpuStatevector {
-            inner: GpuStatevector::from_amplitudes_with_precision(&ctx, amps, precision)
-                .map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }

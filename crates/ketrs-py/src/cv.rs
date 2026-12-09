@@ -25,6 +25,19 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use rand::rngs::StdRng;
+use std::borrow::Cow;
+
+/// Flatten a `nrows × ncols` table of sample rows into a single contiguous buffer.
+fn flatten_rows<T: Copy>(mut rows: Vec<Vec<T>>, nrows: usize, ncols: usize) -> Vec<T> {
+    if nrows == 1 && rows.len() == 1 && rows[0].len() == ncols {
+        return rows.pop().unwrap();
+    }
+    let mut flat = Vec::with_capacity(nrows * ncols);
+    for row in rows {
+        flat.extend_from_slice(&row);
+    }
+    flat
+}
 
 /// A measurement result slot, or a linear form `scale·m + offset` of one,
 /// returned by `ModeCircuit.measure_*` for feed-forward gate arguments.
@@ -133,7 +146,7 @@ enum Matrix2C<'py> {
 }
 
 impl Matrix2C<'_> {
-    fn to_square_vec(&self) -> PyResult<(Vec<C64>, usize)> {
+    fn as_square_slice(&self) -> PyResult<(Cow<'_, [C64]>, usize)> {
         match self {
             Matrix2C::Complex(arr) => {
                 let shape = arr.shape();
@@ -143,12 +156,17 @@ impl Matrix2C<'_> {
                         shape[0], shape[1]
                     )));
                 }
+                if arr.is_c_contiguous()
+                    && let Ok(slice) = arr.as_slice()
+                {
+                    return Ok((Cow::Borrowed(slice), shape[0]));
+                }
                 let a = arr.as_array();
                 let mut out = Vec::with_capacity(shape[0] * shape[1]);
                 for row in a.rows() {
                     out.extend(row.iter().copied());
                 }
-                Ok((out, shape[0]))
+                Ok((Cow::Owned(out), shape[0]))
             }
             Matrix2C::Real(arr) => {
                 let shape = arr.shape();
@@ -158,12 +176,19 @@ impl Matrix2C<'_> {
                         shape[0], shape[1]
                     )));
                 }
-                let a = arr.as_array();
-                let mut out = Vec::with_capacity(shape[0] * shape[1]);
-                for row in a.rows() {
-                    out.extend(row.iter().map(|&x| C64::new(x, 0.0)));
-                }
-                Ok((out, shape[0]))
+                let out = if arr.is_c_contiguous()
+                    && let Ok(slice) = arr.as_slice()
+                {
+                    slice.iter().map(|&x| C64::new(x, 0.0)).collect()
+                } else {
+                    let a = arr.as_array();
+                    let mut out = Vec::with_capacity(shape[0] * shape[1]);
+                    for row in a.rows() {
+                        out.extend(row.iter().map(|&x| C64::new(x, 0.0)));
+                    }
+                    out
+                };
+                Ok((Cow::Owned(out), shape[0]))
             }
             Matrix2C::Nested(rows) => {
                 let n = rows.len();
@@ -174,9 +199,14 @@ impl Matrix2C<'_> {
                     }
                     out.extend_from_slice(row);
                 }
-                Ok((out, n))
+                Ok((Cow::Owned(out), n))
             }
         }
+    }
+
+    fn to_square_vec(&self) -> PyResult<(Vec<C64>, usize)> {
+        let (cow, n) = self.as_square_slice()?;
+        Ok((cow.into_owned(), n))
     }
 }
 
@@ -189,12 +219,26 @@ enum Vec1C<'py> {
 }
 
 impl Vec1C<'_> {
-    fn to_vec(&self) -> Vec<C64> {
+    fn as_slice(&self) -> Cow<'_, [C64]> {
         match self {
-            Vec1C::Complex(a) => a.as_array().to_vec(),
-            Vec1C::Real(a) => a.as_array().iter().map(|&x| C64::new(x, 0.0)).collect(),
-            Vec1C::List(v) => v.clone(),
+            Vec1C::Complex(a) => match a.as_slice() {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => Cow::Owned(a.as_array().to_vec()),
+            },
+            Vec1C::Real(a) => {
+                let v = if let Ok(s) = a.as_slice() {
+                    s.iter().map(|&x| C64::new(x, 0.0)).collect()
+                } else {
+                    a.as_array().iter().map(|&x| C64::new(x, 0.0)).collect()
+                };
+                Cow::Owned(v)
+            }
+            Vec1C::List(v) => Cow::Borrowed(v.as_slice()),
         }
+    }
+
+    fn to_vec(&self) -> Vec<C64> {
+        self.as_slice().into_owned()
     }
 }
 
@@ -206,7 +250,7 @@ enum Matrix2F<'py> {
 }
 
 impl Matrix2F<'_> {
-    fn to_square_vec(&self) -> PyResult<(Vec<f64>, usize)> {
+    fn as_square_slice(&self) -> PyResult<(Cow<'_, [f64]>, usize)> {
         match self {
             Matrix2F::Array(arr) => {
                 let shape = arr.shape();
@@ -216,12 +260,17 @@ impl Matrix2F<'_> {
                         shape[0], shape[1]
                     )));
                 }
+                if arr.is_c_contiguous()
+                    && let Ok(slice) = arr.as_slice()
+                {
+                    return Ok((Cow::Borrowed(slice), shape[0]));
+                }
                 let a = arr.as_array();
                 let mut out = Vec::with_capacity(shape[0] * shape[1]);
                 for row in a.rows() {
                     out.extend(row.iter().copied());
                 }
-                Ok((out, shape[0]))
+                Ok((Cow::Owned(out), shape[0]))
             }
             Matrix2F::Nested(rows) => {
                 let n = rows.len();
@@ -232,9 +281,14 @@ impl Matrix2F<'_> {
                     }
                     out.extend_from_slice(row);
                 }
-                Ok((out, n))
+                Ok((Cow::Owned(out), n))
             }
         }
+    }
+
+    fn to_square_vec(&self) -> PyResult<(Vec<f64>, usize)> {
+        let (cow, n) = self.as_square_slice()?;
+        Ok((cow.into_owned(), n))
     }
 }
 
@@ -743,10 +797,18 @@ impl PyGaussianState {
     /// covariance matrix `cov` (`2m × 2m`, `ħ = 2`).
     #[staticmethod]
     #[pyo3(signature = (means, cov, seed=None))]
-    fn from_moments(means: Vec<f64>, cov: Matrix2F<'_>, seed: Option<u64>) -> PyResult<Self> {
+    fn from_moments(
+        py: Python<'_>,
+        means: Vec<f64>,
+        cov: Matrix2F<'_>,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
         let (cov_vec, _) = cov.to_square_vec()?;
+        let inner = py
+            .detach(|| GaussianState::from_moments(means, cov_vec))
+            .map_err(to_py_err)?;
         Ok(PyGaussianState {
-            inner: GaussianState::from_moments(means, cov_vec).map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -802,13 +864,12 @@ impl PyGaussianState {
         let circ = &circuit.inner;
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| GaussianState::sample(circ, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = GaussianState::sample(circ, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -853,8 +914,8 @@ impl PyGaussianState {
     }
 
     /// State purity `Tr(ρ²) = 1 / √det(V)`.
-    fn purity(&self) -> f64 {
-        self.inner.purity()
+    fn purity(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.purity())
     }
 
     /// Marginal Gaussian state on `modes`.
@@ -866,13 +927,13 @@ impl PyGaussianState {
     }
 
     /// Wigner function `W(x, p)` at phase-space coordinates `(x, p)`.
-    fn wigner(&self, x: Vec<f64>, p: Vec<f64>) -> PyResult<f64> {
-        self.inner.wigner(&x, &p).map_err(to_py_err)
+    fn wigner(&self, py: Python<'_>, x: Vec<f64>, p: Vec<f64>) -> PyResult<f64> {
+        py.detach(|| self.inner.wigner(&x, &p)).map_err(to_py_err)
     }
 
     /// Probability of observing vacuum on all modes.
-    fn vacuum_probability(&self) -> f64 {
-        self.inner.vacuum_probability()
+    fn vacuum_probability(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.vacuum_probability())
     }
 
     /// Exact photon-number probability `P(n_0, …, n_{m−1})` via loop hafnians.
@@ -974,35 +1035,41 @@ impl PyGaussianState {
     /// Apply passive linear-optics unitary `U` on `modes` in place.
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
+        let mat_slice: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat_slice))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     /// Apply a `2k × 2k` real symplectic matrix on `modes` (`xxpp` ordering) in place.
     fn symplectic<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2F<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, d) = matrix.to_square_vec()?;
+        let (mat, d) = matrix.as_square_slice()?;
         if d != 2 * modes.len() {
             return Err(PyValueError::new_err(format!(
                 "symplectic block on {} modes expects a {0}×{0} matrix, got {d}×{d}",
                 2 * modes.len()
             )));
         }
-        slf.inner
-            .apply_symplectic(&modes, &mat)
+        let mat_slice: &[f64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_symplectic(&modes, mat_slice))
             .map_err(to_py_err)?;
         Ok(slf)
     }
@@ -1086,17 +1153,14 @@ impl PyGaussianState {
         shots: usize,
         max_photons: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray2<usize>>> {
-        let inner = &self.inner;
+        let Self { inner, rng } = self;
         let m = inner.n_modes();
-        let mut rng = self.rng.clone();
-        let rows = py
-            .detach(|| rust_sample_gbs_pnr(inner, max_photons, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = rust_sample_gbs_pnr(inner, max_photons, shots, rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
+            })
             .map_err(to_py_err)?;
-        self.rng = rng;
-        let mut flat = Vec::with_capacity(shots * m);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, m])
     }
 
@@ -1106,17 +1170,14 @@ impl PyGaussianState {
         py: Python<'py>,
         shots: usize,
     ) -> PyResult<Bound<'py, PyArray2<bool>>> {
-        let inner = &self.inner;
+        let Self { inner, rng } = self;
         let m = inner.n_modes();
-        let mut rng = self.rng.clone();
-        let rows = py
-            .detach(|| rust_sample_gbs_threshold(inner, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = rust_sample_gbs_threshold(inner, shots, rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
+            })
             .map_err(to_py_err)?;
-        self.rng = rng;
-        let mut flat = Vec::with_capacity(shots * m);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, m])
     }
 
@@ -1129,13 +1190,16 @@ impl PyGaussianState {
 #[pyfunction]
 #[pyo3(signature = (matrix, r#loop=false))]
 fn hafnian(py: Python<'_>, matrix: Matrix2C<'_>, r#loop: bool) -> PyResult<C64> {
-    let (a, n) = matrix.to_square_vec()?;
+    let (a, n) = matrix.as_square_slice()?;
+    let a: &[C64] = &a;
     if r#loop {
-        let diag: Vec<C64> = (0..n).map(|i| a[i * n + i]).collect();
-        py.detach(|| rust_loop_hafnian(&a, &diag, n))
-            .map_err(to_py_err)
+        py.detach(|| {
+            let diag: Vec<C64> = (0..n).map(|i| a[i * n + i]).collect();
+            rust_loop_hafnian(a, &diag, n)
+        })
+        .map_err(to_py_err)
     } else {
-        py.detach(|| rust_hafnian(&a, n)).map_err(to_py_err)
+        py.detach(|| rust_hafnian(a, n)).map_err(to_py_err)
     }
 }
 
@@ -1143,13 +1207,14 @@ fn hafnian(py: Python<'_>, matrix: Matrix2C<'_>, r#loop: bool) -> PyResult<C64> 
 #[pyfunction]
 #[pyo3(signature = (matrix, diag=None))]
 fn loop_hafnian(py: Python<'_>, matrix: Matrix2C<'_>, diag: Option<Vec1C<'_>>) -> PyResult<C64> {
-    let (a, n) = matrix.to_square_vec()?;
-    let d = match diag {
-        Some(v) => v.to_vec(),
-        None => (0..n).map(|i| a[i * n + i]).collect(),
+    let (a, n) = matrix.as_square_slice()?;
+    let a: &[C64] = &a;
+    let d: Cow<'_, [C64]> = match diag.as_ref() {
+        Some(v) => v.as_slice(),
+        None => Cow::Owned((0..n).map(|i| a[i * n + i]).collect()),
     };
-    py.detach(|| rust_loop_hafnian(&a, &d, n))
-        .map_err(to_py_err)
+    let d: &[C64] = &d;
+    py.detach(|| rust_loop_hafnian(a, d, n)).map_err(to_py_err)
 }
 
 /// Hafnian (or loop hafnian) of a symmetric matrix with repeated rows/columns.
@@ -1162,22 +1227,24 @@ fn hafnian_repeated(
     r#loop: bool,
     diag: Option<Vec1C<'_>>,
 ) -> PyResult<C64> {
-    let (a, m) = matrix.to_square_vec()?;
+    let (a, m) = matrix.as_square_slice()?;
     if repeats.len() != m {
         return Err(PyValueError::new_err(format!(
             "matrix is {m}×{m}, got {} repeat counts",
             repeats.len()
         )));
     }
+    let a: &[C64] = &a;
     if r#loop || diag.is_some() {
-        let d = match diag {
-            Some(v) => v.to_vec(),
-            None => (0..m).map(|i| a[i * m + i]).collect(),
+        let d: Cow<'_, [C64]> = match diag.as_ref() {
+            Some(v) => v.as_slice(),
+            None => Cow::Owned((0..m).map(|i| a[i * m + i]).collect()),
         };
-        py.detach(|| rust_loop_hafnian_repeated(&a, &d, &repeats))
+        let d: &[C64] = &d;
+        py.detach(|| rust_loop_hafnian_repeated(a, d, &repeats))
             .map_err(to_py_err)
     } else {
-        py.detach(|| rust_hafnian_repeated(&a, &repeats))
+        py.detach(|| rust_hafnian_repeated(a, &repeats))
             .map_err(to_py_err)
     }
 }
@@ -1198,7 +1265,7 @@ fn loop_hafnian_batch<'py>(
     cutoff: usize,
     diag: Option<Vec1C<'_>>,
 ) -> PyResult<Bound<'py, PyArray1<C64>>> {
-    let (a, m) = matrix.to_square_vec()?;
+    let (a, m) = matrix.as_square_slice()?;
     if m == 0 {
         return Err(PyValueError::new_err(
             "loop_hafnian_batch requires at least a 1×1 matrix, got 0×0",
@@ -1211,12 +1278,14 @@ fn loop_hafnian_batch<'py>(
             fixed_repeats.len()
         )));
     }
-    let d = match diag {
-        Some(v) => v.to_vec(),
-        None => (0..m).map(|i| a[i * m + i]).collect(),
+    let a: &[C64] = &a;
+    let d: Cow<'_, [C64]> = match diag.as_ref() {
+        Some(v) => v.as_slice(),
+        None => Cow::Owned((0..m).map(|i| a[i * m + i]).collect()),
     };
+    let d: &[C64] = &d;
     let out = py
-        .detach(|| rust_loop_hafnian_batch(&a, &d, &fixed_repeats, cutoff))
+        .detach(|| rust_loop_hafnian_batch(a, d, &fixed_repeats, cutoff))
         .map_err(to_py_err)?;
     Ok(PyArray1::from_vec(py, out))
 }
@@ -1224,13 +1293,14 @@ fn loop_hafnian_batch<'py>(
 /// Torontonian of a `2m × 2m` matrix `O` in `xxpp` ordering.
 #[pyfunction]
 fn torontonian(py: Python<'_>, matrix: Matrix2C<'_>) -> PyResult<C64> {
-    let (a, dim) = matrix.to_square_vec()?;
+    let (a, dim) = matrix.as_square_slice()?;
     if dim % 2 != 0 {
         return Err(PyValueError::new_err(format!(
             "torontonian expects an even-sized 2m×2m matrix, got {dim}×{dim}"
         )));
     }
-    py.detach(|| rust_torontonian(&a, dim / 2))
+    let a: &[C64] = &a;
+    py.detach(|| rust_torontonian(a, dim / 2))
         .map_err(to_py_err)
 }
 
@@ -1299,9 +1369,12 @@ impl PyFixedNFockState {
     /// Construct the single Fock basis state `|pattern[0], …, pattern[m−1]⟩`.
     #[staticmethod]
     #[pyo3(signature = (pattern, seed=None))]
-    fn from_fock(pattern: Vec<usize>, seed: Option<u64>) -> PyResult<Self> {
+    fn from_fock(py: Python<'_>, pattern: Vec<usize>, seed: Option<u64>) -> PyResult<Self> {
+        let inner = py
+            .detach(|| FixedNFockState::from_fock(&pattern))
+            .map_err(to_py_err)?;
         Ok(PyFixedNFockState {
-            inner: FixedNFockState::from_fock(&pattern).map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -1316,15 +1389,16 @@ impl PyFixedNFockState {
         unitary: Matrix2C<'_>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
-        let (u, m) = unitary.to_square_vec()?;
+        let (u, m) = unitary.as_square_slice()?;
         if m != input.len() {
             return Err(PyValueError::new_err(format!(
                 "input has {} modes, got a {m}×{m} unitary",
                 input.len()
             )));
         }
+        let u: &[C64] = &u;
         let inner = py
-            .detach(|| FixedNFockState::from_passive_unitary(&input, &u))
+            .detach(|| FixedNFockState::from_passive_unitary(&input, u))
             .map_err(to_py_err)?;
         Ok(PyFixedNFockState {
             inner,
@@ -1382,13 +1456,12 @@ impl PyFixedNFockState {
         let circ = &circuit.inner;
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| FixedNFockState::sample(circ, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = FixedNFockState::sample(circ, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -1411,12 +1484,13 @@ impl PyFixedNFockState {
         PyArray1::from_slice(py, self.inner.amplitudes())
     }
 
-    fn basis(&self) -> Vec<Vec<usize>> {
-        self.inner.basis()
+    fn basis(&self, py: Python<'_>) -> Vec<Vec<usize>> {
+        py.detach(|| self.inner.basis())
     }
 
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.probabilities())
+        let probs = py.detach(|| self.inner.probabilities());
+        PyArray1::from_vec(py, probs)
     }
 
     fn amplitude(&self, pattern: Vec<usize>) -> PyResult<C64> {
@@ -1427,72 +1501,89 @@ impl PyFixedNFockState {
         self.inner.probability(&pattern).map_err(to_py_err)
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        kappa: f64,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.kerr(kappa, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cross_kerr(
-        mut slf: PyRefMut<'_, Self>,
+    fn cross_kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         kappa: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cross_kerr(kappa, a, b))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn measure_photons(&mut self, mode: usize) -> PyResult<usize> {
-        self.inner
-            .measure_photons(mode, &mut self.rng)
+    fn measure_photons(&mut self, py: Python<'_>, mode: usize) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_photons(mode, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_threshold(&mut self, mode: usize) -> PyResult<bool> {
-        self.inner
-            .measure_threshold(mode, &mut self.rng)
+    fn measure_threshold(&mut self, py: Python<'_>, mode: usize) -> PyResult<bool> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_threshold(mode, rng))
             .map_err(to_py_err)
     }
 
@@ -1517,9 +1608,12 @@ pub(crate) struct PyFockState {
 impl PyFockState {
     #[new]
     #[pyo3(signature = (n_modes, cutoff, seed=None))]
-    fn new(n_modes: usize, cutoff: usize, seed: Option<u64>) -> PyResult<Self> {
+    fn new(py: Python<'_>, n_modes: usize, cutoff: usize, seed: Option<u64>) -> PyResult<Self> {
+        let inner = py
+            .detach(|| FockState::vacuum(n_modes, cutoff))
+            .map_err(to_py_err)?;
         Ok(PyFockState {
-            inner: FockState::vacuum(n_modes, cutoff).map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -1570,13 +1664,12 @@ impl PyFockState {
         let circ = &circuit.inner;
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| FockState::sample(circ, cutoff, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = FockState::sample(circ, cutoff, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -1595,7 +1688,8 @@ impl PyFockState {
     }
 
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.probabilities())
+        let probs = py.detach(|| self.inner.probabilities());
+        PyArray1::from_vec(py, probs)
     }
 
     fn amplitude(&self, pattern: Vec<usize>) -> PyResult<C64> {
@@ -1606,179 +1700,222 @@ impl PyFockState {
         self.inner.probability(&pattern).map_err(to_py_err)
     }
 
-    fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.norm_sqr())
     }
 
-    fn truncation_error(&self) -> f64 {
-        self.inner.truncation_error()
+    fn truncation_error(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.truncation_error())
     }
 
-    fn boundary_weight(&self) -> f64 {
-        self.inner.boundary_weight()
+    fn boundary_weight(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.boundary_weight())
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn mean_x(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_x(mode).map_err(to_py_err)
+    fn mean_x(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_x(mode)).map_err(to_py_err)
     }
 
-    fn mean_p(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_p(mode).map_err(to_py_err)
+    fn mean_p(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_p(mode)).map_err(to_py_err)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn displace(
-        mut slf: PyRefMut<'_, Self>,
+    fn displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.displace(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.squeeze(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn quadratic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn quadratic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.quadratic_phase(s, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cubic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn cubic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         gamma: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cubic_phase(gamma, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cubic_phase(gamma, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        kappa: f64,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.kerr(kappa, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn two_mode_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn two_mode_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.two_mode_squeeze(r, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx(s, a, b).map_err(to_py_err)?;
+    fn cx<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz(s, a, b).map_err(to_py_err)?;
+    fn cz<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cross_kerr(
-        mut slf: PyRefMut<'_, Self>,
+    fn cross_kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         kappa: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cross_kerr(kappa, a, b))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     /// Apply one stochastic quantum-trajectory jump of `channel` on `mode`.
-    fn apply_channel(
-        mut slf: PyRefMut<'_, Self>,
+    fn apply_channel<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         channel: PyCvChannel,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        let mut rng = slf.rng.clone();
-        slf.inner
-            .apply_channel(&channel.inner, mode, &mut rng)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let Self { inner, rng } = &mut *slf;
+        py.detach(|| inner.apply_channel(&channel.inner, mode, rng))
             .map_err(to_py_err)?;
-        slf.rng = rng;
         Ok(slf)
     }
 
-    fn measure_photons(&mut self, mode: usize) -> PyResult<usize> {
-        self.inner
-            .measure_photons(mode, &mut self.rng)
+    fn measure_photons(&mut self, py: Python<'_>, mode: usize) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_photons(mode, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_threshold(&mut self, mode: usize) -> PyResult<bool> {
-        self.inner
-            .measure_threshold(mode, &mut self.rng)
+    fn measure_threshold(&mut self, py: Python<'_>, mode: usize) -> PyResult<bool> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_threshold(mode, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_homodyne(&mut self, phi: f64, mode: usize) -> PyResult<f64> {
-        self.inner
-            .measure_homodyne(mode, phi, &mut self.rng)
+    fn measure_homodyne(&mut self, py: Python<'_>, phi: f64, mode: usize) -> PyResult<f64> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_homodyne(mode, phi, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_heterodyne(&mut self, mode: usize) -> PyResult<(f64, f64)> {
-        self.inner
-            .measure_heterodyne(mode, &mut self.rng)
+    fn measure_heterodyne(&mut self, py: Python<'_>, mode: usize) -> PyResult<(f64, f64)> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_heterodyne(mode, rng))
             .map_err(to_py_err)
     }
 
@@ -1800,17 +1937,18 @@ pub(crate) struct PyFockDensityMatrix {
 #[pymethods]
 impl PyFockDensityMatrix {
     #[new]
-    fn new(n_modes: usize, cutoff: usize) -> PyResult<Self> {
-        Ok(PyFockDensityMatrix {
-            inner: FockDensityMatrix::vacuum(n_modes, cutoff).map_err(to_py_err)?,
-        })
+    fn new(py: Python<'_>, n_modes: usize, cutoff: usize) -> PyResult<Self> {
+        let inner = py
+            .detach(|| FockDensityMatrix::vacuum(n_modes, cutoff))
+            .map_err(to_py_err)?;
+        Ok(PyFockDensityMatrix { inner })
     }
 
     #[staticmethod]
-    fn from_state(state: PyRef<'_, PyFockState>) -> Self {
-        PyFockDensityMatrix {
-            inner: FockDensityMatrix::from_state(&state.inner),
-        }
+    fn from_state(py: Python<'_>, state: PyRef<'_, PyFockState>) -> Self {
+        let s = &state.inner;
+        let inner = py.detach(|| FockDensityMatrix::from_state(s));
+        PyFockDensityMatrix { inner }
     }
 
     #[staticmethod]
@@ -1846,45 +1984,48 @@ impl PyFockDensityMatrix {
         PyArray1::from_slice(py, self.inner.matrix()).reshape([dim, dim])
     }
 
-    fn trace(&self) -> f64 {
-        self.inner.trace()
+    fn trace(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.trace())
     }
 
-    fn truncation_error(&self) -> f64 {
-        self.inner.truncation_error()
+    fn truncation_error(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.truncation_error())
     }
 
-    fn purity(&self) -> f64 {
-        self.inner.purity()
+    fn purity(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.purity())
     }
 
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.probabilities())
+        let probs = py.detach(|| self.inner.probabilities());
+        PyArray1::from_vec(py, probs)
     }
 
     fn probability(&self, pattern: Vec<usize>) -> PyResult<f64> {
         self.inner.probability(&pattern).map_err(to_py_err)
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn mean_x(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_x(mode).map_err(to_py_err)
+    fn mean_x(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_x(mode)).map_err(to_py_err)
     }
 
-    fn mean_p(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_p(mode).map_err(to_py_err)
+    fn mean_p(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_p(mode)).map_err(to_py_err)
     }
 
-    fn apply_channel(
-        mut slf: PyRefMut<'_, Self>,
+    fn apply_channel<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         channel: PyCvChannel,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .apply_channel(&channel.inner, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_channel(&channel.inner, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
@@ -1925,13 +2066,12 @@ impl PyWindowSampler {
         let circ = &circuit.inner;
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| WindowSampler::sample(circ, cutoff, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = WindowSampler::sample(circ, cutoff, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 }
@@ -1939,8 +2079,9 @@ impl PyWindowSampler {
 /// Exact permanent of a square matrix via Glynn's Gray-code formula.
 #[pyfunction]
 fn permanent(py: Python<'_>, matrix: Matrix2C<'_>) -> PyResult<C64> {
-    let (a, n) = matrix.to_square_vec()?;
-    py.detach(|| rust_permanent(&a, n)).map_err(to_py_err)
+    let (a, n) = matrix.as_square_slice()?;
+    let a: &[C64] = &a;
+    py.detach(|| rust_permanent(a, n)).map_err(to_py_err)
 }
 
 /// Reusable boson sampler that validates and preprocesses an `m × m` unitary
@@ -1955,8 +2096,9 @@ pub(crate) struct PyBosonSampler {
 impl PyBosonSampler {
     #[new]
     fn new(py: Python<'_>, unitary: Matrix2C<'_>) -> PyResult<Self> {
-        let (u, m) = unitary.to_square_vec()?;
-        let inner = py.detach(|| BosonSampler::new(&u, m)).map_err(to_py_err)?;
+        let (u, m) = unitary.as_square_slice()?;
+        let u: &[C64] = &u;
+        let inner = py.detach(|| BosonSampler::new(u, m)).map_err(to_py_err)?;
         Ok(PyBosonSampler { inner })
     }
 
@@ -1997,16 +2139,14 @@ impl PyBosonSampler {
             min_photons,
         };
         let mut rng = rng_from_seed(seed);
-        let rows = py
+        let flat = py
             .detach(|| {
-                self.inner
-                    .sample_with_options(&input, shots, &opts, &mut rng)
+                let rows = self
+                    .inner
+                    .sample_with_options(&input, shots, &opts, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
             })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * m);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, m])
     }
 
@@ -2040,7 +2180,7 @@ fn boson_sample<'py>(
     distinguishable: bool,
     min_photons: Option<usize>,
 ) -> PyResult<Bound<'py, PyArray2<usize>>> {
-    let (u, m) = unitary.to_square_vec()?;
+    let (u, m) = unitary.as_square_slice()?;
     if m != input.len() {
         return Err(PyValueError::new_err(format!(
             "input has {} modes, got a {m}×{m} unitary",
@@ -2054,16 +2194,14 @@ fn boson_sample<'py>(
         min_photons,
     };
     let mut rng = rng_from_seed(seed);
-    let rows = py
+    let u: &[C64] = &u;
+    let flat = py
         .detach(|| {
-            let sampler = BosonSampler::new(&u, m)?;
-            sampler.sample_with_options(&input, shots, &opts, &mut rng)
+            let sampler = BosonSampler::new(u, m)?;
+            let rows = sampler.sample_with_options(&input, shots, &opts, &mut rng)?;
+            Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
         })
         .map_err(to_py_err)?;
-    let mut flat = Vec::with_capacity(shots * m);
-    for row in rows {
-        flat.extend_from_slice(&row);
-    }
     PyArray1::from_vec(py, flat).reshape([shots, m])
 }
 
@@ -2080,13 +2218,12 @@ fn sample_gbs_pnr<'py>(
     let inner = &state.inner;
     let m = inner.n_modes();
     let mut rng = rng_from_seed(seed);
-    let rows = py
-        .detach(|| rust_sample_gbs_pnr(inner, max_photons, shots, &mut rng))
+    let flat = py
+        .detach(|| {
+            let rows = rust_sample_gbs_pnr(inner, max_photons, shots, &mut rng)?;
+            Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
+        })
         .map_err(to_py_err)?;
-    let mut flat = Vec::with_capacity(shots * m);
-    for row in rows {
-        flat.extend_from_slice(&row);
-    }
     PyArray1::from_vec(py, flat).reshape([shots, m])
 }
 
@@ -2102,13 +2239,12 @@ fn sample_gbs_threshold<'py>(
     let inner = &state.inner;
     let m = inner.n_modes();
     let mut rng = rng_from_seed(seed);
-    let rows = py
-        .detach(|| rust_sample_gbs_threshold(inner, shots, &mut rng))
+    let flat = py
+        .detach(|| {
+            let rows = rust_sample_gbs_threshold(inner, shots, &mut rng)?;
+            Ok::<_, ketrs::Error>(flatten_rows(rows, shots, m))
+        })
         .map_err(to_py_err)?;
-    let mut flat = Vec::with_capacity(shots * m);
-    for row in rows {
-        flat.extend_from_slice(&row);
-    }
     PyArray1::from_vec(py, flat).reshape([shots, m])
 }
 
@@ -2254,13 +2390,12 @@ fn pseudo_pnr<'py>(
     let (in_rows, cols) = extract_photon_samples(samples)?;
     let n_shots = in_rows.len();
     let mut rng = rng_from_seed(seed);
-    let rows = py
-        .detach(|| rust_pseudo_pnr(&in_rows, n_detectors, efficiency, &mut rng))
+    let flat = py
+        .detach(|| {
+            let rows = rust_pseudo_pnr(&in_rows, n_detectors, efficiency, &mut rng)?;
+            Ok::<_, ketrs::Error>(flatten_rows(rows, n_shots, cols))
+        })
         .map_err(to_py_err)?;
-    let mut flat = Vec::with_capacity(n_shots * cols);
-    for row in rows {
-        flat.extend_from_slice(&row);
-    }
     PyArray1::from_vec(py, flat).reshape([n_shots, cols])
 }
 
@@ -2360,7 +2495,9 @@ fn time_bin_unitary<'py>(
         input_state: None,
         measure: TbiMeasure::None,
     };
-    let mat = rust_time_bin_unitary(n_modes, &loop_lengths, &thetas, &opts).map_err(to_py_err)?;
+    let mat = py
+        .detach(|| rust_time_bin_unitary(n_modes, &loop_lengths, &thetas, &opts))
+        .map_err(to_py_err)?;
     PyArray1::from_vec(py, mat).reshape([n_modes, n_modes])
 }
 
@@ -2465,13 +2602,12 @@ impl PyGaussianMixture {
         let n_res = circ.n_results();
         let opts = make_mixture_options(prune_tol, merge_tol, fock_step);
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| GaussianMixture::sample(circ, opts, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = GaussianMixture::sample(circ, opts, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -2491,147 +2627,195 @@ impl PyGaussianMixture {
     }
 
     /// Evaluate the Wigner function `W(x, p)`.
-    fn wigner(&self, x: Vec<f64>, p: Vec<f64>) -> PyResult<f64> {
-        self.inner.wigner(&x, &p).map_err(to_py_err)
+    fn wigner(&self, py: Python<'_>, x: Vec<f64>, p: Vec<f64>) -> PyResult<f64> {
+        py.detach(|| self.inner.wigner(&x, &p)).map_err(to_py_err)
     }
 
     /// Marginal homodyne probability density `p(q)` of `x̂_mode cos φ + p̂_mode sin φ`.
-    fn homodyne_pdf(&self, phi: f64, q: f64, mode: usize) -> PyResult<f64> {
-        self.inner.homodyne_pdf(mode, phi, q).map_err(to_py_err)
+    fn homodyne_pdf(&self, py: Python<'_>, phi: f64, q: f64, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.homodyne_pdf(mode, phi, q))
+            .map_err(to_py_err)
     }
 
-    fn mean_x(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_x(mode).map_err(to_py_err)
+    fn mean_x(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_x(mode)).map_err(to_py_err)
     }
 
-    fn mean_p(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_p(mode).map_err(to_py_err)
+    fn mean_p(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_p(mode)).map_err(to_py_err)
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn displace(
-        mut slf: PyRefMut<'_, Self>,
+    fn displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.displace(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.squeeze(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn quadratic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn quadratic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.quadratic_phase(s, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn two_mode_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn two_mode_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.two_mode_squeeze(r, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx(s, a, b).map_err(to_py_err)?;
+    fn cx<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz(s, a, b).map_err(to_py_err)?;
+    fn cz<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    fn apply_channel(
-        mut slf: PyRefMut<'_, Self>,
-        channel: PyCvChannel,
-        mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .apply_channel(&channel.inner, mode)
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn measure_homodyne(&mut self, phi: f64, mode: usize) -> PyResult<f64> {
-        let Self { inner, rng } = self;
-        inner.measure_homodyne(mode, phi, rng).map_err(to_py_err)
+    fn apply_channel<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        channel: PyCvChannel,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_channel(&channel.inner, mode))
+            .map_err(to_py_err)?;
+        Ok(slf)
     }
 
-    fn postselect_homodyne(&mut self, phi: f64, outcome: f64, mode: usize) -> PyResult<f64> {
-        self.inner
-            .postselect_homodyne(mode, phi, outcome)
+    fn measure_homodyne(&mut self, py: Python<'_>, phi: f64, mode: usize) -> PyResult<f64> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_homodyne(mode, phi, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_heterodyne(&mut self, mode: usize) -> PyResult<(f64, f64)> {
-        let Self { inner, rng } = self;
-        inner.measure_heterodyne(mode, rng).map_err(to_py_err)
+    fn postselect_homodyne(
+        &mut self,
+        py: Python<'_>,
+        phi: f64,
+        outcome: f64,
+        mode: usize,
+    ) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.postselect_homodyne(mode, phi, outcome))
+            .map_err(to_py_err)
     }
 
-    fn postselect_heterodyne(&mut self, re: f64, im: f64, mode: usize) -> PyResult<f64> {
-        self.inner
-            .postselect_heterodyne(mode, re, im)
+    fn measure_heterodyne(&mut self, py: Python<'_>, mode: usize) -> PyResult<(f64, f64)> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_heterodyne(mode, rng))
+            .map_err(to_py_err)
+    }
+
+    fn postselect_heterodyne(
+        &mut self,
+        py: Python<'_>,
+        re: f64,
+        im: f64,
+        mode: usize,
+    ) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.postselect_heterodyne(mode, re, im))
             .map_err(to_py_err)
     }
 
@@ -2741,13 +2925,12 @@ impl PyBosonicMps {
             cutoff_tol,
         };
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| BosonicMps::sample(circ, cutoff, opts, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = BosonicMps::sample(circ, cutoff, opts, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -2771,166 +2954,218 @@ impl PyBosonicMps {
         self.inner.max_bond_dim()
     }
 
-    fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.norm_sqr())
     }
 
     fn truncation_error(&self) -> f64 {
         self.inner.truncation_error()
     }
 
-    fn amplitude(&self, pattern: Vec<usize>) -> PyResult<C64> {
-        self.inner.amplitude(&pattern).map_err(to_py_err)
+    fn amplitude(&self, py: Python<'_>, pattern: Vec<usize>) -> PyResult<C64> {
+        py.detach(|| self.inner.amplitude(&pattern))
+            .map_err(to_py_err)
     }
 
-    fn probability(&self, pattern: Vec<usize>) -> PyResult<f64> {
-        self.inner.probability(&pattern).map_err(to_py_err)
+    fn probability(&self, py: Python<'_>, pattern: Vec<usize>) -> PyResult<f64> {
+        py.detach(|| self.inner.probability(&pattern))
+            .map_err(to_py_err)
     }
 
-    fn mean_photons(&mut self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&mut self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.mean_photons(mode)).map_err(to_py_err)
     }
 
-    fn mean_x(&mut self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_x(mode).map_err(to_py_err)
+    fn mean_x(&mut self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.mean_x(mode)).map_err(to_py_err)
     }
 
-    fn mean_p(&mut self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_p(mode).map_err(to_py_err)
+    fn mean_p(&mut self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.mean_p(mode)).map_err(to_py_err)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn displace(
-        mut slf: PyRefMut<'_, Self>,
+    fn displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.displace(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.squeeze(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn quadratic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn quadratic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.quadratic_phase(s, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cubic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn cubic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         gamma: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cubic_phase(gamma, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cubic_phase(gamma, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        kappa: f64,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.kerr(kappa, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn two_mode_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn two_mode_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.two_mode_squeeze(r, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx(s, a, b).map_err(to_py_err)?;
+    fn cx<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz(s, a, b).map_err(to_py_err)?;
+    fn cz<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cross_kerr(
-        mut slf: PyRefMut<'_, Self>,
+    fn cross_kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         kappa: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cross_kerr(kappa, a, b))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn measure_photons(&mut self, mode: usize) -> PyResult<usize> {
+    fn measure_photons(&mut self, py: Python<'_>, mode: usize) -> PyResult<usize> {
         let Self { inner, rng } = self;
-        inner.measure_photons(mode, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_photons(mode, rng))
+            .map_err(to_py_err)
     }
 
-    fn measure_threshold(&mut self, mode: usize) -> PyResult<bool> {
+    fn measure_threshold(&mut self, py: Python<'_>, mode: usize) -> PyResult<bool> {
         let Self { inner, rng } = self;
-        inner.measure_threshold(mode, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_threshold(mode, rng))
+            .map_err(to_py_err)
     }
 
-    fn measure_homodyne(&mut self, phi: f64, mode: usize) -> PyResult<f64> {
+    fn measure_homodyne(&mut self, py: Python<'_>, phi: f64, mode: usize) -> PyResult<f64> {
         let Self { inner, rng } = self;
-        inner.measure_homodyne(mode, phi, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_homodyne(mode, phi, rng))
+            .map_err(to_py_err)
     }
 
-    fn measure_heterodyne(&mut self, mode: usize) -> PyResult<(f64, f64)> {
+    fn measure_heterodyne(&mut self, py: Python<'_>, mode: usize) -> PyResult<(f64, f64)> {
         let Self { inner, rng } = self;
-        inner.measure_heterodyne(mode, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_heterodyne(mode, rng))
+            .map_err(to_py_err)
     }
 
     fn __repr__(&self) -> String {
@@ -3029,11 +3264,12 @@ pub(crate) struct PyGpuFockState {
 impl PyGpuFockState {
     /// Vacuum state `|0…0⟩` on `n_modes` modes with Fock cutoff `cutoff` in GPU VRAM.
     #[new]
-    fn new(n_modes: usize, cutoff: usize) -> PyResult<Self> {
-        let ctx = super::gpu::context()?;
-        Ok(PyGpuFockState {
-            inner: GpuFockState::vacuum(&ctx, n_modes, cutoff).map_err(to_py_err)?,
-        })
+    fn new(py: Python<'_>, n_modes: usize, cutoff: usize) -> PyResult<Self> {
+        let ctx = py.detach(super::gpu::context)?;
+        let inner = py
+            .detach(|| GpuFockState::vacuum(&ctx, n_modes, cutoff))
+            .map_err(to_py_err)?;
+        Ok(PyGpuFockState { inner })
     }
 
     /// Run a bound, measurement-free `ModeCircuit` completely on the GPU in one batch.
@@ -3043,7 +3279,7 @@ impl PyGpuFockState {
         circuit: PyRef<'_, PyModeCircuit>,
         cutoff: usize,
     ) -> PyResult<Self> {
-        let ctx = super::gpu::context()?;
+        let ctx = py.detach(super::gpu::context)?;
         let circ = &circuit.inner;
         let inner = py
             .detach(|| GpuFockState::from_circuit(&ctx, circ, cutoff))
@@ -3062,138 +3298,185 @@ impl PyGpuFockState {
     }
 
     fn amplitudes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<C64>>> {
-        let v = self.inner.amplitudes().map_err(to_py_err)?;
+        let v = py.detach(|| self.inner.amplitudes()).map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, v))
     }
 
     fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let v = self.inner.probabilities().map_err(to_py_err)?;
+        let v = py
+            .detach(|| self.inner.probabilities())
+            .map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, v))
     }
 
-    fn norm_sqr(&self) -> PyResult<f64> {
-        self.inner.norm_sqr().map_err(to_py_err)
+    fn norm_sqr(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| self.inner.norm_sqr()).map_err(to_py_err)
     }
 
-    fn truncation_error(&self) -> PyResult<f64> {
-        self.inner.truncation_error().map_err(to_py_err)
+    fn truncation_error(&self, py: Python<'_>) -> PyResult<f64> {
+        py.detach(|| self.inner.truncation_error())
+            .map_err(to_py_err)
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn displace(
-        mut slf: PyRefMut<'_, Self>,
+    fn displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.displace(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.squeeze(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn quadratic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn quadratic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.quadratic_phase(s, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cubic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn cubic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         gamma: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cubic_phase(gamma, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cubic_phase(gamma, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        kappa: f64,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.kerr(kappa, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn two_mode_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn two_mode_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.two_mode_squeeze(r, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx(s, a, b).map_err(to_py_err)?;
+    fn cx<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz(mut slf: PyRefMut<'_, Self>, s: f64, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz(s, a, b).map_err(to_py_err)?;
+    fn cz<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        s: f64,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cross_kerr(
-        mut slf: PyRefMut<'_, Self>,
+    fn cross_kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         kappa: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cross_kerr(kappa, a, b))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
@@ -3210,9 +3493,10 @@ impl PyGpuFockState {
 #[cfg(feature = "gpu")]
 #[pyfunction]
 fn permanent_gpu(py: Python<'_>, matrix: Matrix2C<'_>) -> PyResult<C64> {
-    let ctx = super::gpu::context()?;
-    let (a, n) = matrix.to_square_vec()?;
-    py.detach(|| rust_permanent_gpu(&ctx, &a, n))
+    let ctx = py.detach(super::gpu::context)?;
+    let (a, n) = matrix.as_square_slice()?;
+    let a: &[C64] = &a;
+    py.detach(|| rust_permanent_gpu(&ctx, a, n))
         .map_err(to_py_err)
 }
 
@@ -3612,9 +3896,18 @@ pub(crate) struct PyHybridState {
 impl PyHybridState {
     #[new]
     #[pyo3(signature = (n_qubits, n_modes, cutoff, seed=None))]
-    fn new(n_qubits: usize, n_modes: usize, cutoff: usize, seed: Option<u64>) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        n_qubits: usize,
+        n_modes: usize,
+        cutoff: usize,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
+        let inner = py
+            .detach(|| HybridState::new(n_qubits, n_modes, cutoff))
+            .map_err(to_py_err)?;
         Ok(PyHybridState {
-            inner: HybridState::new(n_qubits, n_modes, cutoff).map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
@@ -3668,13 +3961,12 @@ impl PyHybridState {
         let circ = &circuit.inner;
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
-        let rows = py
-            .detach(|| HybridState::sample(circ, cutoff, shots, &mut rng))
+        let flat = py
+            .detach(|| {
+                let rows = HybridState::sample(circ, cutoff, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
             .map_err(to_py_err)?;
-        let mut flat = Vec::with_capacity(shots * n_res);
-        for row in rows {
-            flat.extend_from_slice(&row);
-        }
         PyArray1::from_vec(py, flat).reshape([shots, n_res])
     }
 
@@ -3698,7 +3990,8 @@ impl PyHybridState {
     }
 
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.inner.probabilities())
+        let probs = py.detach(|| self.inner.probabilities());
+        PyArray1::from_vec(py, probs)
     }
 
     fn amplitude(&self, qubit_bits: usize, pattern: Vec<usize>) -> PyResult<C64> {
@@ -3713,368 +4006,495 @@ impl PyHybridState {
             .map_err(to_py_err)
     }
 
-    fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.norm_sqr())
     }
 
-    fn truncation_error(&self) -> f64 {
-        self.inner.truncation_error()
+    fn truncation_error(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.truncation_error())
     }
 
-    fn qubit_prob_one(&self, qubit: usize) -> PyResult<f64> {
-        self.inner.qubit_prob_one(qubit).map_err(to_py_err)
+    fn qubit_prob_one(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.qubit_prob_one(qubit))
+            .map_err(to_py_err)
     }
 
-    fn qubit_z(&self, qubit: usize) -> PyResult<f64> {
-        self.inner.qubit_z(qubit).map_err(to_py_err)
+    fn qubit_z(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.qubit_z(qubit)).map_err(to_py_err)
     }
 
-    fn qubit_x(&self, qubit: usize) -> PyResult<f64> {
-        self.inner.qubit_x(qubit).map_err(to_py_err)
+    fn qubit_x(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.qubit_x(qubit)).map_err(to_py_err)
     }
 
-    fn qubit_y(&self, qubit: usize) -> PyResult<f64> {
-        self.inner.qubit_y(qubit).map_err(to_py_err)
+    fn qubit_y(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.qubit_y(qubit)).map_err(to_py_err)
     }
 
-    fn mean_photons(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_photons(mode).map_err(to_py_err)
+    fn mean_photons(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_photons(mode))
+            .map_err(to_py_err)
     }
 
-    fn mean_x(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_x(mode).map_err(to_py_err)
+    fn mean_x(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_x(mode)).map_err(to_py_err)
     }
 
-    fn mean_p(&self, mode: usize) -> PyResult<f64> {
-        self.inner.mean_p(mode).map_err(to_py_err)
+    fn mean_p(&self, py: Python<'_>, mode: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.mean_p(mode)).map_err(to_py_err)
     }
 
-    fn h(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.h(qubit).map_err(to_py_err)?;
+    fn h<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.h(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn x(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.x(qubit).map_err(to_py_err)?;
+    fn x<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.x(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn y(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.y(qubit).map_err(to_py_err)?;
+    fn y<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.y(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn z(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.z(qubit).map_err(to_py_err)?;
+    fn z<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.z(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn s(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.s(qubit).map_err(to_py_err)?;
+    fn s<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.s(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn sdg(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.sdg(qubit).map_err(to_py_err)?;
+    fn sdg<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.sdg(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn t(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.t(qubit).map_err(to_py_err)?;
+    fn t<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.t(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn tdg(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.tdg(qubit).map_err(to_py_err)?;
+    fn tdg<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.tdg(qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn p(mut slf: PyRefMut<'_, Self>, lam: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.p(lam, qubit).map_err(to_py_err)?;
+    fn p<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        lam: f64,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.p(lam, qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn rx(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rx(theta, qubit).map_err(to_py_err)?;
+    fn rx<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        theta: f64,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rx(theta, qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn ry(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.ry(theta, qubit).map_err(to_py_err)?;
+    fn ry<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        theta: f64,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.ry(theta, qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn rz(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rz(theta, qubit).map_err(to_py_err)?;
+    fn rz<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        theta: f64,
+        qubit: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rz(theta, qubit)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx_qubit(
-        mut slf: PyRefMut<'_, Self>,
+    fn cx_qubit<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         control: usize,
         target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx_qubit(control, target).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx_qubit(control, target))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz_qubit(mut slf: PyRefMut<'_, Self>, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz_qubit(a, b).map_err(to_py_err)?;
+    fn cz_qubit<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz_qubit(a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn swap_qubit(mut slf: PyRefMut<'_, Self>, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.swap_qubit(a, b).map_err(to_py_err)?;
+    fn swap_qubit<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.swap_qubit(a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.rotation(phi, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn displace(
-        mut slf: PyRefMut<'_, Self>,
+    fn displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.displace(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.squeeze(r, phi, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn quadratic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn quadratic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.quadratic_phase(s, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cubic_phase(
-        mut slf: PyRefMut<'_, Self>,
+    fn cubic_phase<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         gamma: f64,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cubic_phase(gamma, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cubic_phase(gamma, mode))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        kappa: f64,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.kerr(kappa, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn snap(
-        mut slf: PyRefMut<'_, Self>,
+    fn snap<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phases: Vec<f64>,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.snap(&phases, mode).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.snap(&phases, mode)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .beam_splitter(theta, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.beam_splitter(theta, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn two_mode_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn two_mode_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.two_mode_squeeze(r, phi, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cx_mode(
-        mut slf: PyRefMut<'_, Self>,
+    fn cx_mode<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx_mode(s, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cx_mode(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cz_mode(
-        mut slf: PyRefMut<'_, Self>,
+    fn cz_mode<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         s: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz_mode(s, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cz_mode(s, a, b)).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn cross_kerr(
-        mut slf: PyRefMut<'_, Self>,
+    fn cross_kerr<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         kappa: f64,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.cross_kerr(kappa, a, b))
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn passive<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         modes: Vec<usize>,
         matrix: Matrix2C<'_>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (mat, k) = matrix.to_square_vec()?;
+        let (mat, k) = matrix.as_square_slice()?;
         if k != modes.len() {
             return Err(PyValueError::new_err(format!(
                 "passive block on {} modes got a {k}×{k} matrix",
                 modes.len()
             )));
         }
-        slf.inner.apply_passive(&modes, &mat).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    fn conditional_displace(
-        mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
-        qubit: usize,
-        mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .conditional_displace(r, phi, qubit, mode)
+        let mat: &[C64] = &mat;
+        let inner = &mut slf.inner;
+        py.detach(|| inner.apply_passive(&modes, mat))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn conditional_rotation(
-        mut slf: PyRefMut<'_, Self>,
+    fn conditional_displace<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        r: f64,
+        phi: f64,
+        qubit: usize,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.conditional_displace(r, phi, qubit, mode))
+            .map_err(to_py_err)?;
+        Ok(slf)
+    }
+
+    fn conditional_rotation<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         qubit: usize,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .conditional_rotation(theta, qubit, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.conditional_rotation(theta, qubit, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn conditional_squeeze(
-        mut slf: PyRefMut<'_, Self>,
+    fn conditional_squeeze<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         r: f64,
         phi: f64,
         qubit: usize,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .conditional_squeeze(r, phi, qubit, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.conditional_squeeze(r, phi, qubit, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn conditional_snap(
-        mut slf: PyRefMut<'_, Self>,
+    fn conditional_snap<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         phases: Vec<f64>,
         qubit: usize,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .conditional_snap(&phases, qubit, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.conditional_snap(&phases, qubit, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn conditional_beam_splitter(
-        mut slf: PyRefMut<'_, Self>,
+    fn conditional_beam_splitter<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         qubit: usize,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .conditional_beam_splitter(theta, phi, qubit, a, b)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.conditional_beam_splitter(theta, phi, qubit, a, b))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn jaynes_cummings(
-        mut slf: PyRefMut<'_, Self>,
+    fn jaynes_cummings<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         qubit: usize,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .jaynes_cummings(theta, phi, qubit, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.jaynes_cummings(theta, phi, qubit, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn anti_jaynes_cummings(
-        mut slf: PyRefMut<'_, Self>,
+    fn anti_jaynes_cummings<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         theta: f64,
         phi: f64,
         qubit: usize,
         mode: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .anti_jaynes_cummings(theta, phi, qubit, mode)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let inner = &mut slf.inner;
+        py.detach(|| inner.anti_jaynes_cummings(theta, phi, qubit, mode))
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn measure_qubit(&mut self, qubit: usize) -> PyResult<bool> {
+    fn measure_qubit(&mut self, py: Python<'_>, qubit: usize) -> PyResult<bool> {
         let Self { inner, rng } = self;
-        inner.measure_qubit(qubit, rng).map_err(to_py_err)
-    }
-
-    fn postselect_qubit(&mut self, qubit: usize, outcome: bool) -> PyResult<f64> {
-        self.inner
-            .postselect_qubit(qubit, outcome)
+        py.detach(|| inner.measure_qubit(qubit, rng))
             .map_err(to_py_err)
     }
 
-    fn measure_photons(&mut self, mode: usize) -> PyResult<usize> {
-        let Self { inner, rng } = self;
-        inner.measure_photons(mode, rng).map_err(to_py_err)
+    fn postselect_qubit(&mut self, py: Python<'_>, qubit: usize, outcome: bool) -> PyResult<f64> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.postselect_qubit(qubit, outcome))
+            .map_err(to_py_err)
     }
 
-    fn measure_threshold(&mut self, mode: usize) -> PyResult<bool> {
+    fn measure_photons(&mut self, py: Python<'_>, mode: usize) -> PyResult<usize> {
         let Self { inner, rng } = self;
-        inner.measure_threshold(mode, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_photons(mode, rng))
+            .map_err(to_py_err)
     }
 
-    fn measure_homodyne(&mut self, phi: f64, mode: usize) -> PyResult<f64> {
+    fn measure_threshold(&mut self, py: Python<'_>, mode: usize) -> PyResult<bool> {
         let Self { inner, rng } = self;
-        inner.measure_homodyne(phi, mode, rng).map_err(to_py_err)
+        py.detach(|| inner.measure_threshold(mode, rng))
+            .map_err(to_py_err)
+    }
+
+    fn measure_homodyne(&mut self, py: Python<'_>, phi: f64, mode: usize) -> PyResult<f64> {
+        let Self { inner, rng } = self;
+        py.detach(|| inner.measure_homodyne(phi, mode, rng))
+            .map_err(to_py_err)
     }
 
     fn __repr__(&self) -> String {

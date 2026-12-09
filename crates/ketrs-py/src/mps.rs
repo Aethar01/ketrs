@@ -169,6 +169,7 @@ impl PyMps {
     #[staticmethod]
     #[pyo3(signature = (n_qubits, bond=8, seed=0, max_bond=64, cutoff=1e-14))]
     fn random(
+        py: Python<'_>,
         n_qubits: usize,
         bond: usize,
         seed: u64,
@@ -178,8 +179,9 @@ impl PyMps {
         if n_qubits == 0 || bond == 0 {
             return Err(PyValueError::new_err("need at least one qubit and bond"));
         }
+        let opts = options(max_bond, cutoff)?;
         Ok(PyMps {
-            inner: Mps::random(n_qubits, bond, seed, options(max_bond, cutoff)?),
+            inner: py.detach(|| Mps::random(n_qubits, bond, seed, opts)),
             rng: rng_from_seed(Some(seed)),
         })
     }
@@ -338,8 +340,8 @@ impl PyMps {
         Ok(())
     }
 
-    fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.norm_sqr())
     }
 
     /// An independent copy: tensors, settings, the `gpu` flag and the random
@@ -373,7 +375,12 @@ impl PyMps {
     /// canonical form. Raises ValueError, leaving the state unchanged, if
     /// the probability is about zero (below 1e-12).
     #[pyo3(signature = (qubits, outcome=None))]
-    fn project(&mut self, qubits: Projection, outcome: Option<u8>) -> PyResult<f64> {
+    fn project(
+        &mut self,
+        py: Python<'_>,
+        qubits: Projection,
+        outcome: Option<u8>,
+    ) -> PyResult<f64> {
         let bit = |b: u8| match b {
             0 | 1 => Ok(b == 1),
             _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
@@ -395,7 +402,8 @@ impl PyMps {
                 ));
             }
         };
-        self.inner.project_all(&outcomes).map_err(to_py_err)
+        py.detach(|| self.inner.project_all(&outcomes))
+            .map_err(to_py_err)
     }
 
     fn __repr__(&self) -> String {
@@ -424,18 +432,21 @@ impl PyMps {
     /// more than 1e-8 of its weight lies outside it. Gates can't be run on a
     /// symmetric MPS: see `to_dense`. Expectations, sampling, `project` and
     /// `copy` work as usual.
-    fn with_charges(&self, charges: Vec<PyCharge>) -> PyResult<Self> {
+    fn with_charges(&self, py: Python<'_>, charges: Vec<PyCharge>) -> PyResult<Self> {
         let charges: Vec<Charge> = charges.into_iter().map(|c| c.inner).collect();
+        let inner = py
+            .detach(|| self.inner.with_charges(&charges))
+            .map_err(to_py_err)?;
         Ok(PyMps {
-            inner: self.inner.with_charges(&charges).map_err(to_py_err)?,
+            inner,
             rng: self.rng.clone(),
         })
     }
 
     /// The same state without charges, as a new MPS that gates can run on.
-    fn to_dense(&self) -> Self {
+    fn to_dense(&self, py: Python<'_>) -> Self {
         PyMps {
-            inner: self.inner.to_dense(),
+            inner: py.detach(|| self.inner.to_dense()),
             rng: self.rng.clone(),
         }
     }
@@ -563,16 +574,19 @@ impl PyMps {
 
     /// The amplitude of a basis state, given as a Qiskit-style bitstring
     /// (qubit 0 rightmost) or an integer index.
-    fn amplitude(&self, state: BasisState) -> PyResult<C64> {
-        Ok(self.inner.amplitude(&state.bits(self.inner.n_qubits())?))
+    fn amplitude(&self, py: Python<'_>, state: BasisState) -> PyResult<C64> {
+        let bits = state.bits(self.inner.n_qubits())?;
+        Ok(py.detach(|| self.inner.amplitude(&bits)))
     }
 
     /// The full statevector; at most 30 qubits.
-    fn to_statevector(&self) -> PyResult<PyStatevector> {
+    fn to_statevector(&self, py: Python<'_>) -> PyResult<PyStatevector> {
         if self.inner.n_qubits() > 30 {
             return Err(PyValueError::new_err("too many qubits to expand"));
         }
-        let state = Statevector::from_amplitudes(self.inner.to_amplitudes()).map_err(to_py_err)?;
+        let state = py
+            .detach(|| Statevector::from_amplitudes(self.inner.to_amplitudes()))
+            .map_err(to_py_err)?;
         Ok(PyStatevector::wrap(State::Complex(state), self.rng.clone()))
     }
 
@@ -583,7 +597,8 @@ impl PyMps {
         shots: usize,
     ) -> PyResult<Bound<'py, PyArray1<usize>>> {
         self.check_indexable()?;
-        let samples = self.inner.sample(shots, &mut self.rng);
+        let Self { inner, rng } = self;
+        let samples = py.detach(|| inner.sample(shots, rng));
         Ok(PyArray1::from_vec(py, samples))
     }
 
@@ -595,8 +610,10 @@ impl PyMps {
     ) -> PyResult<Bound<'py, PyDict>> {
         self.check_indexable()?;
         let n = self.inner.n_qubits();
+        let Self { inner, rng } = self;
+        let counts = py.detach(|| inner.sample_counts(shots, rng));
         let dict = PyDict::new(py);
-        for (index, count) in self.inner.sample_counts(shots, &mut self.rng) {
+        for (index, count) in counts {
             dict.set_item(format!("{index:0n$b}"), count)?;
         }
         Ok(dict)
@@ -679,9 +696,11 @@ impl PyPeriodicMps {
 
     /// Wrap an open-boundary `MPS` as a `PeriodicMPS` with seam bond dimension 1.
     #[staticmethod]
-    fn from_mps(mps: PyRef<'_, PyMps>) -> Self {
+    fn from_mps(py: Python<'_>, mps: PyRef<'_, PyMps>) -> Self {
+        let m = &mps.inner;
+        let inner = py.detach(|| PeriodicMps::from_mps(m));
         PyPeriodicMps {
-            inner: PeriodicMps::from_mps(&mps.inner),
+            inner,
             rng: mps.rng.clone(),
         }
     }
@@ -691,6 +710,7 @@ impl PyPeriodicMps {
     #[staticmethod]
     #[pyo3(signature = (n_qubits, bond=4, seed=0, max_bond=64, cutoff=1e-14))]
     fn random(
+        py: Python<'_>,
         n_qubits: usize,
         bond: usize,
         seed: u64,
@@ -700,8 +720,9 @@ impl PyPeriodicMps {
         if n_qubits == 0 || bond == 0 {
             return Err(PyValueError::new_err("need at least one qubit and bond"));
         }
+        let opts = options(max_bond, cutoff)?;
         Ok(PyPeriodicMps {
-            inner: PeriodicMps::random(n_qubits, bond, seed, options(max_bond, cutoff)?),
+            inner: py.detach(|| PeriodicMps::random(n_qubits, bond, seed, opts)),
             rng: rng_from_seed(Some(seed)),
         })
     }
@@ -896,12 +917,12 @@ impl PyPeriodicMps {
         Ok(())
     }
 
-    fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.norm_sqr())
     }
 
-    fn normalise(&mut self) {
-        self.inner.normalise();
+    fn normalise(&mut self, py: Python<'_>) {
+        py.detach(|| self.inner.normalise());
     }
 
     /// Exact periodic trace inner product `⟨self|other⟩`.
@@ -928,32 +949,38 @@ impl PyPeriodicMps {
     }
 
     /// Exact amplitude `Tr(A[0][b₀] ⋯ A[n−1][bₙ₋₁])` of a basis state.
-    fn amplitude(&self, state: BasisState) -> PyResult<C64> {
-        Ok(self.inner.amplitude(&state.bits(self.inner.n_qubits())?))
+    fn amplitude(&self, py: Python<'_>, state: BasisState) -> PyResult<C64> {
+        let bits = state.bits(self.inner.n_qubits())?;
+        Ok(py.detach(|| self.inner.amplitude(&bits)))
     }
 
     /// Expand to a full `Statevector`; at most 24 qubits.
-    fn to_statevector(&self) -> PyResult<PyStatevector> {
+    fn to_statevector(&self, py: Python<'_>) -> PyResult<PyStatevector> {
         if self.inner.n_qubits() > 24 {
             return Err(PyValueError::new_err("too many qubits to expand"));
         }
-        let state = Statevector::from_amplitudes(self.inner.to_amplitudes()).map_err(to_py_err)?;
+        let state = py
+            .detach(|| Statevector::from_amplitudes(self.inner.to_amplitudes()))
+            .map_err(to_py_err)?;
         Ok(PyStatevector::wrap(State::Complex(state), self.rng.clone()))
     }
 
     /// Convert to a symmetric `PeriodicMPS` with conserved `charges`.
-    fn with_charges(&self, charges: Vec<PyCharge>) -> PyResult<Self> {
+    fn with_charges(&self, py: Python<'_>, charges: Vec<PyCharge>) -> PyResult<Self> {
         let charges: Vec<Charge> = charges.into_iter().map(|c| c.inner).collect();
+        let inner = py
+            .detach(|| self.inner.with_charges(&charges))
+            .map_err(to_py_err)?;
         Ok(PyPeriodicMps {
-            inner: self.inner.with_charges(&charges).map_err(to_py_err)?,
+            inner,
             rng: self.rng.clone(),
         })
     }
 
     /// The same state without charges, as a dense `PeriodicMPS`.
-    fn to_dense(&self) -> Self {
+    fn to_dense(&self, py: Python<'_>) -> Self {
         PyPeriodicMps {
-            inner: self.inner.to_dense(),
+            inner: py.detach(|| self.inner.to_dense()),
             rng: self.rng.clone(),
         }
     }
@@ -980,7 +1007,12 @@ impl PyPeriodicMps {
     }
 
     #[pyo3(signature = (qubits, outcome=None))]
-    fn project(&mut self, qubits: Projection, outcome: Option<u8>) -> PyResult<f64> {
+    fn project(
+        &mut self,
+        py: Python<'_>,
+        qubits: Projection,
+        outcome: Option<u8>,
+    ) -> PyResult<f64> {
         let bit = |b: u8| match b {
             0 | 1 => Ok(b == 1),
             _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
@@ -1002,7 +1034,8 @@ impl PyPeriodicMps {
                 ));
             }
         };
-        self.inner.project_all(&outcomes).map_err(to_py_err)
+        py.detach(|| self.inner.project_all(&outcomes))
+            .map_err(to_py_err)
     }
 
     fn sample<'py>(
@@ -1013,7 +1046,8 @@ impl PyPeriodicMps {
         if self.inner.n_qubits() > usize::BITS as usize {
             return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
         }
-        let samples = self.inner.sample(shots, &mut self.rng);
+        let Self { inner, rng } = self;
+        let samples = py.detach(|| inner.sample(shots, rng));
         Ok(PyArray1::from_vec(py, samples))
     }
 
@@ -1026,8 +1060,10 @@ impl PyPeriodicMps {
             return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
         }
         let n = self.inner.n_qubits();
+        let Self { inner, rng } = self;
+        let counts = py.detach(|| inner.sample_counts(shots, rng));
         let dict = PyDict::new(py);
-        for (index, count) in self.inner.sample_counts(shots, &mut self.rng) {
+        for (index, count) in counts {
             dict.set_item(format!("{index:0n$b}"), count)?;
         }
         Ok(dict)

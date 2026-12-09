@@ -25,9 +25,16 @@ pub(crate) struct PySectorBasis {
 #[pymethods]
 impl PySectorBasis {
     #[new]
-    fn new(n_qubits: usize, constraints: Vec<(Vec<usize>, usize)>) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        n_qubits: usize,
+        constraints: Vec<(Vec<usize>, usize)>,
+    ) -> PyResult<Self> {
+        let basis = py
+            .detach(|| SectorBasis::new(n_qubits, &constraints))
+            .map_err(to_py_err)?;
         Ok(PySectorBasis {
-            inner: Arc::new(SectorBasis::new(n_qubits, &constraints).map_err(to_py_err)?),
+            inner: Arc::new(basis),
         })
     }
 
@@ -73,10 +80,8 @@ impl PySectorBasis {
 
     /// Every basis state in the sector, in order.
     fn states<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> {
-        PyArray1::from_vec(
-            py,
-            (0..self.inner.dim()).map(|p| self.inner.state(p)).collect(),
-        )
+        let states = py.detach(|| (0..self.inner.dim()).map(|p| self.inner.state(p)).collect());
+        PyArray1::from_vec(py, states)
     }
 }
 
@@ -162,14 +167,16 @@ impl PySectorStatevector {
     #[new]
     #[pyo3(signature = (basis, state, seed=None, dtype="complex"))]
     fn new(
+        py: Python<'_>,
         basis: PyRef<'_, PySectorBasis>,
         state: usize,
         seed: Option<u64>,
         dtype: &str,
     ) -> PyResult<Self> {
         let b = basis.inner.clone();
-        let state = by_dtype!(Kind, DType::parse(dtype)?, T => {
-            SectorState::<T>::basis_state(b, state).map_err(to_py_err)?
+        let dtype = DType::parse(dtype)?;
+        let state = by_dtype!(Kind, dtype, T => {
+            py.detach(|| SectorState::<T>::basis_state(b, state)).map_err(to_py_err)?
         });
         Ok(PySectorStatevector {
             state,
@@ -181,13 +188,14 @@ impl PySectorStatevector {
     #[staticmethod]
     #[pyo3(signature = (basis, state, seed=None))]
     fn from_dense(
+        py: Python<'_>,
         basis: PyRef<'_, PySectorBasis>,
         state: PyRef<'_, PyStatevector>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let b = basis.inner.clone();
         let state = convert!(State => Kind, &state.state, s => {
-            SectorState::from_dense(b, s).map_err(to_py_err)?
+            py.detach(|| SectorState::from_dense(b, s)).map_err(to_py_err)?
         });
         Ok(PySectorStatevector {
             state,
@@ -240,19 +248,20 @@ impl PySectorStatevector {
 
     /// Probability of each sector basis state, in sector order.
     fn probabilities<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, dispatch!(Kind, &self.state, s => s.probabilities()))
+        let probs = dispatch!(Kind, &self.state, s => py.detach(|| s.probabilities()));
+        PyArray1::from_vec(py, probs)
     }
 
     /// The same state as a full `Statevector`.
-    fn to_dense(&self) -> PyStatevector {
-        let state = convert!(Kind => State, &self.state, s => s.to_dense());
+    fn to_dense(&self, py: Python<'_>) -> PyStatevector {
+        let state = convert!(Kind => State, &self.state, s => py.detach(|| s.to_dense()));
         PyStatevector::wrap(state, self.rng.clone())
     }
 
     /// `⟨self|other⟩`; both must share the sector and dtype.
-    fn inner(&self, other: PyRef<'_, PySectorStatevector>) -> PyResult<C64> {
+    fn inner(&self, py: Python<'_>, other: PyRef<'_, PySectorStatevector>) -> PyResult<C64> {
         same_dtype!(Kind, &self.state, &other.state, (a, b) => {
-            a.inner(b).map(Scalar::to_complex).map_err(to_py_err)
+            py.detach(|| a.inner(b)).map(Scalar::to_complex).map_err(to_py_err)
         })
     }
 
@@ -288,8 +297,9 @@ impl PySectorStatevector {
 
     /// Draw `shots` full basis-state indices.
     fn sample<'py>(&mut self, py: Python<'py>, shots: usize) -> Bound<'py, PyArray1<usize>> {
-        let rng = &mut self.rng;
-        PyArray1::from_vec(py, dispatch!(Kind, &self.state, s => s.sample(shots, rng)))
+        let Self { state, rng } = self;
+        let samples = dispatch!(Kind, state, s => py.detach(|| s.sample(shots, rng)));
+        PyArray1::from_vec(py, samples)
     }
 
     /// Counts keyed by bitstring, most significant qubit first.
@@ -299,8 +309,8 @@ impl PySectorStatevector {
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let n = self.n_qubits();
-        let rng = &mut self.rng;
-        let counts = dispatch!(Kind, &self.state, s => s.sample_counts(shots, rng));
+        let Self { state, rng } = self;
+        let counts = dispatch!(Kind, state, s => py.detach(|| s.sample_counts(shots, rng)));
         let dict = PyDict::new(py);
         for (index, count) in counts {
             dict.set_item(format!("{index:0n$b}"), count)?;
