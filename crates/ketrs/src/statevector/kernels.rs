@@ -260,22 +260,24 @@ impl<T: Scalar> Prepared<T> {
                 op: PairOp::Diagonal(d0, d1),
                 target,
             } => {
+                let r = try_ratio(d1, d0)?;
                 push(0, d0);
-                push(1 << target, ratio(d1, d0));
+                push(1 << target, r);
             }
             Prepared::Controlled {
                 op: PairOp::Diagonal(d0, d1),
                 control,
                 target,
             } => {
+                let r = try_ratio(d1, d0)?;
                 push(1 << control, d0);
-                push(1 << control | 1 << target, ratio(d1, d0));
+                push(1 << control | 1 << target, r);
             }
             Prepared::Quad {
                 op: QuadOp::Diagonal(d),
                 q0,
                 q1,
-            } => quad_terms(d, q0, q1)
+            } => quad_terms(d, q0, q1)?
                 .into_iter()
                 .for_each(|(m, f)| push(m, f)),
             Prepared::Pauli {
@@ -286,15 +288,16 @@ impl<T: Scalar> Prepared<T> {
                 match z.count_ones() {
                     0 => push(0, plus),
                     1 => {
+                        let r = try_ratio(minus, plus)?;
                         push(0, plus);
-                        push(z, ratio(minus, plus));
+                        push(z, r);
                     }
                     2 => {
                         let (a, b) = (
                             z.trailing_zeros() as usize,
                             usize::BITS as usize - 1 - z.leading_zeros() as usize,
                         );
-                        quad_terms([plus, minus, minus, plus], a, b)
+                        quad_terms([plus, minus, minus, plus], a, b)?
                             .into_iter()
                             .for_each(|(m, f)| push(m, f));
                     }
@@ -530,26 +533,32 @@ impl<T: Scalar> Prepared<T> {
     }
 }
 
-/// `a / b`, exactly `a` when `b = 1`.
-fn ratio<T: Scalar>(a: T, b: T) -> T {
+/// `a / b`, exactly `a` when `b = 1`, or `None` when `b` is near zero
+/// (non-unitary diagonal Kraus operators or superoperators).
+fn try_ratio<T: Scalar>(a: T, b: T) -> Option<T> {
     if b == T::ONE {
-        a
+        Some(a)
+    } else if b.norm_sqr() < 1e-12 {
+        None
     } else {
-        a * T::from_complex(b.to_complex().inv()).expect("the inverse of a representable phase")
+        Some(a * T::from_complex(b.to_complex().inv())?)
     }
 }
 
 /// `diag(d)` on `q0, q1` (basis index `2·b(q1) + b(q0)`) as phase terms
 /// (see [`Prepared::phase_terms`]): `d₀`, then `d₁/d₀` and `d₂/d₀` on each
-/// qubit, then what remains where both are set.
-fn quad_terms<T: Scalar>(d: [T; 4], q0: usize, q1: usize) -> [(usize, T); 4] {
-    let (a, b) = (ratio(d[1], d[0]), ratio(d[2], d[0]));
-    [
+/// qubit, then what remains where both are set. Returns `None` if any
+/// denominator is near zero.
+fn quad_terms<T: Scalar>(d: [T; 4], q0: usize, q1: usize) -> Option<[(usize, T); 4]> {
+    let a = try_ratio(d[1], d[0])?;
+    let b = try_ratio(d[2], d[0])?;
+    let c = try_ratio(try_ratio(d[3], d[0])?, a * b)?;
+    Some([
         (0, d[0]),
         (1 << q0, a),
         (1 << q1, b),
-        (1 << q0 | 1 << q1, ratio(ratio(d[3], d[0]), a * b)),
-    ]
+        (1 << q0 | 1 << q1, c),
+    ])
 }
 
 /// `op` on `target` where every bit of `controls` is set, with the
@@ -1069,7 +1078,7 @@ pub(super) const GATHER_MIN_QUBITS: usize = 20;
 
 /// States too small for per-gate parallelism are cut into `2^SPLIT_QUBITS`
 /// tiles, enough to keep every core busy...
-const SPLIT_QUBITS: usize = 4;
+pub(super) const SPLIT_QUBITS: usize = 4;
 
 /// ...from this many qubits; smaller states are cheaper on one thread.
 const SPLIT_MIN_QUBITS: usize = 13;

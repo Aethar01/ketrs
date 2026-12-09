@@ -2,8 +2,10 @@
 
 use ketrs::{
     Channel, Circuit, Complex64 as C64, DensityMatrix, NoiseModel, Pauli, PauliString, PauliSum,
-    Statevector,
+    RealStatevector, Statevector,
 };
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 
 struct Lcg(u64);
 
@@ -319,4 +321,77 @@ fn noisy_runs_on_larger_states_match_step_by_step() {
         assert_matrix_close(&fast.to_matrix(), &slow.to_matrix(), 1e-12);
         assert!((fast.trace() - 1.0).abs() < 1e-10);
     }
+}
+
+/// Regression test: complete dephasing (`phase_damping(1.0)` and
+/// `phase_flip(0.5)`) has zero diagonal entries in its superoperator / Kraus
+/// operators (`diag(1, 0, 0, 1)` and `diag(0, 1)`). On an 8-qubit density
+/// matrix (16 vectorized qubits) or 16-qubit real statevector this enters
+/// `Tile::cover` + `plan_in_tile` and must never divide by zero or produce
+/// `NaN`s.
+#[test]
+fn complete_dephasing_zero_diagonals_in_tiled_kernels() {
+    let n = 8;
+    let dim = 1usize << n;
+    let angles: Vec<f64> = (0..n).map(|q| 0.3 + 0.2 * q as f64).collect();
+    let mut circ = Circuit::new(n);
+    for (q, &theta) in angles.iter().enumerate() {
+        circ.ry(theta, q);
+    }
+    // Diagonal gates after the rotations batch with the diagonal dephasing
+    // superoperators inside a single tile (`MIN_PHASE_RUN = 3`).
+    for q in 0..n {
+        circ.z(q);
+    }
+
+    // Complete dephasing after every single-qubit gate destroys all off-diagonal
+    // coherences while leaving the computational-basis populations intact:
+    // P(b) = Π_q (b_q ? sin²(θ_q/2) : cos²(θ_q/2)).
+    let mut want = vec![C64::new(0.0, 0.0); dim * dim];
+    for idx in 0..dim {
+        let mut p = 1.0;
+        for (q, &theta) in angles.iter().enumerate() {
+            let (s, c) = (theta / 2.0).sin_cos();
+            p *= if (idx >> q) & 1 == 1 { s * s } else { c * c };
+        }
+        want[idx * dim + idx] = C64::new(p, 0.0);
+    }
+
+    for channel in [
+        Channel::phase_damping(1.0).unwrap(),
+        Channel::phase_flip(0.5).unwrap(),
+    ] {
+        let noise = NoiseModel {
+            one_qubit: Some(channel),
+            ..Default::default()
+        };
+        let mut rho = DensityMatrix::zero(n);
+        rho.run_noisy(&circ, &noise).unwrap();
+        let mat = rho.to_matrix();
+        assert!(
+            mat.iter().all(|x| x.re.is_finite() && x.im.is_finite()),
+            "density matrix contains non-finite values"
+        );
+        assert_matrix_close(&mat, &want, 1e-12);
+        assert!((rho.trace() - 1.0).abs() < 1e-12);
+    }
+
+    // RealStatevector noisy trajectory with `phase_damping(1.0)` on 16 qubits:
+    // after `x(0)`, Kraus K1 = diag(0, 1) is selected with probability 1 and
+    // batched with the following CZ gates inside `plan_in_tile`.
+    let n_real = 16;
+    let mut real_circ = Circuit::new(n_real);
+    real_circ.x(0).cz(0, 1).cz(1, 2).cz(2, 3);
+    let noise = NoiseModel {
+        one_qubit: Some(Channel::phase_damping(1.0).unwrap()),
+        ..Default::default()
+    };
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut real_state = RealStatevector::zero(n_real);
+    real_state
+        .run_noisy_trajectory(&real_circ, &noise, &mut rng)
+        .unwrap();
+    assert!(real_state.amplitudes().iter().all(|a| a.is_finite()));
+    assert!((real_state.norm_sqr() - 1.0).abs() < 1e-12);
+    assert!((real_state.amplitudes()[1] - 1.0).abs() < 1e-12);
 }

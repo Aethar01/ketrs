@@ -200,8 +200,9 @@ impl<T: Scalar> DenseState<T> {
         let prepared = if fuses(self.n_qubits) {
             // Gates on low qubits are already cheap through cache blocking,
             // so only fuse gates that need a full pass over memory.
-            let fused =
-                circuit.fused_where(|op| op.max_qubit() >= kernels::cache_block_qubits::<T>());
+            let k = kernels::cache_block_qubits::<T>()
+                .min(self.n_qubits.saturating_sub(kernels::SPLIT_QUBITS));
+            let fused = circuit.fused_where(|op| op.max_qubit() >= k);
             prepare(fused.ops())?
         } else {
             prepare(circuit.ops())?
@@ -239,6 +240,7 @@ impl<T: Scalar> DenseState<T> {
                         })
                     }
                     [q0, q1] => {
+                        assert_ne!(q0, q1, "distinct qubits required for 2-qubit matrix");
                         assert_eq!(matrix.len(), 16);
                         let m: [[C64; 4]; 4] = std::array::from_fn(|r| {
                             std::array::from_fn(|c| matrix[r * 4 + c])
