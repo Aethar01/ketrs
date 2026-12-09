@@ -200,7 +200,8 @@ impl<T: Scalar> DenseState<T> {
         let prepared = if fuses(self.n_qubits) {
             // Gates on low qubits are already cheap through cache blocking,
             // so only fuse gates that need a full pass over memory.
-            let fused = circuit.fused_where(|op| op.max_qubit() >= kernels::CACHE_BLOCK_QUBITS);
+            let fused =
+                circuit.fused_where(|op| op.max_qubit() >= kernels::cache_block_qubits::<T>());
             prepare(fused.ops())?
         } else {
             prepare(circuit.ops())?

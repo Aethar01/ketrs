@@ -2,12 +2,13 @@
 
 use super::DenseState;
 use super::hamiltonian::chunked_sum;
-use super::kernels::{BLOCK, PARALLEL_THRESHOLD, Prepared};
+use super::kernels::{BLOCK, PARALLEL_THRESHOLD, Prepared, for_each_pair};
 use crate::circuit::Operation;
 use crate::error::Error;
 use crate::gate::Gate;
 use crate::observable::PauliString;
 use crate::scalar::Scalar;
+use num_complex::Complex64 as C64;
 use rand::Rng;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -19,17 +20,67 @@ impl<T: Scalar> DenseState<T> {
             self.check_qubit(q)?;
         }
         let masks = string.masks();
-        // ⟨ψ|P|ψ⟩ = iⁿʸ Σᵢ (-1)^|i ∧ z| ψ*_{i⊕x} ψᵢ.
-        let sum: T = self
-            .amps
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| {
-                let term = self.amps[i ^ masks.x].conj() * a;
-                if masks.z_sign(i) { -term } else { term }
+        if masks.x == 0 {
+            if masks.z == 0 {
+                return Ok(self.norm_sqr());
+            }
+            return Ok(chunked_sum(self.amps.len(), |range| {
+                let mut acc = 0.0;
+                for (i, a) in range.clone().zip(&self.amps[range]) {
+                    let p = a.norm_sqr();
+                    acc += if masks.z_sign(i) { -p } else { p };
+                }
+                acc
+            }));
+        }
+        // Pair each index i (with the highest x bit clear) with i ⊕ x.
+        // Because P is Hermitian, the i ⊕ x term is the complex conjugate of
+        // the i term, so summing only over the lower half and taking 2·Re
+        // halves the work.
+        let high = usize::BITS as usize - 1 - masks.x.leading_zeros() as usize;
+        let stride = 1usize << high;
+        let x_low = masks.x & !stride;
+        let sum_slice_pair = |base: usize, lo: &[T], hi: &[T]| -> C64 {
+            let mut acc = T::ZERO;
+            for (k, &a) in lo.iter().enumerate() {
+                let term = hi[k ^ x_low].conj() * a;
+                if masks.z_sign(base + k) {
+                    acc += -term;
+                } else {
+                    acc += term;
+                }
+            }
+            acc.to_complex()
+        };
+        let sum: C64 = if 2 * stride <= BLOCK {
+            chunked_sum(self.amps.len(), |range| {
+                let mut acc = C64::new(0.0, 0.0);
+                for (c, chunk) in self.amps[range.clone()].chunks_exact(2 * stride).enumerate() {
+                    let (lo, hi) = chunk.split_at(stride);
+                    acc += sum_slice_pair(range.start + c * 2 * stride, lo, hi);
+                }
+                acc
             })
-            .sum();
-        Ok((masks.y_phase() * sum.to_complex()).re)
+        } else {
+            let min_len = (x_low + 1).next_power_of_two();
+            let task = (BLOCK / 2).max(min_len);
+            let tasks_per_chunk = stride / task;
+            let n_tasks = (self.amps.len() / (2 * stride)) * tasks_per_chunk;
+            let eval = |idx: usize| -> C64 {
+                let (c, t) = (idx / tasks_per_chunk, idx % tasks_per_chunk);
+                let base = c * 2 * stride + t * task;
+                let lo = &self.amps[base..base + task];
+                let hi = &self.amps[base + stride..base + stride + task];
+                sum_slice_pair(base, lo, hi)
+            };
+            if self.amps.len() >= PARALLEL_THRESHOLD {
+                let parts: Vec<C64> = (0..n_tasks).into_par_iter().map(eval).collect();
+                parts.into_iter().sum()
+            } else {
+                (0..n_tasks).map(eval).sum()
+            }
+        };
+        Ok(2.0 * (masks.y_phase() * sum).re)
     }
 
     /// Probability that measuring `qubit` gives 1.
@@ -41,15 +92,25 @@ impl<T: Scalar> DenseState<T> {
     /// `(weight with qubit = 1, total weight)`, in one parallel pass.
     pub(crate) fn qubit_weights(&self, qubit: usize) -> Result<(f64, f64), Error> {
         self.check_qubit(qubit)?;
-        let mask = 1 << qubit;
+        let stride = 1usize << qubit;
         let Weights(one, total) = chunked_sum(self.amps.len(), |range| {
-            let mut w = Weights(0.0, 0.0);
-            for (i, a) in range.clone().zip(&self.amps[range]) {
-                let p = a.norm_sqr();
-                w.0 += if i & mask != 0 { p } else { 0.0 };
-                w.1 += p;
+            if range.len() <= stride {
+                let s: f64 = self.amps[range.clone()].iter().map(|a| a.norm_sqr()).sum();
+                if range.start & stride != 0 {
+                    Weights(s, s)
+                } else {
+                    Weights(0.0, s)
+                }
+            } else {
+                let mut zero = 0.0;
+                let mut one = 0.0;
+                for chunk in self.amps[range].chunks_exact(2 * stride) {
+                    let (lo, hi) = chunk.split_at(stride);
+                    zero += lo.iter().map(|a| a.norm_sqr()).sum::<f64>();
+                    one += hi.iter().map(|a| a.norm_sqr()).sum::<f64>();
+                }
+                Weights(one, zero + one)
             }
-            w
         });
         Ok((one, total))
     }
@@ -160,7 +221,8 @@ impl<T: Scalar> DenseState<T> {
     /// Measure every qubit, collapsing to a basis state. Returns its index.
     pub fn measure_all(&mut self, rng: &mut impl Rng) -> usize {
         let index = self.sample(1, rng)[0];
-        *self = Self::basis(self.n_qubits, index);
+        self.amps.fill(T::ZERO);
+        self.amps[index] = T::ONE;
         index
     }
 
@@ -181,26 +243,17 @@ impl<T: Scalar> DenseState<T> {
     /// Project `qubit` onto `outcome`, whose weight is `weight`, and
     /// renormalise, in one parallel pass.
     pub(crate) fn project(&mut self, qubit: usize, outcome: bool, weight: f64) {
-        let mask = 1 << qubit;
-        let keep = if outcome { mask } else { 0 };
         let scale = T::from_real(1.0 / weight.sqrt());
-        let run = |offset: usize, chunk: &mut [T]| {
-            for (i, a) in (offset..).zip(chunk) {
-                *a = if i & mask == keep {
-                    *a * scale
-                } else {
-                    T::ZERO
-                };
+        for_each_pair(&mut self.amps, qubit, 1, |_, lo, hi| {
+            let (keep, zero) = if outcome { (hi, lo) } else { (lo, hi) };
+            if keep.len() == 1 {
+                keep[0] *= scale;
+                zero[0] = T::ZERO;
+            } else {
+                T::scale_slice(keep, scale);
+                zero.fill(T::ZERO);
             }
-        };
-        if self.amps.len() >= PARALLEL_THRESHOLD {
-            self.amps
-                .par_chunks_mut(BLOCK)
-                .enumerate()
-                .for_each(|(c, chunk)| run(c * BLOCK, chunk));
-        } else {
-            run(0, &mut self.amps);
-        }
+        });
     }
 }
 

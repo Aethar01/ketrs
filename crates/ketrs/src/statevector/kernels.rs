@@ -32,6 +32,33 @@ pub(super) const PARALLEL_THRESHOLD: usize = 1 << 16;
 /// serially.
 pub(super) const CACHE_BLOCK_QUBITS: usize = 14;
 
+/// Cache-blocking tile size (log₂ amplitudes) scaled by `size_of::<T>()` to
+/// target ~256 KiB per tile: 14 for 16-byte `C64`, 15 for 8-byte `f64`/`C32`,
+/// and 16 for 4-byte `f32`.
+pub(super) const fn cache_block_qubits<T>() -> usize {
+    let bytes = std::mem::size_of::<T>();
+    if bytes <= 4 {
+        CACHE_BLOCK_QUBITS + 2
+    } else if bytes <= 8 {
+        CACHE_BLOCK_QUBITS + 1
+    } else {
+        CACHE_BLOCK_QUBITS
+    }
+}
+
+/// Minimum slice length for inner kernel parallelism. Kept strictly above a
+/// single tile (`1 << cache_block_qubits::<T>()`) so per-tile kernels run
+/// serially while tiles themselves run in parallel.
+#[inline]
+const fn parallel_threshold<T>() -> usize {
+    let min_for_tile = 1usize << (cache_block_qubits::<T>() + 1);
+    if PARALLEL_THRESHOLD > min_for_tile {
+        PARALLEL_THRESHOLD
+    } else {
+        min_for_tile
+    }
+}
+
 /// Amplitudes handed to each parallel task.
 pub(super) const BLOCK: usize = 1 << 12;
 
@@ -453,8 +480,8 @@ impl<T: Scalar> Prepared<T> {
             Prepared::Pair { op, target } if *target < LOW_QUBITS => {
                 let stride = 1 << target;
                 if let PairOp::Diagonal(d0, d1) = *op {
-                    let p = pattern(stride, d0, d1);
-                    for_each_block(amps, |block| T::scale_pattern(block, &p))
+                    let (p, len) = pattern(stride, d0, d1);
+                    for_each_block(amps, |block| scale_by(block, &p[..len]))
                 } else {
                     let m = op.matrix();
                     for_each_block(amps, |block| T::apply_pair_strided(&m, block, stride))
@@ -475,13 +502,25 @@ impl<T: Scalar> Prepared<T> {
                 target,
             } => {
                 let t = 1 << target;
-                for_each_fixed_pair(amps, *controls, t, t, |x, y| {
-                    op.apply(std::slice::from_mut(x), std::slice::from_mut(y))
-                })
+                for_each_fixed_pair(
+                    amps,
+                    *controls,
+                    t,
+                    t,
+                    |lo, hi| op.apply(lo, hi),
+                    |x, y| op.apply_one(x, y),
+                )
             }
             Prepared::ControlledSwap { controls, a, b } => {
                 let (a, b) = (1 << a, 1 << b);
-                for_each_fixed_pair(amps, controls | a, b, a | b, std::mem::swap)
+                for_each_fixed_pair(
+                    amps,
+                    controls | a,
+                    b,
+                    a | b,
+                    |lo, hi| lo.swap_with_slice(hi),
+                    std::mem::swap,
+                )
             }
             Prepared::Quad { op, q0, q1 } => apply_quad(amps, op, *q0, *q1),
             Prepared::Pauli { masks, op, .. } => apply_pauli_rotation(amps, *masks, op),
@@ -682,6 +721,26 @@ impl<T: Scalar> PairOp<T> {
             PairOp::Flip => lo.swap_with_slice(hi),
         }
     }
+
+    #[inline]
+    fn apply_one(&self, a: &mut T, b: &mut T) {
+        match *self {
+            PairOp::General(m) => {
+                let (x, y) = (*a, *b);
+                *a = m[0][0] * x + m[0][1] * y;
+                *b = m[1][0] * x + m[1][1] * y;
+            }
+            PairOp::Diagonal(d0, d1) => {
+                if d0 != T::ONE {
+                    *a *= d0;
+                }
+                if d1 != T::ONE {
+                    *b *= d1;
+                }
+            }
+            PairOp::Flip => std::mem::swap(a, b),
+        }
+    }
 }
 
 /// A 4×4 matrix, with diagonal ones (fused phase gates) kept cheap.
@@ -748,7 +807,8 @@ pub(super) fn run<T: Scalar>(amps: &mut [T], ops: &[Prepared<T>]) {
     while let Some(&first) = pending.first() {
         let window = pending.len().min(LOOKAHEAD);
         let candidates = pending[..window].iter().map(|&i| masks[i]);
-        let Some((tile, taken)) = Tile::cover(n_qubits, CACHE_BLOCK_QUBITS, candidates, true)
+        let Some((tile, taken)) =
+            Tile::cover(n_qubits, cache_block_qubits::<T>(), candidates, true)
         else {
             // Too small to tile: every operation on the whole state.
             pending.iter().for_each(|&i| ops[i].apply(amps));
@@ -796,13 +856,10 @@ impl<T: Scalar> Group<T> {
         match self {
             Group::One(op) => op.apply(base, amps),
             Group::Phases(ops) => {
-                let terms: Vec<_> = ops
-                    .iter()
-                    .filter_map(|op| op.pick(base))
-                    .flatten()
-                    .copied()
-                    .collect();
-                apply_phases(amps, &terms);
+                apply_phases(
+                    amps,
+                    ops.iter().filter_map(|op| op.pick(base)).flatten().copied(),
+                );
             }
         }
     }
@@ -854,20 +911,74 @@ fn plan_in_tile<T: Scalar>(ops: Vec<Local<T>>) -> Vec<Group<T>> {
 
 /// Low qubits in each row of [`apply_phases`].
 const PHASE_ROW_QUBITS: usize = 7;
+/// Maximum row length in [`apply_phases`].
+const PHASE_ROW_LEN: usize = 1 << PHASE_ROW_QUBITS;
+/// Inline stack capacity for phase term buckets inside [`apply_phases`].
+const PHASE_INLINE_CAP: usize = 64;
+
+/// A small stack-first buffer that avoids heap allocation while at most `N`
+/// items are pushed, spilling to a `Vec` only if exceeded.
+struct StackBuf<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    spill: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> StackBuf<T, N> {
+    #[inline]
+    fn new(zero: T) -> Self {
+        Self {
+            inline: [zero; N],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        if !self.spill.is_empty() {
+            self.spill.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.spill.reserve(N * 2);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(value);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.spill.is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
 
 /// Multiply `amps` by phase terms (see [`Prepared::phase_terms`]) on at
 /// most two qubits each, in one sweep. Each row of `2^PHASE_ROW_QUBITS`
 /// amplitudes (fixed high bits) gets a table of factors, built by doubling
 /// from one factor per low bit, with terms on the row's set high bits
 /// folded into those.
-fn apply_phases<T: Scalar>(amps: &mut [T], terms: &[(usize, T)]) {
+fn apply_phases<T: Scalar>(amps: &mut [T], terms: impl IntoIterator<Item = (usize, T)>) {
     let r = PHASE_ROW_QUBITS.min(amps.len().trailing_zeros() as usize);
-    let low = (1 << r) - 1;
+    let row_len = 1 << r;
+    let low = row_len - 1;
     let mut scale = T::ONE;
     let mut single = [T::ONE; PHASE_ROW_QUBITS];
     // Terms on two low bits, on high bits only, and on a low and a high bit.
-    let (mut lows, mut highs, mut cross) = (Vec::new(), Vec::new(), Vec::new());
-    for &(mask, f) in terms {
+    let mut lows = StackBuf::<(usize, T), PHASE_INLINE_CAP>::new((0, T::ONE));
+    let mut highs = StackBuf::<(usize, T), PHASE_INLINE_CAP>::new((0, T::ONE));
+    let mut cross = StackBuf::<(usize, usize, T), PHASE_INLINE_CAP>::new((0, 0, T::ONE));
+    for (mask, f) in terms {
         match (mask & low, mask & !low) {
             (0, 0) => scale *= f,
             (l, 0) if l.count_ones() == 1 => single[l.trailing_zeros() as usize] *= f,
@@ -876,36 +987,57 @@ fn apply_phases<T: Scalar>(amps: &mut [T], terms: &[(usize, T)]) {
             (l, h) => cross.push((l.trailing_zeros() as usize, h, f)),
         }
     }
-    let low_table: Vec<T> = (0..1 << r)
-        .map(|i| {
-            lows.iter()
-                .filter(|&&(m, _)| i & m == m)
-                .fold(T::ONE, |acc, &(_, f)| acc * f)
-        })
-        .collect();
-    let mut table = vec![T::ONE; 1 << r];
-    for (row, chunk) in amps.chunks_exact_mut(1 << r).enumerate() {
+    if scale == T::ONE
+        && single[..r].iter().all(|&f| f == T::ONE)
+        && lows.is_empty()
+        && highs.is_empty()
+        && cross.is_empty()
+    {
+        return;
+    }
+    let low_table = (!lows.is_empty()).then(|| {
+        let mut lt = [T::ONE; PHASE_ROW_LEN];
+        for &(m, f) in lows.as_slice() {
+            for (i, slot) in lt[..row_len].iter_mut().enumerate() {
+                if i & m == m {
+                    *slot *= f;
+                }
+            }
+        }
+        lt
+    });
+    let highs_slice = highs.as_slice();
+    let cross_slice = cross.as_slice();
+    let mut table_buf = [T::ONE; PHASE_ROW_LEN];
+    let table = &mut table_buf[..row_len];
+    for (row, chunk) in amps.chunks_exact_mut(row_len).enumerate() {
         let high = row << r;
         let mut factors = single;
-        for &(bit, mask, f) in &cross {
+        for &(bit, mask, f) in cross_slice {
             if high & mask == mask {
                 factors[bit] *= f;
             }
         }
-        table[0] = highs
+        table[0] = highs_slice
             .iter()
             .filter(|&&(m, _)| high & m == m)
             .fold(scale, |acc, &(_, f)| acc * f);
         for (bit, &f) in factors[..r].iter().enumerate() {
-            let (done, next) = table.split_at_mut(1 << bit);
-            for (n, &d) in next[..1 << bit].iter_mut().zip(done.iter()) {
-                *n = if f == T::ONE { d } else { d * f };
+            let half = 1 << bit;
+            let (done, next) = table.split_at_mut(half);
+            let next = &mut next[..half];
+            if f == T::ONE {
+                next.copy_from_slice(done);
+            } else {
+                for (n, &d) in next.iter_mut().zip(done.iter()) {
+                    *n = d * f;
+                }
             }
         }
-        if !lows.is_empty() {
-            T::mul_slices(&mut table, &low_table);
+        if let Some(ref lt) = low_table {
+            T::mul_slices(table, &lt[..row_len]);
         }
-        T::mul_slices(chunk, &table);
+        T::mul_slices(chunk, table);
     }
 }
 
@@ -1134,8 +1266,8 @@ fn apply_dense<T: Scalar>(amps: &mut [T], qubits: &[usize], rows: &[Vec<(usize, 
     let run = |range: std::ops::Range<usize>| {
         let amps = pointer.get();
         let mut buffer = vec![T::ZERO; dim];
-        for g in range {
-            let base = deposit(g, outside);
+        let mut base = deposit(range.start, outside);
+        for _ in range {
             // SAFETY: groups are disjoint (their bases differ outside the
             // qubits, their offsets only on them), each handled by one task,
             // and every index is below the length.
@@ -1147,10 +1279,11 @@ fn apply_dense<T: Scalar>(amps: &mut [T], qubits: &[usize], rows: &[Vec<(usize, 
                     *amps.add(base + o) = row.iter().map(|&(c, a)| a * buffer[c]).sum();
                 }
             }
+            base = (base | !outside).wrapping_add(1) & outside;
         }
     };
     let chunk = (BLOCK >> m).max(1);
-    if amps.len() >= PARALLEL_THRESHOLD {
+    if amps.len() >= parallel_threshold::<T>() {
         (0..groups.div_ceil(chunk))
             .into_par_iter()
             .for_each(|c| run(c * chunk..((c + 1) * chunk).min(groups)));
@@ -1159,15 +1292,17 @@ fn apply_dense<T: Scalar>(amps: &mut [T], qubits: &[usize], rows: &[Vec<(usize, 
     }
 }
 
-/// Call `f(ψᵢ, ψ_{i⊕flip})` for every index `i` with every bit of `one`
-/// set and every bit of `zero` clear, touching only that subspace. `flip`
-/// must lie within `one | zero`, so the pairs are disjoint.
+/// Call `f_slice(lo, hi)` (or `f_one(a, b)` when the lowest qubit is fixed)
+/// for every pair `(ψᵢ, ψ_{i⊕flip})` where every bit of `one` is set and
+/// every bit of `zero` is clear, touching only that subspace. `flip` must lie
+/// within `one | zero`, so the pairs are disjoint.
 fn for_each_fixed_pair<T: Scalar>(
     amps: &mut [T],
     one: usize,
     zero: usize,
     flip: usize,
-    f: impl Fn(&mut T, &mut T) + Sync,
+    f_slice: impl Fn(&mut [T], &mut [T]) + Sync,
+    f_one: impl Fn(&mut T, &mut T) + Sync,
 ) {
     let fixed = one | zero;
     // The unchecked accesses below rely on this.
@@ -1177,25 +1312,47 @@ fn for_each_fixed_pair<T: Scalar>(
     );
     let free = (amps.len() - 1) & !fixed;
     let count = amps.len() >> fixed.count_ones();
+    let low_bits = (free.trailing_ones() as usize).min(BLOCK.trailing_zeros() as usize);
+    let run_len = 1usize << low_bits;
+    let high_free = free & !(run_len - 1);
+    let high_count = count >> low_bits;
     let pointer = SharedMut(amps.as_mut_ptr());
     let run = |range: std::ops::Range<usize>| {
         let amps = pointer.get();
-        for g in range {
-            let i = deposit(g, free) | one;
-            // SAFETY: i and i ⊕ flip are distinct (flip ≠ 0 within the
-            // fixed bits), in range, and differ from every other pair's
-            // indices, since the free bits g set are unique to this pair;
-            // each pair is handled by one task.
-            unsafe { f(&mut *amps.add(i), &mut *amps.add(i ^ flip)) };
+        if run_len == 1 {
+            let mut base = deposit(range.start, free);
+            for _ in range {
+                let i = base | one;
+                // SAFETY: i and i ^ flip are distinct (flip != 0 within the
+                // fixed bits), in range, and differ from every other pair's
+                // indices, since the free bits are unique to this pair;
+                // each pair is handled by one task.
+                unsafe { f_one(&mut *amps.add(i), &mut *amps.add(i ^ flip)) };
+                base = (base | !free).wrapping_add(1) & free;
+            }
+        } else {
+            let mut base = deposit(range.start, high_free);
+            for _ in range {
+                let i = base | one;
+                // SAFETY: bits 0..low_bits are free, so `i` and `i ^ flip`
+                // are aligned multiples of `run_len`, distinct, in range, and
+                // every pair of slices is disjoint across tasks.
+                unsafe {
+                    let lo = std::slice::from_raw_parts_mut(amps.add(i), run_len);
+                    let hi = std::slice::from_raw_parts_mut(amps.add(i ^ flip), run_len);
+                    f_slice(lo, hi);
+                }
+                base = (base | !high_free).wrapping_add(1) & high_free;
+            }
         }
     };
-    if amps.len() >= PARALLEL_THRESHOLD {
-        let chunk = BLOCK;
-        (0..count.div_ceil(chunk))
+    if amps.len() >= parallel_threshold::<T>() {
+        let chunk = (BLOCK >> low_bits).max(1);
+        (0..high_count.div_ceil(chunk))
             .into_par_iter()
-            .for_each(|c| run(c * chunk..((c + 1) * chunk).min(count)));
+            .for_each(|c| run(c * chunk..((c + 1) * chunk).min(high_count)));
     } else {
-        run(0..count);
+        run(0..high_count);
     }
 }
 
@@ -1261,13 +1418,13 @@ fn scale<T: Scalar>(s: &mut [T], f: T) {
 /// Slice lengths are multiples of `min_len` and start at multiples of it in
 /// index space, so callers can pair on a lower bit inside them. `min_len`
 /// must be a power of two no larger than `2^bit`.
-fn for_each_pair<T, F>(amps: &mut [T], bit: usize, min_len: usize, f: F)
+pub(super) fn for_each_pair<T, F>(amps: &mut [T], bit: usize, min_len: usize, f: F)
 where
     T: Scalar,
     F: Fn(usize, &mut [T], &mut [T]) + Sync,
 {
     let stride = 1 << bit;
-    let parallel = amps.len() >= PARALLEL_THRESHOLD;
+    let parallel = amps.len() >= parallel_threshold::<T>();
     if 2 * stride <= BLOCK {
         // Many small pairs: hand whole blocks to each task.
         let run = |offset: usize, block: &mut [T]| {
@@ -1312,7 +1469,7 @@ where
     F: Fn(&mut [T], &mut [T], &mut [T], &mut [T]) + Sync,
 {
     let half = 1 << low;
-    let parallel = amps.len() >= PARALLEL_THRESHOLD;
+    let parallel = amps.len() >= parallel_threshold::<T>();
     for_each_pair(amps, high, 2 * half, |_, lo, hi| {
         for (l, h) in lo
             .chunks_exact_mut(2 * half)
@@ -1338,20 +1495,23 @@ where
 /// Call `f(block)` on blocks of at most `BLOCK` amplitudes covering the
 /// state, in parallel if it is large.
 fn for_each_block<T: Scalar>(amps: &mut [T], f: impl Fn(&mut [T]) + Sync) {
-    if amps.len() >= PARALLEL_THRESHOLD {
+    if amps.len() >= parallel_threshold::<T>() {
         amps.par_chunks_mut(BLOCK).for_each(&f);
     } else {
         amps.chunks_mut(BLOCK).for_each(f);
     }
 }
 
+/// Maximum length of a repeating diagonal pattern (`2^PATTERN_QUBITS`).
+const MAX_PATTERN_LEN: usize = 1 << PATTERN_QUBITS;
+
 /// `half` copies of `a` then `half` of `b`: the factors of a diagonal
 /// gate on the qubit with stride `half`.
-fn pattern<T: Scalar>(half: usize, a: T, b: T) -> Vec<T> {
-    [a, b]
-        .iter()
-        .flat_map(|&x| std::iter::repeat_n(x, half))
-        .collect()
+fn pattern<T: Scalar>(half: usize, a: T, b: T) -> ([T; MAX_PATTERN_LEN], usize) {
+    let mut buf = [T::ONE; MAX_PATTERN_LEN];
+    buf[..half].fill(a);
+    buf[half..2 * half].fill(b);
+    (buf, 2 * half)
 }
 
 /// Multiply by `pattern` repeated, unless it is all ones.
@@ -1373,16 +1533,19 @@ fn swap_middle<T: Copy>(m: &[[T; 4]; 4]) -> [[T; 4]; 4] {
 fn scale_quad_low<T: Scalar>(amps: &mut [T], d: [T; 4], low: usize, high: usize) {
     if high < PATTERN_QUBITS {
         // Both qubits low: one short pattern covers every block.
-        let p: Vec<T> = (0..2 << high)
-            .map(|i| d[2 * (i >> high & 1) + (i >> low & 1)])
-            .collect();
-        return for_each_block(amps, |block| scale_by(block, &p));
+        let len = 2 << high;
+        let mut p = [T::ONE; MAX_PATTERN_LEN];
+        for (i, slot) in p[..len].iter_mut().enumerate() {
+            *slot = d[2 * ((i >> high) & 1) + ((i >> low) & 1)];
+        }
+        return for_each_block(amps, |block| scale_by(block, &p[..len]));
     }
     let half = 1 << low;
-    let (p0, p1) = (pattern(half, d[0], d[1]), pattern(half, d[2], d[3]));
+    let (p0, len0) = pattern(half, d[0], d[1]);
+    let (p1, len1) = pattern(half, d[2], d[3]);
     for_each_pair(amps, high, 2 * half, |_, lo, hi| {
-        scale_by(lo, &p0);
-        scale_by(hi, &p1);
+        scale_by(lo, &p0[..len0]);
+        scale_by(hi, &p1[..len1]);
     });
 }
 
@@ -1518,7 +1681,7 @@ fn apply_pauli_rotation<T: Scalar>(amps: &mut [T], masks: PauliMasks, op: &Rotat
                     };
                 }
             };
-            if amps.len() >= PARALLEL_THRESHOLD {
+            if amps.len() >= parallel_threshold::<T>() {
                 amps.par_chunks_mut(BLOCK)
                     .enumerate()
                     .for_each(|(i, chunk)| apply(i * BLOCK, chunk));
@@ -1528,17 +1691,20 @@ fn apply_pauli_rotation<T: Scalar>(amps: &mut [T], masks: PauliMasks, op: &Rotat
         }
         RotationOp::Pairing { cos, factor } => {
             // Pair on the highest x bit; the partner of lo[k] is hi[k ⊕ x_low].
+            // Since (j ⊕ x) ∧ z differs from j ∧ z in exactly the Y bits,
+            // z_sign(j ⊕ x) = z_sign(j) ⊕ (n_y & 1 == 1).
             let high = usize::BITS as usize - 1 - masks.x.leading_zeros() as usize;
             let x_low = masks.x & !(1 << high);
             let min_len = (x_low + 1).next_power_of_two();
+            let flip_sign = masks.n_y & 1 == 1;
             let signed = |negative: bool| if negative { -factor } else { factor };
             for_each_pair(amps, high, min_len, |base, lo, hi| {
-                let hi_base = base + (1 << high);
                 for (k, a) in lo.iter_mut().enumerate() {
                     let kp = k ^ x_low;
                     let (x, y) = (*a, hi[kp]);
-                    *a = cos * x + signed(masks.z_sign(hi_base + kp)) * y;
-                    hi[kp] = cos * y + signed(masks.z_sign(base + k)) * x;
+                    let s0 = masks.z_sign(base + k);
+                    *a = cos * x + signed(s0 ^ flip_sign) * y;
+                    hi[kp] = cos * y + signed(s0) * x;
                 }
             });
         }
