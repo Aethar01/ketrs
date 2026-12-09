@@ -26,12 +26,15 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint step = gl_NumWorkGroups.x * 256u;
     double acc = 0.0;
-    for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
-        dvec2 z = st.v[idx];
-        double p = z.x * z.x + z.y * z.y;
-        if (stride == 0u) {
-            acc += p;
-        } else {
+    if (stride == 0u) {
+        for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+            dvec2 z = st.v[idx];
+            acc += z.x * z.x + z.y * z.y;
+        }
+    } else {
+        for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+            dvec2 z = st.v[idx];
+            double p = z.x * z.x + z.y * z.y;
             uint n = (idx / stride) % d;
             acc += double(n) * p;
         }

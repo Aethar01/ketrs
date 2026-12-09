@@ -1,6 +1,7 @@
 #version 460
 // In-place diagonal 1-mode (Rotation, Kerr) or 2-mode (CrossKerr) phase gate
 // on a CV cutoff Fock statevector in double precision.
+// Phase tables with `<= 1024` entries (16 KiB) are staged into shared memory.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
@@ -18,6 +19,9 @@ layout(push_constant) uniform Push {
     uint stride_b; // 0 for 1-mode diagonal, >0 for 2-mode diagonal
 };
 
+const uint MAX_SHARED_PHASES = 1024u; // 16 KiB
+shared dvec2 phase_s[MAX_SHARED_PHASES];
+
 dvec2 cmul(dvec2 a, dvec2 b) {
     return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
@@ -25,10 +29,41 @@ dvec2 cmul(dvec2 a, dvec2 b) {
 void main() {
     StateBuf state = StateBuf(state_addr);
     PhaseBuf phases = PhaseBuf(phase_addr);
+    uint table_len = (stride_b == 0u) ? d : (d * d);
+    bool use_shared = table_len <= MAX_SHARED_PHASES;
+    if (use_shared) {
+        for (uint i = gl_LocalInvocationID.x; i < table_len; i += 256u) {
+            phase_s[i] = phases.v[i];
+        }
+        barrier();
+    }
+
     uint step = gl_NumWorkGroups.x * 256u;
-    for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
-        uint na = (idx / stride_a) % d;
-        uint p_idx = (stride_b == 0u) ? na : (na * d + ((idx / stride_b) % d));
-        state.v[idx] = cmul(state.v[idx], phases.v[p_idx]);
+    if (stride_b == 0u) {
+        if (use_shared) {
+            for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+                uint na = (idx / stride_a) % d;
+                state.v[idx] = cmul(state.v[idx], phase_s[na]);
+            }
+        } else {
+            for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+                uint na = (idx / stride_a) % d;
+                state.v[idx] = cmul(state.v[idx], phases.v[na]);
+            }
+        }
+    } else {
+        if (use_shared) {
+            for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+                uint na = (idx / stride_a) % d;
+                uint nb = (idx / stride_b) % d;
+                state.v[idx] = cmul(state.v[idx], phase_s[na * d + nb]);
+            }
+        } else {
+            for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+                uint na = (idx / stride_a) % d;
+                uint nb = (idx / stride_b) % d;
+                state.v[idx] = cmul(state.v[idx], phases.v[na * d + nb]);
+            }
+        }
     }
 }

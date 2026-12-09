@@ -182,20 +182,29 @@ const MPS_SHADERS: [&[u8]; 8] = [
 /// same push-constant buffer-device-address layout as [`MpsKernel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CvKernel {
-    /// Exact double-precision Glynn Gray-code permanent (`cv_perm.comp`).
-    Permanent = 0,
+    /// Exact double-precision Glynn Gray-code permanent, `n <= 16` (`cv_perm_16`).
+    Permanent16 = 0,
+    /// Exact double-precision Glynn Gray-code permanent, `n <= 20` (`cv_perm_20`).
+    Permanent20 = 1,
+    /// Exact double-precision Glynn Gray-code permanent, `n <= 24` (`cv_perm_24`).
+    Permanent24 = 2,
+    /// Exact double-precision Glynn Gray-code permanent, `n <= 28` (`cv_perm_28`).
+    Permanent28 = 3,
     /// In-place 1-mode / 2-mode diagonal phase gate (`cv_fock_diag.comp`).
-    FockDiag = 1,
+    FockDiag = 4,
     /// Dense 1-mode Fock gate (`cv_fock_1mode.comp`).
-    Fock1Mode = 2,
+    Fock1Mode = 5,
     /// Block-sparse or dense 2-mode Fock gate (`cv_fock_2mode.comp`).
-    Fock2Mode = 3,
+    Fock2Mode = 6,
     /// Parallel norm / photon-number reduction (`cv_fock_reduce.comp`).
-    FockReduce = 4,
+    FockReduce = 7,
 }
 
-const CV_SHADERS: [&[u8]; 5] = [
-    spirv!("cv_perm"),
+const CV_SHADERS: [&[u8]; 8] = [
+    spirv!("cv_perm_16"),
+    spirv!("cv_perm_20"),
+    spirv!("cv_perm_24"),
+    spirv!("cv_perm_28"),
     spirv!("cv_fock_diag"),
     spirv!("cv_fock_1mode"),
     spirv!("cv_fock_2mode"),

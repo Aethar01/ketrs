@@ -1,6 +1,8 @@
 #version 460
 // Dense single-mode Fock gate `U` (`d × d`, row-major) applied to mode with
 // `stride = d^mode`, reading `in_addr` and writing `out_addr`.
+// Gates with `d <= 32` (`d² <= 1024`, 16 KiB) are staged once per workgroup
+// into shared memory.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
@@ -20,6 +22,9 @@ layout(push_constant) uniform Push {
     uint _pad;
 };
 
+const uint MAX_SHARED_GATE = 1024u; // 16 KiB (covers d <= 32)
+shared dvec2 gate_s[MAX_SHARED_GATE];
+
 dvec2 cmul(dvec2 a, dvec2 b) {
     return dvec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
@@ -28,15 +33,42 @@ void main() {
     StateIn src = StateIn(in_addr);
     StateOut dst = StateOut(out_addr);
     GateBuf gate = GateBuf(gate_addr);
-    uint step = gl_NumWorkGroups.x * 256u;
-    for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
-        uint n_out = (idx / stride) % d;
-        uint base = idx - n_out * stride;
-        uint row = n_out * d;
-        dvec2 acc = dvec2(0.0);
-        for (uint k = 0u; k < d; k++) {
-            acc += cmul(gate.v[row + k], src.v[base + k * stride]);
+
+    uint dd = d * d;
+    bool use_shared = dd <= MAX_SHARED_GATE;
+    if (use_shared) {
+        for (uint i = gl_LocalInvocationID.x; i < dd; i += 256u) {
+            gate_s[i] = gate.v[i];
         }
-        dst.v[idx] = acc;
+        barrier();
+    }
+
+    uint step = gl_NumWorkGroups.x * 256u;
+    if (use_shared) {
+        for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+            uint n_out = (stride == 1u) ? (idx % d) : ((idx / stride) % d);
+            uint base = idx - n_out * stride;
+            uint row = n_out * d;
+            dvec2 acc = dvec2(0.0);
+            uint src_idx = base;
+            for (uint k = 0u; k < d; k++) {
+                acc += cmul(gate_s[row + k], src.v[src_idx]);
+                src_idx += stride;
+            }
+            dst.v[idx] = acc;
+        }
+    } else {
+        for (uint idx = gl_GlobalInvocationID.x; idx < total_len; idx += step) {
+            uint n_out = (stride == 1u) ? (idx % d) : ((idx / stride) % d);
+            uint base = idx - n_out * stride;
+            uint row = n_out * d;
+            dvec2 acc = dvec2(0.0);
+            uint src_idx = base;
+            for (uint k = 0u; k < d; k++) {
+                acc += cmul(gate.v[row + k], src.v[src_idx]);
+                src_idx += stride;
+            }
+            dst.v[idx] = acc;
+        }
     }
 }

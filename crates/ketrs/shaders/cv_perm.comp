@@ -1,13 +1,19 @@
 #version 460
+// ketrs-variants: MAX_N = 16 20 24 28
 // Exact double-precision Glynn Gray-code permanent on Vulkan compute.
 //
 // Input matrix `A` (`n × n`, column-major: column `j` at `A[j * n + i]`,
-// `n <= 28`) is staged once per workgroup into shared memory. Each thread
-// processes a contiguous slice `[k_start, k_end)` of the `2^(n-1)` Gray-code
-// steps entirely in registers (`s[28]`), then reduces across the workgroup
-// into `out[gl_WorkGroupID.x]`.
+// `n <= MAX_N`) is staged once per workgroup into shared memory pre-scaled by
+// `2.0`. Each thread processes a contiguous slice `[k_start, k_end)` of the
+// `2^(n-1)` Gray-code steps with `s[MAX_N]` held in registers via compile-time
+// unrolled loops, then reduces across the workgroup into `out[gl_WorkGroupID.x]`.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef MAX_N
+#define MAX_N 28
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -23,7 +29,6 @@ layout(push_constant) uniform Push {
     uint _pad;
 };
 
-const uint MAX_N = 28u;
 shared dvec2 mat_s[MAX_N * MAX_N];
 shared dvec2 red_s[64];
 
@@ -35,8 +40,10 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint nn = n * n;
     MatIn mat = MatIn(mat_addr);
+    // Pre-scale by 2.0 so each Gray-code step updates `s[i]` with a branchless
+    // add/sub instead of multiplying by ±2.0 every step.
     for (uint idx = lid; idx < nn; idx += 64u) {
-        mat_s[idx] = mat.v[idx];
+        mat_s[idx] = 2.0 * mat.v[idx];
     }
     barrier();
 
@@ -48,40 +55,48 @@ void main() {
     if (k_start < k_end) {
         dvec2 s[MAX_N];
         uint g = k_start ^ (k_start >> 1u);
-        for (uint i = 0u; i < n; i++) {
-            dvec2 acc = mat_s[i]; // column 0 always has sign +1
-            for (uint j = 1u; j < n; j++) {
-                dvec2 v = mat_s[j * n + i];
-                if (((g >> (j - 1u)) & 1u) != 0u) {
-                    acc -= v;
-                } else {
-                    acc += v;
+        [[unroll]]
+        for (uint i = 0u; i < uint(MAX_N); i++) {
+            if (i < n) {
+                dvec2 acc = mat_s[i]; // 2 * A[i, 0], column 0 always has sign +1
+                for (uint j = 1u; j < n; j++) {
+                    dvec2 v = mat_s[j * n + i];
+                    bool sub_j = ((g >> (j - 1u)) & 1u) != 0u;
+                    acc += sub_j ? -v : v;
                 }
+                s[i] = 0.5 * acc;
             }
-            s[i] = acc;
         }
-        double sgn = (bitCount(g) & 1) == 0 ? 1.0 : -1.0;
+        bool neg = (bitCount(g) & 1) != 0;
 
         dvec2 prod = s[0];
-        for (uint i = 1u; i < n; i++) {
-            prod = cmul(prod, s[i]);
+        [[unroll]]
+        for (uint i = 1u; i < uint(MAX_N); i++) {
+            if (i < n) {
+                prod = cmul(prod, s[i]);
+            }
         }
-        local_sum += sgn * prod;
+        local_sum += neg ? -prod : prod;
 
         for (uint k = k_start + 1u; k < k_end; k++) {
             uint bit = uint(findLSB(k));
             uint col_off = (bit + 1u) * n;
             g ^= (1u << bit);
-            double delta = ((g >> bit) & 1u) != 0u ? -2.0 : 2.0;
-            sgn = -sgn;
+            bool sub = ((g >> bit) & 1u) != 0u;
+            neg = !neg;
 
-            s[0] += delta * mat_s[col_off];
+            dvec2 v0 = mat_s[col_off];
+            s[0] += sub ? -v0 : v0;
             dvec2 p = s[0];
-            for (uint i = 1u; i < n; i++) {
-                s[i] += delta * mat_s[col_off + i];
-                p = cmul(p, s[i]);
+            [[unroll]]
+            for (uint i = 1u; i < uint(MAX_N); i++) {
+                if (i < n) {
+                    dvec2 vi = mat_s[col_off + i];
+                    s[i] += sub ? -vi : vi;
+                    p = cmul(p, s[i]);
+                }
             }
-            local_sum += sgn * p;
+            local_sum += neg ? -p : p;
         }
     }
 
