@@ -141,12 +141,11 @@ pub(crate) struct Ritz<T> {
     pub(crate) converged: bool,
 }
 
-/// Check every Lanczos step up to this size, then every [`RITZ_CHECK_STRIDE`]
-/// steps (always checking on breakdown or forced final checks). Checking every
-/// early step prevents un-reorthogonalised Lanczos on small/warm-started spaces
-/// (such as DMRG) from overshooting convergence into ghost copies.
-const RITZ_CHECK_INITIAL: usize = 32;
-const RITZ_CHECK_STRIDE: usize = 4;
+/// Memory budget for caching Lanczos basis vectors in [`lanczos_lowest_from`].
+/// States whose expected Krylov basis would exceed this budget skip caching up
+/// front and replay the recurrence in Pass 2 instead of allocating and dropping
+/// hundreds of megabytes mid-solve.
+const EIGEN_BASIS_MEMORY: usize = BASIS_MEMORY / 4;
 
 /// Reusable scratch buffers for partial-pivoted tridiagonal LU factorisation.
 #[derive(Default)]
@@ -174,7 +173,6 @@ pub(crate) struct RitzTracker {
     alphas: Vec<f64>,
     betas: Vec<f64>,
     max_alpha: f64,
-    checked_len: usize,
     /// `(estimate, value, s)` with the smallest estimate so far.
     best: Option<(f64, f64, Vec<f64>)>,
     scratch: TridiagScratch,
@@ -187,7 +185,6 @@ impl RitzTracker {
             alphas: Vec::new(),
             betas: Vec::new(),
             max_alpha: 1.0,
-            checked_len: 0,
             best: None,
             scratch: TridiagScratch::default(),
         }
@@ -196,36 +193,17 @@ impl RitzTracker {
     /// Record a step's `α` and `β`; returns the lowest Ritz value and its
     /// coefficients `s` once converged.
     pub(crate) fn step(&mut self, alpha: f64, beta: f64) -> Option<(f64, Vec<f64>)> {
-        self.step_checked(alpha, beta, false)
-    }
-
-    /// As [`step`](Self::step), forcing a convergence check when `force_check`
-    /// is true (for example on the final allowed iteration or small spaces).
-    pub(crate) fn step_checked(
-        &mut self,
-        alpha: f64,
-        beta: f64,
-        force_check: bool,
-    ) -> Option<(f64, Vec<f64>)> {
         self.alphas.push(alpha);
         self.max_alpha = self.max_alpha.max(alpha.abs());
-        let m = self.alphas.len();
+        let (value, s) =
+            tridiagonal_lowest_with_scratch(&self.alphas, &self.betas, &mut self.scratch);
+        let estimate = beta * s[self.alphas.len() - 1].abs();
         let floor = 1e-13 * self.max_alpha;
-        let should_check = force_check
-            || beta <= floor
-            || m <= RITZ_CHECK_INITIAL
-            || m.is_multiple_of(RITZ_CHECK_STRIDE);
-        if should_check {
-            let (value, s) =
-                tridiagonal_lowest_with_scratch(&self.alphas, &self.betas, &mut self.scratch);
-            self.checked_len = m;
-            let estimate = beta * s[m - 1].abs();
-            if estimate <= self.tolerance.max(floor) || beta <= floor {
-                return Some((value, s));
-            }
-            if self.best.as_ref().is_none_or(|b| estimate < b.0) {
-                self.best = Some((estimate, value, s));
-            }
+        if estimate <= self.tolerance.max(floor) || beta <= floor {
+            return Some((value, s));
+        }
+        if self.best.as_ref().is_none_or(|b| estimate < b.0) {
+            self.best = Some((estimate, value, s));
         }
         self.betas.push(beta);
         None
@@ -233,19 +211,7 @@ impl RitzTracker {
 
     /// The pair with the smallest residual estimate, for a solve that
     /// didn't converge.
-    pub(crate) fn best(mut self) -> Option<(f64, Vec<f64>)> {
-        let m = self.alphas.len();
-        if m > 0 && self.checked_len < m {
-            let (value, s) = tridiagonal_lowest_with_scratch(
-                &self.alphas,
-                &self.betas[..m - 1],
-                &mut self.scratch,
-            );
-            let estimate = self.betas[m - 1] * s[m - 1].abs();
-            if self.best.as_ref().is_none_or(|b| estimate < b.0) {
-                self.best = Some((estimate, value, s));
-            }
-        }
+    pub(crate) fn best(self) -> Option<(f64, Vec<f64>)> {
         self.best.map(|(_, value, s)| (value, s))
     }
 }
@@ -263,21 +229,21 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
     let dim = v0.len();
     let vec_bytes = dim.saturating_mul(std::mem::size_of::<T>());
     let mut basis: Vec<Vec<T>> = Vec::new();
-    let mut storing = vec_bytes <= BASIS_MEMORY;
+    let min_vectors = options.max_iterations.clamp(1, 64);
+    let mut storing = vec_bytes.saturating_mul(min_vectors) <= EIGEN_BASIS_MEMORY;
 
     // Pass 1: build the tridiagonal matrix until its lowest Ritz pair
-    // converges, caching basis vectors while they fit within `BASIS_MEMORY`.
+    // converges, caching basis vectors when they fit within `EIGEN_BASIS_MEMORY`.
     let mut tracker = RitzTracker::new(options.tolerance);
     let mut ritz: Option<(f64, Vec<f64>)> = None;
-    let small_dim = dim <= 256;
     recurrence(
         op,
         v0,
         locked,
         options.max_iterations,
-        |k, v, alpha, beta| {
+        |_, v, alpha, beta| {
             if storing {
-                if (basis.len() + 1).saturating_mul(vec_bytes) <= BASIS_MEMORY {
+                if (basis.len() + 1).saturating_mul(vec_bytes) <= EIGEN_BASIS_MEMORY {
                     basis.push(v.to_vec());
                 } else {
                     storing = false;
@@ -285,12 +251,7 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
                     basis.shrink_to_fit();
                 }
             }
-            let force_check = small_dim || k + 1 == options.max_iterations;
-            ritz = if force_check {
-                tracker.step_checked(alpha, beta, true)
-            } else {
-                tracker.step(alpha, beta)
-            };
+            ritz = tracker.step(alpha, beta);
             if ritz.is_some() {
                 ControlFlow::Break(())
             } else {
@@ -309,7 +270,9 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
     if storing && basis.len() >= s.len() {
         let coeffs: Vec<T> = s.iter().map(|&c| T::from_real(c)).collect();
         combine_basis(&mut x, &coeffs, &basis[..s.len()]);
+        drop(basis);
     } else {
+        drop(basis);
         recurrence(op, v0, locked, s.len(), |k, v, _, _| {
             let c = T::from_real(s[k]);
             axpy(&mut x, c, v);

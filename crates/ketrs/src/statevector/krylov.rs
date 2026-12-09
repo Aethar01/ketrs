@@ -164,95 +164,59 @@ pub(crate) fn normalise<T: Scalar>(a: &mut [T]) {
     scale(a, inv);
 }
 
-/// Remove the components along each (orthonormal) `locked` vector.
-///
-/// Computes all projections `cᵢ = ⟨lᵢ|w⟩` and subtracts `Σ cᵢ lᵢ` in blocked
-/// passes over `w`.
+/// Remove the components along each (orthonormal) `locked` vector using
+/// Modified Gram-Schmidt.
 pub(crate) fn orthogonalise<T: Scalar>(w: &mut [T], locked: &[&[T]]) {
-    if locked.is_empty() {
-        return;
-    }
-    if locked.len() == 1 {
-        let c = dot(locked[0], w);
-        axpy(w, -c, locked[0]);
-        return;
-    }
-    let coeffs: Vec<T> = if w.len() < PARALLEL_THRESHOLD {
-        locked
-            .iter()
-            .map(|l| -l.iter().zip(w.iter()).map(|(&lj, &wj)| lj.conj() * wj).sum::<T>())
-            .collect()
-    } else {
-        let n_chunks = w.len().div_ceil(BLOCK);
-        let partial: Vec<Vec<T>> = (0..n_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let start = chunk_idx * BLOCK;
-                let end = (start + BLOCK).min(w.len());
-                let wc = &w[start..end];
-                locked
-                    .iter()
-                    .map(|l| {
-                        l[start..end]
-                            .iter()
-                            .zip(wc)
-                            .map(|(&lj, &wj)| lj.conj() * wj)
-                            .sum::<T>()
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut cs = vec![T::ZERO; locked.len()];
-        for part in partial {
-            for (c, p) in cs.iter_mut().zip(part) {
-                *c += p;
-            }
-        }
-        for c in &mut cs {
-            *c = -*c;
-        }
-        cs
-    };
-    let subtract_chunk = |offset: usize, dst: &mut [T]| {
-        let len = dst.len();
-        for (&c, l) in coeffs.iter().zip(locked) {
-            let src = &l[offset..offset + len];
-            for (wj, &lj) in dst.iter_mut().zip(src) {
-                *wj += c * lj;
-            }
-        }
-    };
-    if w.len() >= PARALLEL_THRESHOLD {
-        w.par_chunks_mut(BLOCK)
-            .enumerate()
-            .for_each(|(i, chunk)| subtract_chunk(i * BLOCK, chunk));
-    } else {
-        for (i, chunk) in w.chunks_mut(BLOCK).enumerate() {
-            subtract_chunk(i * BLOCK, chunk);
-        }
+    for l in locked {
+        let c = dot(l, w);
+        axpy(w, -c, l);
     }
 }
 
-/// `out ← Σₖ coeffs[k] · basis[k]` in a single cache-chunked pass over `out`.
+/// `out ← Σₖ coeffs[k] · basis[k]`, processed in panels of at most `PANEL`
+/// vectors so large states do not thrash the DTLB across dozens of streams.
 pub(crate) fn combine_basis<T: Scalar>(out: &mut [T], coeffs: &[T], basis: &[Vec<T>]) {
+    const PANEL: usize = 8;
     const CHUNK: usize = 1024;
-    let fill = |offset: usize, dst: &mut [T]| {
-        let len = dst.len();
-        dst.fill(T::ZERO);
-        for (&c, v) in coeffs.iter().zip(basis) {
-            let src = &v[offset..offset + len];
-            for (o, &s) in dst.iter_mut().zip(src) {
-                *o += c * s;
+    let n = coeffs.len().min(basis.len());
+    if n == 0 {
+        out.fill(T::ZERO);
+        return;
+    }
+    for (p, (c_panel, b_panel)) in coeffs[..n]
+        .chunks(PANEL)
+        .zip(basis[..n].chunks(PANEL))
+        .enumerate()
+    {
+        let first = p == 0;
+        let accumulate = |offset: usize, dst: &mut [T]| {
+            let len = dst.len();
+            if first {
+                let c0 = c_panel[0];
+                for (o, &s) in dst.iter_mut().zip(&b_panel[0][offset..offset + len]) {
+                    *o = c0 * s;
+                }
+                for (&c, v) in c_panel[1..].iter().zip(&b_panel[1..]) {
+                    for (o, &s) in dst.iter_mut().zip(&v[offset..offset + len]) {
+                        *o += c * s;
+                    }
+                }
+            } else {
+                for (&c, v) in c_panel.iter().zip(b_panel) {
+                    for (o, &s) in dst.iter_mut().zip(&v[offset..offset + len]) {
+                        *o += c * s;
+                    }
+                }
             }
-        }
-    };
-    if out.len() >= PARALLEL_THRESHOLD {
-        out.par_chunks_mut(CHUNK)
-            .enumerate()
-            .for_each(|(i, chunk)| fill(i * CHUNK, chunk));
-    } else {
-        for (i, chunk) in out.chunks_mut(CHUNK).enumerate() {
-            fill(i * CHUNK, chunk);
+        };
+        if out.len() >= PARALLEL_THRESHOLD {
+            out.par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(i, chunk)| accumulate(i * CHUNK, chunk));
+        } else {
+            for (i, chunk) in out.chunks_mut(CHUNK).enumerate() {
+                accumulate(i * CHUNK, chunk);
+            }
         }
     }
 }
