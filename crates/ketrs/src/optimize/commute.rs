@@ -27,7 +27,11 @@ pub(crate) fn op_is_diagonal(op: &Operation, is_param: bool, tol: f64) -> bool {
         }
         Operation::PauliRotation { pauli, .. } => pauli.ops().iter().all(|&(_, p)| p == Pauli::Z),
         Operation::Unitary2 { matrix, .. } => mat4_is_diagonal(matrix, tol),
-        Operation::Swap(..) | Operation::ControlledSwap { .. } => false,
+        Operation::Swap(..)
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::Evolve { .. } => false,
     }
 }
 
@@ -314,5 +318,8 @@ fn gate_commutes_with_op(
             );
             mat4_commutes(&mg, matrix, tol)
         }
+        Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::Evolve { .. } => false,
     }
 }

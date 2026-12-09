@@ -43,7 +43,11 @@ pub use error::Error;
 pub use gate::Gate;
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuContext, GpuPrecision, GpuStatevector};
-pub use mps::{Charge, DmrgOptions, DmrgResult, Mps, MpsOptions, PeriodicMps};
+pub use mps::{
+    Charge, DmrgOptions, DmrgResult, LocalChain, Mps, MpsOptions, PeriodicMps, QuditDmrgOptions,
+    QuditDmrgResult, QuditMpo, QuditMpoDenseSite, QuditMpoEntry, QuditMpoRealSite, QuditMps,
+    QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
+};
 pub use num_complex::{Complex32, Complex64};
 pub use observable::{Pauli, PauliString, PauliSum};
 pub use optimize::{Basis, OptimizationLevel, OptimizeOptions};

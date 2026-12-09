@@ -162,6 +162,15 @@ impl<T: Scalar> Prepared<T> {
                     op: RotationOp::new(masks, *theta).ok_or_else(not_real)?,
                 }
             }
+            Operation::QuditUnitary1 { .. }
+            | Operation::QuditUnitary2 { .. }
+            | Operation::Evolve { .. } => {
+                return Err(Error::InvalidArgument(
+                    "Statevector requires qubit (d=2) operations; use QuditStatevector / QuditMps \
+                     or lower with Circuit::to_qubit_circuit()"
+                        .into(),
+                ));
+            }
         })
     }
 

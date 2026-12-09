@@ -196,7 +196,11 @@ fn as_unitary2(op: &Operation) -> Option<Operation> {
                 qubits: [target, other],
             })
         }
-        Operation::Unitary2 { .. } | Operation::PauliRotation { .. } => None,
+        Operation::Unitary2 { .. }
+        | Operation::PauliRotation { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::Evolve { .. } => None,
     }
 }
 

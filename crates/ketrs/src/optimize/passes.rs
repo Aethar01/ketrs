@@ -175,6 +175,9 @@ fn op_is_real(op: &Operation, is_param: bool, tol: f64) -> bool {
                 (theta / 2.0).sin().abs() <= tol
             }
         }
+        Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::Evolve { .. } => false,
     }
 }
 

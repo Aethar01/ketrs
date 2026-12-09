@@ -30,6 +30,7 @@ pub(crate) mod linalg;
 mod measure;
 mod mpo;
 mod periodic;
+pub mod qudit;
 mod symmetric;
 mod symmetric_expand;
 mod tdvp;
@@ -39,6 +40,11 @@ use linalg::{matmul, thin_svd};
 pub use charges::Charge;
 pub use dmrg::{DmrgOptions, DmrgResult};
 pub use periodic::PeriodicMps;
+pub use qudit::{
+    LocalChain, QuditDmrgOptions, QuditDmrgResult, QuditMpo, QuditMpoDenseSite, QuditMpoEntry,
+    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions,
+    QuditTdvpStepOptions,
+};
 pub use symmetric::MAX_CHARGE_LEAK;
 
 use crate::circuit::{Circuit, Operation};
@@ -343,6 +349,7 @@ impl Mps {
     /// and no unbound parameters.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
         self.require_dense("running gates")?;
+        circuit.check_qubit_only("Mps")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits() {
             return Err(Error::QubitCountMismatch {
@@ -374,6 +381,11 @@ impl Mps {
     /// Apply one operation.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         self.require_dense("applying gates")?;
+        if !op.is_qubit_op() {
+            return Err(Error::InvalidArgument(
+                "Mps requires qubit (d=2) operations; use QuditMps".into(),
+            ));
+        }
         op.validate(self.n_qubits())?;
         self.apply_unchecked(op);
         Ok(())
