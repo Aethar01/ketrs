@@ -16,10 +16,7 @@
 //   6: V (column-major, rows − k rows, `end` − k columns) = the panel's
 //      reflectors, unit diagonal and zeros above, for its blocked update;
 //   7: p[g] = Σ |a[i]|² over workgroup g's share of a[0 … rows−1], a vector
-//      (for the norm of a whole matrix);
-//   8: one workgroup: build −T† (`b × b` row-major in `p`, `b = end − k ≤ 32`)
-//      of the block reflector `I − V T V†` from `gram = V† V` in `a` and
-//      `τ[k … end−1]` in `s[2 + k … 2 + end − 1]`.
+//      (for the norm of a whole matrix).
 // Sums run in a fixed order, so results don't depend on scheduling.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -34,7 +31,6 @@ layout(push_constant) uniform Push {
 };
 
 shared dvec2 part[256];
-shared dvec2 t_mat[32][32];
 
 dvec2 cmul(dvec2 x, dvec2 y) {
     return dvec2(x.x * y.x - x.y * y.y, x.x * y.y + x.y * y.x);
@@ -148,39 +144,6 @@ void main() {
             dvec2 v = i == k ? dvec2(1.0, 0.0) : a.v[col + i];
             uint at = (k + 1u + c) * lda + i;
             a.v[at] -= cmul(ctau, cmul(v, w.v[c]));
-        }
-    } else if (mode == 8u) {
-        // Mode 8: compute upper-triangular T (b × b, b = end - k <= 32) from
-        // gram = V† V in `a` and tau in `s[2 + k .. 2 + end]`, then write
-        // `-T†` row-major to `p`.
-        uint b = end - k;
-        for (uint idx = t; idx < b * b; idx += 256u) {
-            t_mat[idx / b][idx % b] = dvec2(0.0);
-        }
-        barrier();
-        for (uint i = 0u; i < b; i++) {
-            dvec2 tau_i = s.v[2u + k + i];
-            if (t < i) {
-                dvec2 neg_tau = dvec2(-tau_i.x, -tau_i.y);
-                part[t] = cmul(neg_tau, a.v[t * b + i]);
-            } else if (t == i) {
-                t_mat[i][i] = tau_i;
-            }
-            barrier();
-            if (t < i) {
-                dvec2 acc = dvec2(0.0);
-                for (uint q = t; q < i; q++) {
-                    acc += cmul(t_mat[t][q], part[q]);
-                }
-                t_mat[t][i] = acc;
-            }
-            barrier();
-        }
-        for (uint idx = t; idx < b * b; idx += 256u) {
-            uint r = idx / b;
-            uint c = idx % b;
-            dvec2 val = r >= c ? t_mat[c][r] : dvec2(0.0);
-            p.v[idx] = r >= c ? dvec2(-val.x, val.y) : dvec2(0.0);
         }
     } else {
         // Mode 6: k is the panel's first column; V goes to p.

@@ -6,7 +6,7 @@
 //! applied to the rest of the panel). The columns after the panel are then
 //! updated by the panel's block reflector `I − V T V†` in three matrix
 //! products (`mps_gemm.comp`), with `−T†` formed directly on the GPU from
-//! `V† V` and the reflectors' `τ` (mode 8 of `mps_qr.comp`), so the whole
+//! `V† V` and the reflectors' `τ` (`mps_qr_t.comp`), so the whole
 //! factorisation runs in a single submission. The result is the `R` of the
 //! CPU's Householder QR up to rounding (and a unit phase per row).
 
@@ -142,9 +142,8 @@ pub(super) fn qr_r(
                 .addr(gram)
                 .addr(t_mat)
                 .addr(scalars)
-                .addr(w)
-                .u32s(&[m, m, j, end, 8, 1]);
-            ctx.mps_dispatch(cmd, MpsKernel::Qr, &push.0, [1, 1, 1]);
+                .u32s(&[j, b]);
+            ctx.mps_dispatch(cmd, MpsKernel::QrT, &push.0, [1, 1, 1]);
             compute_barrier(ctx, cmd);
         }
     };

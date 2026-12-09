@@ -159,20 +159,23 @@ pub(crate) enum MpsKernel {
     Krylov = 3,
     /// Column steps of a blocked Householder QR.
     Qr = 4,
+    /// Block reflector `−T†` of a Householder QR panel (`mps_qr_t.comp`).
+    QrT = 5,
     /// Grouped products of blocks, in 8×8 output tiles.
-    BlockGemm8 = 5,
+    BlockGemm8 = 6,
     /// Grouped products of blocks, in 16×16 output tiles.
-    BlockGemm16 = 6,
+    BlockGemm16 = 7,
     /// Sums of scaled blocks into disjoint segments.
-    BlockMix = 7,
+    BlockMix = 8,
 }
 
-const MPS_SHADERS: [&[u8]; 8] = [
+const MPS_SHADERS: [&[u8]; 9] = [
     spirv!("mps_gemm"),
     spirv!("mps_mix"),
     spirv!("mps_sum"),
     spirv!("mps_krylov"),
     spirv!("mps_qr"),
+    spirv!("mps_qr_t"),
     spirv!("mps_bgemm_8"),
     spirv!("mps_bgemm_16"),
     spirv!("mps_bmix"),

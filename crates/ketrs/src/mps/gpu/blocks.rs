@@ -1128,26 +1128,23 @@ impl DeviceOp for GpuBlockOpInner<'_> {
 
     fn prepare(&self, s: &mut Scratch) -> Result<ApplyScratch, Error> {
         let ctx = &self.sweep.ctx;
-        let (tables_base, preamble) = {
-            let mut pending = self.pending_tables.lock().expect("GPU tables lock");
-            if let Some(table_bytes) = pending.take() {
-                if table_bytes.is_empty() {
-                    (0, None)
-                } else {
-                    let bytes = table_bytes.len() as u64;
-                    let mut guard = self.sweep.blocks.lock().expect("GPU block scratch lock");
-                    let b = &mut *guard;
-                    let staging = ensure(ctx, &mut b.staging, bytes, Memory::Upload)?;
-                    staging.write(&table_bytes);
-                    let staging_buf = staging.buffer;
-                    let device = ensure(ctx, &mut b.op_tables, bytes, Memory::Device)?;
-                    let (device_buf, base) = (device.buffer, device.device_address());
-                    self.tables_base.store(base, Ordering::Relaxed);
-                    (base, Some((staging_buf, device_buf, bytes)))
-                }
+        let mut pending = self.pending_tables.lock().expect("GPU tables lock");
+        let (tables_base, preamble) = if let Some(table_bytes) = pending.as_ref() {
+            if table_bytes.is_empty() {
+                (0, None)
             } else {
-                (self.tables_base.load(Ordering::Relaxed), None)
+                let bytes = table_bytes.len() as u64;
+                let mut guard = self.sweep.blocks.lock().expect("GPU block scratch lock");
+                let b = &mut *guard;
+                let staging = ensure(ctx, &mut b.staging, bytes, Memory::Upload)?;
+                staging.write(table_bytes);
+                let staging_buf = staging.buffer;
+                let device = ensure(ctx, &mut b.op_tables, bytes, Memory::Device)?;
+                let (device_buf, base) = (device.buffer, device.device_address());
+                (base, Some((staging_buf, device_buf, bytes)))
             }
+        } else {
+            (self.tables_base.load(Ordering::Relaxed), None)
         };
         let y = ensure(
             ctx,
@@ -1180,6 +1177,10 @@ impl DeviceOp for GpuBlockOpInner<'_> {
         } else {
             0
         };
+        if pending.is_some() {
+            self.tables_base.store(tables_base, Ordering::Relaxed);
+            *pending = None;
+        }
         Ok(ApplyScratch {
             y,
             z,
@@ -1540,5 +1541,184 @@ mod tests {
         }
         let diff = max_diff(&got, &want);
         assert!(diff < 1e-11, "split-K mixed bgemm diff: {diff}");
+    }
+
+    #[test]
+    fn cpu_small_op_and_download_pair_match_gpu_and_cpu() {
+        let Some(ctx) = gpu() else { return };
+        use super::{BlockOpBackend, GpuBlockOp, Plan, SmallSites};
+
+        let (h, charges, bits) = hubbard(5);
+        let n = bits.len();
+        let mut mps = Mps::basis(n, &bits, MpsOptions::default())
+            .with_charges(&charges)
+            .unwrap();
+        mps.tdvp(&h, 0.5, 2).unwrap();
+        mps.move_center(0);
+        let mpo = mps.mpo(&h).unwrap();
+        let sym = mps.symmetry.as_ref().unwrap();
+
+        let mut cpu = Envs::new(&mps, &mpo).unwrap();
+        let mut on_gpu = mps.clone();
+        on_gpu.set_gpu(Some(ctx)).unwrap();
+        let mut gpu = Envs::new(&on_gpu, &mpo).unwrap();
+        for i in (0..n - 1).rev() {
+            cpu.update_right(i, &mps, &mpo).unwrap();
+            gpu.update_right(i, &mps, &mpo).unwrap();
+        }
+
+        let mut seed = 19u64;
+        let mut random = |len: usize| -> Vec<C64> {
+            (0..len)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let a = (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                    let b = (seed >> 20) as f64 / (1u64 << 44) as f64 - 0.5;
+                    C64::new(a, b)
+                })
+                .collect()
+        };
+
+        for i in 0..n - 1 {
+            let (Envs::Blocks { .. }, Envs::GpuBlocks(sweep)) = (&cpu, &gpu) else {
+                unreachable!()
+            };
+            // Verify `download_pair` directly against individual downloads.
+            let (left_pair, right_pair) = sweep
+                .download_pair(sweep.left_env(i), sweep.right_env(i + 1))
+                .unwrap();
+            let left_single = sweep.download_left(i).unwrap();
+            let right_single = sweep.download_right(i + 1).unwrap();
+            assert_eq!(left_pair.data, left_single.data, "download_pair left {i}");
+            assert_eq!(
+                right_pair.data, right_single.data,
+                "download_pair right {i}"
+            );
+
+            for two in [true, false] {
+                let (c_op, g_op, small_op) = if two {
+                    let left = sweep.left_env(i);
+                    let right = sweep.right_env(i + 1);
+                    let plan = Plan::two_site(
+                        &left.layout,
+                        &right.layout,
+                        &mpo.sites[i],
+                        &mpo.sites[i + 1],
+                        &sym.charges,
+                        i,
+                    );
+                    let small = GpuBlockOp::new(
+                        sweep,
+                        left,
+                        right,
+                        plan,
+                        SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
+                        &sym.charges,
+                        i,
+                        usize::MAX,
+                    )
+                    .unwrap();
+                    (
+                        cpu.two_site(i, &mps, &mpo).unwrap(),
+                        sweep.two_site(i, &mps, &mpo).unwrap(),
+                        small,
+                    )
+                } else {
+                    let left = sweep.left_env(i);
+                    let right = sweep.right_env(i);
+                    let plan = Plan::one_site(
+                        &left.layout,
+                        &right.layout,
+                        &mpo.sites[i],
+                        &sym.charges,
+                        i,
+                    );
+                    let small = GpuBlockOp::new(
+                        sweep,
+                        left,
+                        right,
+                        plan,
+                        SmallSites::One(&mpo.sites[i]),
+                        &sym.charges,
+                        i,
+                        usize::MAX,
+                    )
+                    .unwrap();
+                    (
+                        cpu.one_site(i, &mps, &mpo).unwrap(),
+                        sweep.one_site(i, &mps, &mpo).unwrap(),
+                        small,
+                    )
+                };
+                assert!(
+                    matches!(small_op.0, BlockOpBackend::Cpu(_)),
+                    "expected CpuSmallOp fallback at site {i} (two={two})"
+                );
+                assert!(
+                    matches!(g_op.0, BlockOpBackend::Gpu(_)),
+                    "expected GPU backend at site {i} (two={two})"
+                );
+                let Op::Blocks(c_block) = &c_op else {
+                    unreachable!()
+                };
+                let len = small_op.layout().len;
+                assert_eq!(len, g_op.layout().len);
+                assert_eq!(len, c_block.layout().len);
+
+                let x = random(len);
+                let mut want_cpu = vec![C64::new(0.0, 0.0); len];
+                let mut want_gpu = vec![C64::new(0.0, 0.0); len];
+                let mut got_small = vec![C64::new(0.0, 0.0); len];
+                c_block.apply(&x, &mut want_cpu);
+                g_op.apply(&x, &mut want_gpu);
+                small_op.apply(&x, &mut got_small);
+                let scale = want_cpu.iter().map(|v| v.norm()).fold(1.0, f64::max);
+                assert!(
+                    max_diff(&got_small, &want_cpu) < 1e-12 * scale,
+                    "small vs cpu apply {i} {two}"
+                );
+                assert!(
+                    max_diff(&got_small, &want_gpu) < 1e-12 * scale,
+                    "small vs gpu apply {i} {two}"
+                );
+
+                let (mut ev_cpu, mut ev_gpu, mut ev_small) = (x.clone(), x.clone(), x.clone());
+                c_op.evolve(&mut ev_cpu, 0.6).unwrap();
+                g_op.evolve(&mut ev_gpu, 0.6).unwrap();
+                small_op.evolve(&mut ev_small, 0.6).unwrap();
+                assert!(
+                    max_diff(&ev_small, &ev_cpu) < 1e-10,
+                    "small vs cpu evolve {i} {two}"
+                );
+                assert!(
+                    max_diff(&ev_small, &ev_gpu) < 1e-10,
+                    "small vs gpu evolve {i} {two}"
+                );
+
+                let norm = x.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+                let v0: Vec<C64> = x.iter().map(|v| v / norm).collect();
+                let options = EigenOptions {
+                    tolerance: 1e-10,
+                    max_iterations: 300,
+                    seed: 0,
+                };
+                let eig_cpu = c_op.lowest(&v0, &options).unwrap();
+                let eig_gpu = g_op.lowest(&v0, &options).unwrap();
+                let eig_small = small_op.lowest(&v0, &options).unwrap();
+                assert!(
+                    (eig_small.value - eig_cpu.value).abs() < 1e-9,
+                    "small vs cpu lowest {i} {two}"
+                );
+                assert!(
+                    (eig_small.value - eig_gpu.value).abs() < 1e-9,
+                    "small vs gpu lowest {i} {two}"
+                );
+            }
+
+            cpu.update_left(i, &mps, &mpo).unwrap();
+            gpu.update_left(i, &mps, &mpo).unwrap();
+        }
     }
 }
