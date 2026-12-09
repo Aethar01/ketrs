@@ -98,13 +98,20 @@ def test_mpo_constructors_and_norm_balancing():
             (1, [spin_z(3), spin_z(2)]),
         ],
     )
-    h_exact = (
+    h_exact_msb = (
         np.kron(np.kron(spin_z(2), np.eye(3)), np.eye(2))
         + np.kron(np.kron(np.eye(2), np.eye(3)), spin_x(2))
         + np.kron(np.kron(spin_x(2), spin_z(3)), np.eye(2))
         + np.kron(np.kron(np.eye(2), spin_z(3)), spin_z(2))
     )
-    np.testing.assert_allclose(mpo_alt.to_matrix(), h_exact, atol=1e-12)
+    h_exact_lsb = (
+        np.kron(np.kron(np.eye(2), np.eye(3)), spin_z(2))
+        + np.kron(np.kron(spin_x(2), np.eye(3)), np.eye(2))
+        + np.kron(np.kron(np.eye(2), spin_z(3)), spin_x(2))
+        + np.kron(np.kron(spin_z(2), spin_z(3)), np.eye(2))
+    )
+    np.testing.assert_allclose(mpo_alt.to_matrix(), h_exact_lsb, atol=1e-12)
+    np.testing.assert_allclose(mpo_alt.to_matrix(order="msb"), h_exact_msb, atol=1e-12)
 
     # Compression and norm balancing on long mixed-dim chain (N=25, d in [6, 9, 12]).
     long_dims = [[6, 9, 12][i % 3] for i in range(25)]
@@ -148,11 +155,11 @@ def test_mps_utilities_observables_sampling_and_zip_up():
     exact_exp = float(np.real(sv.conj() @ (h_mat @ sv)))
     assert abs(psi.expectation(mpo) - exact_exp) < 1e-12
 
-    # Local probabilities on complex entangled state.
+    # Local probabilities on complex entangled state (little-endian Fortran order).
     psi_c = ketrs.QuditMps.random(dims, bond=8, seed=29, real=False)
     assert not psi_c.is_real
     probs = psi_c.local_probabilities()
-    svc = psi_c.to_statevector().reshape(dims)
+    svc = psi_c.to_statevector().reshape(dims, order="F")
     for site, d in enumerate(dims):
         axes = tuple(a for a in range(len(dims)) if a != site)
         exact_p = np.sum(np.abs(svc) ** 2, axis=axes)
@@ -356,17 +363,16 @@ def test_unified_default_qubit_circuit_and_hardware_lowering():
 
     sv_std = ketrs.Statevector.from_circuit(qc).amplitudes()
     sv_q = ketrs.QuditStatevector.from_circuit(qc).amplitudes()
+    mps_std = ketrs.MPS.from_circuit(qc).to_statevector().amplitudes()
     mps_q = ketrs.QuditMps.from_circuit(qc).to_statevector()
-    np.testing.assert_allclose(mps_q, sv_q, atol=1e-12)
-    for b0 in range(2):
-        for b1 in range(2):
-            for b2 in range(2):
-                le = b0 | (b1 << 1) | (b2 << 2)
-                be = ((b0 * 2) + b1) * 2 + b2
-                assert abs(sv_std[le] - sv_q[be]) < 1e-12
+    # All four engines share exact little-endian ordering bit-for-bit.
+    np.testing.assert_allclose(sv_q, sv_std, atol=1e-12)
+    np.testing.assert_allclose(mps_std, sv_std, atol=1e-12)
+    np.testing.assert_allclose(mps_q, sv_std, atol=1e-12)
 
-    # Mixed-dim Circuit(dims=[2, 3, 5]) lowers to 6 qubits, optimizes, and
-    # round-trips cleanly through OpenQASM 3 for hardware execution.
+    # Mixed-dim Circuit(dims=[2, 3, 5]) runs natively on unified Statevector and
+    # MPS, and lowers to 6 qubits (binary or Gray), optimizes to pure {CX, 1Q},
+    # and round-trips through OpenQASM 3 for hardware execution.
     dims = [2, 3, 5]
     mixed = (
         ketrs.Circuit(dims=dims)
@@ -381,33 +387,160 @@ def test_unified_default_qubit_circuit_and_hardware_lowering():
     )
     assert mixed.qubit_layout() == [[0], [1, 2], [3, 4, 5]]
     with pytest.raises(ValueError):
-        ketrs.Statevector.from_circuit(mixed)
-    with pytest.raises(ValueError):
         mixed.to_qasm()
 
+    sv_unified = ketrs.Statevector.from_circuit(mixed).amplitudes()
+    mps_unified = ketrs.MPS.from_circuit(mixed).to_statevector().amplitudes()
     sv_native = ketrs.QuditStatevector.from_circuit(mixed).amplitudes()
-    lowered = mixed.to_qubit_circuit()
-    assert lowered.is_qubit
-    assert lowered.n_qubits == 6
+    np.testing.assert_allclose(sv_unified, sv_native, atol=1e-12)
+    np.testing.assert_allclose(mps_unified, sv_native, atol=1e-12)
 
-    sv_low = ketrs.Statevector.from_circuit(lowered).amplitudes()
-    sv_opt = ketrs.Statevector.from_circuit(lowered.optimize()).amplitudes()
-    qasm = lowered.to_qasm()
-    sv_qasm = ketrs.Statevector.from_circuit(ketrs.from_qasm(qasm)).amplitudes()
+    for enc in ("binary", "gray"):
+        lowered = mixed.to_qubit_circuit(encoding=enc)
+        assert lowered.is_qubit
+        assert lowered.n_qubits == 6
 
-    padded_weight = 0.0
-    for q_idx in range(1 << 6):
-        p0 = q_idx & 1
-        p1 = (q_idx >> 1) & 3
-        p2 = (q_idx >> 3) & 7
-        if p0 < dims[0] and p1 < dims[1] and p2 < dims[2]:
-            be = (p0 * dims[1] + p1) * dims[2] + p2
-            assert abs(sv_low[q_idx] - sv_native[be]) < 1e-11
-            assert abs(sv_opt[q_idx] - sv_native[be]) < 1e-11
-            assert abs(sv_qasm[q_idx] - sv_native[be]) < 1e-11
-        else:
-            padded_weight += abs(sv_low[q_idx]) ** 2
-    assert padded_weight < 1e-24
+        sv_low = ketrs.Statevector.from_circuit(lowered).amplitudes()
+        opt_cx = lowered.optimize(3, basis="cx")
+        sv_opt = ketrs.Statevector.from_circuit(opt_cx).amplitudes()
+        qasm = opt_cx.to_qasm()
+        assert "ctrl(" not in qasm
+        sv_qasm = ketrs.Statevector.from_circuit(ketrs.from_qasm(qasm)).amplitudes()
+
+        encode = (lambda j: j ^ (j >> 1)) if enc == "gray" else (lambda j: j)
+        phys_map = {
+            (encode(p0) | (encode(p1) << 1) | (encode(p2) << 3)): (p0 + dims[0] * (p1 + dims[1] * p2))
+            for p0 in range(dims[0])
+            for p1 in range(dims[1])
+            for p2 in range(dims[2])
+        }
+        padded_weight = 0.0
+        for q_idx in range(1 << 6):
+            if q_idx in phys_map:
+                le = phys_map[q_idx]
+                assert abs(sv_low[q_idx] - sv_native[le]) < 1e-11
+                assert abs(sv_opt[q_idx] - sv_native[le]) < 1e-11
+                assert abs(sv_qasm[q_idx] - sv_native[le]) < 1e-11
+            else:
+                padded_weight += abs(sv_low[q_idx]) ** 2
+        assert padded_weight < 1e-24
+
+
+def test_operator_unified_engines_and_hardware_trotter():
+    dims = [2, 3, 2]
+    one_site = {0: 0.4 * spin_z(2), 1: -0.3 * spin_z(3), 2: 0.5 * spin_x(2)}
+    chains = [
+        (0.7, [(0, spin_z(2)), (1, spin_z(3))]),
+        (-0.5, [(1, spin_x(3)), (2, spin_x(2))]),
+        (-0.25, [(0, spin_x(2)), (1, shift_sym(3)), (2, spin_z(2))]),
+    ]
+    op = ketrs.Operator.from_terms(dims, one_site_ops=one_site, local_chains=chains)
+    assert op.dims == dims
+    assert op.n_sites == 3
+    assert not op.is_qubit
+    assert op.is_real
+    assert op.qubit_layout() == [[0], [1, 2], [3]]
+
+    # Exact ground state on unified Statevector & unified MPS using the same Operator.
+    e_sv, gs_sv = ketrs.Statevector.ground_state(op)
+    assert gs_sv.dims == dims
+    assert abs(gs_sv.expectation(op) - e_sv) < 1e-12
+
+    mps = ketrs.MPS(dims)
+    e_mps, _, _ = mps.dmrg(op, max_bond=32)
+    assert abs(e_mps - e_sv) < 1e-10
+    assert abs(mps.expectation(op) - e_sv) < 1e-10
+
+    # Unified MPS TDVP and tdvp_step match unified Statevector.evolve(op, t).
+    sv_t = ketrs.Statevector.product_state(dims, [1, 2, 0])
+    mps_t = ketrs.MPS.product_state(dims, [1, 2, 0])
+    sv_t.evolve(op, 0.3)
+    mps_t.tdvp(op, 0.3, steps=15, max_bond=32)
+    np.testing.assert_allclose(mps_t.to_statevector().amplitudes(), sv_t.amplitudes(), atol=1e-6)
+    assert abs(mps_t.expectation(op) - sv_t.expectation(op)) < 1e-8
+
+    # Binary & Gray FWHT PauliSum compilation match exact Operator evolution,
+    # and Trotter circuit compiles to pure {CX, 1Q} OpenQASM 3.
+    for enc in ("binary", "gray"):
+        ps = op.to_pauli_sum(encoding=enc)
+        assert len(ps) > 0
+        encode = (lambda j: j ^ (j >> 1)) if enc == "gray" else (lambda j: j)
+        q_init = encode(1) | (encode(2) << 1) | (encode(0) << 3)
+        c_init = ketrs.Circuit(4)
+        for q in range(4):
+            if (q_init >> q) & 1:
+                c_init.x(q)
+        sv_ps = ketrs.Statevector.from_circuit(c_init)
+        sv_ps.evolve(ps, 0.3)
+        assert abs(sv_ps.expectation(ps) - sv_t.expectation(op)) < 1e-11
+
+        trot = c_init.copy().extend(op.trotter_qubit_circuit(0.3, steps=10, order=2, encoding=enc))
+        opt = trot.optimize(2, basis="cx")
+        assert "ctrl(" not in opt.to_qasm()
+        sv_trot = ketrs.Statevector.from_circuit(opt)
+        assert abs(sv_trot.inner(sv_ps)) > 0.999
+
+
+def test_qudit_parametric_adjoint_gradients_and_dynamic_trajectories():
+    dims = [2, 3, 4]
+    op = ketrs.Operator.from_terms(
+        dims,
+        one_site_ops={i: (0.2 + 0.1 * i) * spin_z(d) for i, d in enumerate(dims)},
+        local_chains=[
+            (0.6, [(0, spin_x(2)), (1, spin_x(3))]),
+            (-0.4, [(1, spin_z(3)), (2, shift_sym(4))]),
+        ],
+    )
+
+    c = ketrs.Circuit(dims)
+    t0, t1, t2, t3, t4 = c.parameters(5)
+    c.h(0).ry(t0, 0).rx(t1, 1).ry(t2, 2).rz(t3, 1).cp(t4, 0, 2).cx(0, 1).cshift(1, 2)
+
+    theta = [0.35, -0.7, 0.55, 0.9, -0.4]
+    sv0 = ketrs.Statevector(dims)
+    val, grad = sv0.expectation_gradient(c, theta, op)
+    assert grad.shape == (5,)
+
+    # Check exact value and central finite-difference gradient.
+    sv_eval = ketrs.Statevector.from_circuit(c.bind(theta))
+    assert abs(val - sv_eval.expectation(op)) < 1e-12
+    eps = 1e-6
+    for k in range(5):
+        tp = list(theta)
+        tm = list(theta)
+        tp[k] += eps
+        tm[k] -= eps
+        ep = ketrs.Statevector.from_circuit(c.bind(tp)).expectation(op)
+        em = ketrs.Statevector.from_circuit(c.bind(tm)).expectation(op)
+        fd = (ep - em) / (2.0 * eps)
+        assert abs(grad[k] - fd) < 1e-7
+
+    # Dynamic mixed-dimension trajectories: measure qutrit (d=3) -> if_test(outcome==2) -> x(1), reset(0).
+    dyn = ketrs.Circuit([3, 2], n_clbits=2)
+    dyn.dft(0)
+    dyn.measure(0, 0)
+    dyn.if_test(0, 2, ketrs.Circuit([3, 2], n_clbits=2).x(1))
+    dyn.reset(0)
+    dyn.measure(1, 1)
+
+    sv_counts = ketrs.Statevector([3, 2], seed=42).sample_circuit(dyn, 600)
+    mps_counts = ketrs.MPS([3, 2], seed=42).sample_circuit(dyn, 600)
+    for counts in (sv_counts, mps_counts):
+        assert sum(counts.values()) == 600
+        for (c0, c1), _ in counts.items():
+            assert c0 in (0, 1, 2)
+            assert c1 == (1 if c0 == 2 else 0)
+        assert set(counts.keys()) == {(0, 0), (1, 0), (2, 1)}
+
+    # Single-site d=3 Kraus channel (qutrit decay |2> -> |1> with prob 1).
+    k_decay = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype=np.complex128)
+    k_jump = np.array([[0, 0, 0], [0, 0, 1], [0, 0, 0]], dtype=np.complex128)
+    sv_k = ketrs.Statevector.product_state([3, 2], [2, 1], seed=7)
+    idx = sv_k.apply_kraus(0, [k_decay, k_jump])
+    assert idx == 1
+    probs = sv_k.local_probabilities()
+    np.testing.assert_allclose(probs[0], [0.0, 1.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(probs[1], [0.0, 1.0], atol=1e-12)
 
 
 def test_validation_errors():
