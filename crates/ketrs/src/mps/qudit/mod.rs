@@ -271,9 +271,7 @@ impl QuditMps {
                 )));
             }
         }
-        let all_real = tensors
-            .iter()
-            .all(|t| t.data.iter().all(|c| c.im == 0.0));
+        let all_real = tensors.iter().all(|t| t.data.iter().all(|c| c.im == 0.0));
         let storage = if all_real {
             QuditStorage::Real(
                 tensors
@@ -494,9 +492,7 @@ impl QuditMps {
     /// right-to-left truncated SVD sweep, leaving it right-canonical at site `0`.
     pub fn compress(&mut self, max_bond: usize, cutoff: f64) -> Result<(), Error> {
         if max_bond == 0 {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
         if !(cutoff >= 0.0 && cutoff.is_finite()) {
             return Err(Error::InvalidArgument(
@@ -675,17 +671,10 @@ impl QuditMps {
 
     /// Apply `mpo` to `self` via Stoudenmire-White zip-up SVD on a right-canonical
     /// MPS, never materialising dense `(w * chi)` site tensors.
-    pub fn apply_mpo(
-        &self,
-        mpo: &QuditMpo,
-        max_bond: usize,
-        cutoff: f64,
-    ) -> Result<Self, Error> {
+    pub fn apply_mpo(&self, mpo: &QuditMpo, max_bond: usize, cutoff: f64) -> Result<Self, Error> {
         self.check_mpo(mpo)?;
         if max_bond == 0 {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
         if !(cutoff >= 0.0 && cutoff.is_finite()) {
             return Err(Error::InvalidArgument(
@@ -741,9 +730,7 @@ impl QuditMps {
     ) -> Result<(), Error> {
         self.check_mpo(mpo)?;
         if max_bond == 0 {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
         if !(eps >= 0.0 && eps.is_finite()) {
             return Err(Error::InvalidArgument(
@@ -930,7 +917,10 @@ pub(crate) fn compress_sites<T: QuditScalar>(
 }
 
 /// Exact squared norm of `sites`, exploiting canonical form if known.
-pub(crate) fn norm_sqr_sites<T: QuditScalar>(sites: &[SiteTensor<T>], center: Option<usize>) -> f64 {
+pub(crate) fn norm_sqr_sites<T: QuditScalar>(
+    sites: &[SiteTensor<T>],
+    center: Option<usize>,
+) -> f64 {
     if let Some(c) = center {
         return sites[c].data.iter().map(|v| v.norm_sqr()).sum();
     }
@@ -1057,10 +1047,7 @@ fn expand_sites<T: QuditScalar>(sites: &[SiteTensor<T>]) -> Vec<T> {
 }
 
 /// Two neighbouring sites contracted into a flat row-major `(l, d1, d2, r)` vector.
-pub(crate) fn two_site_vector<T: QuditScalar>(
-    a: &SiteTensor<T>,
-    b: &SiteTensor<T>,
-) -> Vec<T> {
+pub(crate) fn two_site_vector<T: QuditScalar>(a: &SiteTensor<T>, b: &SiteTensor<T>) -> Vec<T> {
     let prod = T::q_matmul(a.as_left_matrix(), b.as_right_matrix());
     T::mat_to_row_major(prod.as_ref())
 }
@@ -1205,8 +1192,7 @@ fn sample_right_canonical<T: QuditScalar>(
         .into_par_iter()
         .map(|shot_idx| {
             // Deterministic per-shot SplitMix64 stream.
-            let mut st = seed
-                .wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            let mut st = seed.wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 ^ 0xBF58_476D_1CE4_E5B9;
             let mut next_u01 = || -> f64 {
                 st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1434,10 +1420,7 @@ pub(crate) fn enrich_krylov_sites<T: HasScratch>(
         let b_emb_data = T::mat_to_row_major(b_prod.as_ref());
         let b_emb = MatRef::from_row_major_slice(&b_emb_data, l_b, cols);
 
-        let room = max_bond
-            .min(left_cap[i])
-            .min(cols)
-            .saturating_sub(l_a);
+        let room = max_bond.min(left_cap[i]).min(cols).saturating_sub(l_a);
 
         // Project B_emb off A_emb's row space (two passes for machine precision).
         let new_rows: Vec<T> = if room > 0 {

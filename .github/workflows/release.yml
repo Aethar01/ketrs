@@ -208,11 +208,12 @@ jobs:
           cache=$(cygpath -u "$RUNNER_TOOL_CACHE")/Python
           interpreters=()
           for v in 3.10 3.11 3.12 3.13 3.14 3.15; do
-            dir=$(ls -d "$cache/$v".* | sort -V | tail -1)
-            interpreters+=("$dir/x64/python.exe")
-            if [ -e "$dir/x64-freethreaded/python.exe" ]; then
-              interpreters+=("$dir/x64-freethreaded/python.exe")
-            fi
+            for arch in x64 x64-freethreaded; do
+              py=$(ls -d "$cache/$v".*/"$arch"/python.exe 2>/dev/null | sort -V | tail -1 || true)
+              if [ -n "$py" ]; then
+                interpreters+=("$py")
+              fi
+            done
           done
           maturin build --release --out dist --features gpu -i "${interpreters[@]}"
       - name: Smoke test

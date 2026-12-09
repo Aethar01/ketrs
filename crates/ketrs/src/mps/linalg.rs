@@ -489,7 +489,9 @@ fn try_svd_f64(a: MatRef<'_, f64>, params: Spec<SvdParams, f64>) -> Result<SvdF6
         params,
     )?;
     let s: Vec<f64> = (0..k).map(|i| s.column_vector()[i]).collect();
-    if !(s.iter().all(|x| x.is_finite()) && all_finite_f64(u.as_ref()) && all_finite_f64(v.as_ref()))
+    if !(s.iter().all(|x| x.is_finite())
+        && all_finite_f64(u.as_ref())
+        && all_finite_f64(v.as_ref()))
     {
         return Err(SvdError::NoConvergence);
     }

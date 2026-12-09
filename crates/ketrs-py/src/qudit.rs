@@ -324,10 +324,7 @@ fn build_mps_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditM
 /// - `dict[int, ndarray]`
 /// - sequence of `(site, ndarray)` 2-tuples
 /// - sequence of length `n` of `None | ndarray`
-fn parse_one_site_ops(
-    obj: &Bound<'_, PyAny>,
-    dims: &[usize],
-) -> PyResult<Vec<(usize, Vec<C64>)>> {
+fn parse_one_site_ops(obj: &Bound<'_, PyAny>, dims: &[usize]) -> PyResult<Vec<(usize, Vec<C64>)>> {
     let n = dims.len();
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut out = Vec::with_capacity(dict.len());
@@ -465,8 +462,9 @@ fn parse_local_chain(item: &Bound<'_, PyAny>, dims: &[usize]) -> PyResult<LocalC
                 // Distinguish (coeff, [(site, op), ...]) from (start_site, [op_0, ...]).
                 let is_pair_seq = if ops_seq.len()? > 0 {
                     let head = ops_seq.get_item(0)?;
-                    head.cast::<PyTuple>()
-                        .is_ok_and(|t| t.len() == 2 && t.get_item(0).and_then(|x| x.extract::<usize>()).is_ok())
+                    head.cast::<PyTuple>().is_ok_and(|t| {
+                        t.len() == 2 && t.get_item(0).and_then(|x| x.extract::<usize>()).is_ok()
+                    })
                 } else {
                     true
                 };
@@ -618,14 +616,14 @@ impl PyQuditMpo {
         let list = PyList::empty(py);
         if self.inner.is_real() {
             for t in self.inner.to_real_tensors() {
-                let arr = PyArray1::from_vec(py, t.data)
-                    .reshape([t.left, t.right, t.phys, t.phys])?;
+                let arr =
+                    PyArray1::from_vec(py, t.data).reshape([t.left, t.right, t.phys, t.phys])?;
                 list.append(arr)?;
             }
         } else {
             for t in self.inner.to_dense_tensors() {
-                let arr = PyArray1::from_vec(py, t.data)
-                    .reshape([t.left, t.right, t.phys, t.phys])?;
+                let arr =
+                    PyArray1::from_vec(py, t.data).reshape([t.left, t.right, t.phys, t.phys])?;
                 list.append(arr)?;
             }
         }

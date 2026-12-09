@@ -215,10 +215,7 @@ fn build_mixed_real_hamiltonian(dims: &[usize]) -> QuditMpo {
 #[test]
 fn mpo_from_local_terms_matches_exact_kronecker_and_balances_long_chain() {
     let dims = [2, 3, 4, 2];
-    let one_site = vec![
-        (0, spin_z(2)),
-        (2, spin_x(4)),
-    ];
+    let one_site = vec![(0, spin_z(2)), (2, spin_x(4))];
     let chains = vec![
         LocalChain {
             coeff: C64::new(0.7, 0.0),
@@ -269,10 +266,7 @@ fn mpo_from_local_terms_matches_exact_kronecker_and_balances_long_chain() {
     let long_chains: Vec<LocalChain> = (0..29)
         .map(|i| LocalChain {
             coeff: C64::new(0.5, 0.0),
-            ops: vec![
-                (i, spin_x(long_dims[i])),
-                (i + 1, spin_x(long_dims[i + 1])),
-            ],
+            ops: vec![(i, spin_x(long_dims[i])), (i + 1, spin_x(long_dims[i + 1]))],
         })
         .collect();
     let long_mpo =
@@ -443,7 +437,12 @@ fn dmrg_two_site_and_gse_one_site_match_ed_on_mixed_dims() {
     let dims_c = [2, 3, 2, 3]; // dim = 36
     let mpo_c = QuditMpo::from_local_terms(
         &dims_c,
-        &[(0, spin_z(2)), (1, spin_y(3)), (2, spin_x(2)), (3, spin_z(3))],
+        &[
+            (0, spin_z(2)),
+            (1, spin_y(3)),
+            (2, spin_x(2)),
+            (3, spin_z(3)),
+        ],
         &[
             LocalChain {
                 coeff: C64::new(0.7, 0.0),
@@ -618,7 +617,12 @@ fn tdvp_two_site_and_gse_one_site_and_ramp_match_exact_expm() {
     // 3. Time-dependent ramp H(t) = (1 - s) H_A + s H_B via tdvp_step.
     let mpo_a = QuditMpo::from_local_terms(
         &dims,
-        &[(0, spin_z(2)), (1, spin_z(3)), (2, spin_z(2)), (3, spin_z(3))],
+        &[
+            (0, spin_z(2)),
+            (1, spin_z(3)),
+            (2, spin_z(2)),
+            (3, spin_z(3)),
+        ],
         &[],
         1e-12,
         None,

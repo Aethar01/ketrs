@@ -85,9 +85,7 @@ impl QuditMps {
             self.check_mpo(g)?;
         }
         if options.max_bond == 0 {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
         if !(options.cutoff >= 0.0 && options.cutoff.is_finite()) {
             return Err(Error::InvalidArgument(
@@ -110,9 +108,7 @@ impl QuditMps {
             self.promote_to_complex();
         }
         match &mut self.storage {
-            QuditStorage::Real(sites) => {
-                dmrg_impl(sites, &mut self.center, mpo, options, gse_mpo)
-            }
+            QuditStorage::Real(sites) => dmrg_impl(sites, &mut self.center, mpo, options, gse_mpo),
             QuditStorage::Complex(sites) => {
                 dmrg_impl(sites, &mut self.center, mpo, options, gse_mpo)
             }
@@ -223,7 +219,8 @@ fn dmrg_impl<T: HasScratch>(
                 let l_env = left_envs[i].as_ref().expect("left env");
                 let r_env = right_envs[i].as_ref().expect("right env");
                 let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i], is_real, l, r);
-                let (e_site, x) = lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
+                let (e_site, x) =
+                    lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
                 energy = e_site;
                 sites[i].data = x;
 
@@ -245,8 +242,7 @@ fn dmrg_impl<T: HasScratch>(
                         data: T::mat_to_row_major(next_prod.as_ref()),
                     };
                     let l_prev = left_envs[i].as_ref().expect("left env");
-                    left_envs[i + 1] =
-                        Some(update_left(l_prev, &sites[i], &mpo.sites[i], is_real));
+                    left_envs[i + 1] = Some(update_left(l_prev, &sites[i], &mpo.sites[i], is_real));
                     right_envs[i] = None;
                 }
             }
@@ -279,7 +275,8 @@ fn dmrg_impl<T: HasScratch>(
                 let l_env = left_envs[i].as_ref().expect("left env");
                 let r_env = right_envs[i].as_ref().expect("right env");
                 let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i], is_real, l, r);
-                let (e_site, x) = lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
+                let (e_site, x) =
+                    lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
                 energy = e_site;
                 sites[i].data = x;
 

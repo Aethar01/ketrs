@@ -224,9 +224,7 @@ fn validate_step_options(
         return Err(Error::InvalidArgument("dt must be finite".into()));
     }
     if max_bond == 0 {
-        return Err(Error::InvalidArgument(
-            "max_bond must be at least 1".into(),
-        ));
+        return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
     }
     if !(cutoff >= 0.0 && cutoff.is_finite()) {
         return Err(Error::InvalidArgument(
@@ -390,14 +388,7 @@ fn tdvp_sweep_c64(
                 let (l1, r1) = (sites[i + 1].left, sites[i + 1].right);
                 let l_env1 = left_envs[i + 1].as_ref().expect("left env");
                 let r_env1 = right_envs[i + 1].as_ref().expect("right env");
-                let op1 = EffectiveOneSite::new(
-                    l_env1,
-                    r_env1,
-                    &mpo.sites[i + 1],
-                    is_real,
-                    l1,
-                    r1,
-                );
+                let op1 = EffectiveOneSite::new(l_env1, r_env1, &mpo.sites[i + 1], is_real, l1, r1);
                 krylov_expm(&op1, &mut sites[i + 1].data, -half, options.krylov_dim)?;
                 right_envs[i + 1] = None;
             }

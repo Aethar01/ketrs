@@ -391,9 +391,7 @@ impl QuditMpo {
         if let Some(mb) = max_bond
             && mb == 0
         {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
 
         // Accumulate 1-site operators (and single-site or scalar chains).
@@ -521,24 +519,28 @@ impl QuditMpo {
         }
 
         let mut raw_entries: Vec<Vec<QuditMpoEntry>> = vec![Vec::new(); n];
-        let push_mat =
-            |dst: &mut Vec<QuditMpoEntry>, a: usize, b: usize, d: usize, scale: C64, mat: &[C64]| {
-                for p_out in 0..d {
-                    let row = p_out * d;
-                    for p_in in 0..d {
-                        let v = scale * mat[row + p_in];
-                        if v != ZERO {
-                            dst.push(QuditMpoEntry {
-                                left: a,
-                                right: b,
-                                p_out,
-                                p_in,
-                                coeff: v,
-                            });
-                        }
+        let push_mat = |dst: &mut Vec<QuditMpoEntry>,
+                        a: usize,
+                        b: usize,
+                        d: usize,
+                        scale: C64,
+                        mat: &[C64]| {
+            for p_out in 0..d {
+                let row = p_out * d;
+                for p_in in 0..d {
+                    let v = scale * mat[row + p_in];
+                    if v != ZERO {
+                        dst.push(QuditMpoEntry {
+                            left: a,
+                            right: b,
+                            p_out,
+                            p_in,
+                            coeff: v,
+                        });
                     }
                 }
-            };
+            }
+        };
         let push_identity = |dst: &mut Vec<QuditMpoEntry>, a: usize, b: usize, d: usize| {
             for p in 0..d {
                 dst.push(QuditMpoEntry {
@@ -642,9 +644,7 @@ impl QuditMpo {
         if let Some(mb) = max_bond
             && mb == 0
         {
-            return Err(Error::InvalidArgument(
-                "max_bond must be at least 1".into(),
-            ));
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
         if self.sites.len() <= 1 {
             return Ok(self.clone());
