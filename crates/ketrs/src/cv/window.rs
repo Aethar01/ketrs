@@ -13,8 +13,8 @@ use super::arg::Arg;
 use super::circuit::{Measurement, ModeCircuit, ModeOp};
 use super::fixed_n::{
     DimTable, FixedNFockState, apply_cross_kerr_rec, apply_diagonal_one_mode,
-    build_two_mode_blocks, build_two_mode_blocks_into, extend_two_mode_blocks_into,
-    givens_decompose, pattern_index, visit_mode_occ,
+    apply_two_mode_blocks_incremental, build_two_mode_blocks, build_two_mode_blocks_into,
+    extend_two_mode_blocks_into, givens_decompose, visit_mode_occ,
 };
 use super::fock::{
     HeterodyneScratch, HomodyneScratch, PackedDiffBlocks, PackedSumBlocks, PrecompiledQuadProduct2,
@@ -28,13 +28,15 @@ use super::fock::{
 use super::fock_ops::{
     QuadEigen, beam_splitter_blocks, beam_splitter_blocks_into, cached_quad_eigen,
     cubic_phase_matrix, cubic_phase_matrix_into, displacement_matrix, displacement_matrix_into,
-    fock_sqrt_tables, quadratic_phase_matrix, quadratic_phase_matrix_into, squeezing_matrix,
-    squeezing_matrix_into, two_mode_squeezing_blocks, two_mode_squeezing_blocks_into,
+    fock_sqrt_tables, quadratic_phase_matrix, quadratic_phase_matrix_into, squeezing_matrix_into,
+    squeezing_parity_blocks, two_mode_squeezing_blocks, two_mode_squeezing_blocks_into,
 };
 use super::gate::{ModeGate, TwoModeGate};
 use super::noise::{CvChannel, amp_kraus_diags, loss_kraus_diags};
 use super::state::ModeState;
 use crate::error::Error;
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1014,6 +1016,7 @@ enum FixedNOp {
     RotationStatic {
         slot: u32,
         phi: f64,
+        table_idx: u32,
     },
     RotationDynamic {
         slot: u32,
@@ -1022,6 +1025,7 @@ enum FixedNOp {
     KerrStatic {
         slot: u32,
         kappa: f64,
+        table_idx: u32,
     },
     KerrDynamic {
         slot: u32,
@@ -1070,6 +1074,7 @@ struct CompiledFixedNWindowPlan {
     max_w: usize,
     init_max_n: usize,
     n_results: usize,
+    phase_tables: Vec<Vec<C64>>,
     two_mode_ops: Vec<PrecompTwoMode>,
     ops: Vec<FixedNOp>,
 }
@@ -1091,10 +1096,6 @@ struct FixedNWindowWorkspace {
     static_block_ext: Vec<Vec<Vec<C64>>>,
     static_block_ext_bytes: usize,
     dyn_blocks: Vec<Vec<C64>>,
-    other_modes: Vec<usize>,
-    pat: Vec<usize>,
-    buf_in: Vec<C64>,
-    idxs: Vec<usize>,
 }
 
 impl FixedNWindowWorkspace {
@@ -1126,10 +1127,6 @@ impl FixedNWindowWorkspace {
             static_block_ext: vec![Vec::new(); plan.two_mode_ops.len()],
             static_block_ext_bytes: 0,
             dyn_blocks: Vec::new(),
-            other_modes: Vec::with_capacity(max_w),
-            pat: vec![0usize; max_w],
-            buf_in: vec![zero; max_n + 1],
-            idxs: vec![0usize; max_n + 1],
         })
     }
 
@@ -1155,8 +1152,6 @@ impl FixedNWindowWorkspace {
             self.probs.resize(target_n + 1, 0.0);
             self.jump_probs.resize(target_n + 1, 0.0);
             self.kraus_coeffs.resize(target_n + 1, 0.0);
-            self.buf_in.resize(target_n + 1, zero);
-            self.idxs.resize(target_n + 1, 0);
             self.max_n = target_n;
         }
         let needed = self.dims.dim(w, n);
@@ -1172,123 +1167,6 @@ impl FixedNWindowWorkspace {
         }
         Ok(())
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_two_mode_blocks_fixed_n(
-    w: usize,
-    n: usize,
-    a: usize,
-    b: usize,
-    dims: &DimTable,
-    blocks: &[Vec<C64>],
-    amps: &mut [C64],
-    scratch: &mut [C64],
-    other_modes: &mut Vec<usize>,
-    pat: &mut [usize],
-    buf_in: &mut [C64],
-    idxs: &mut [usize],
-) {
-    if n == 0 {
-        return;
-    }
-    let zero = C64::new(0.0, 0.0);
-    if w == 2 {
-        let block = &blocks[n];
-        let s1 = n + 1;
-        for out_k in 0..s1 {
-            let dst_idx = if a == 0 { n - out_k } else { out_k };
-            let mut acc = zero;
-            let row = out_k * s1;
-            for in_k in 0..s1 {
-                let src_idx = if a == 0 { n - in_k } else { in_k };
-                acc += block[row + in_k] * amps[src_idx];
-            }
-            scratch[dst_idx] = acc;
-        }
-        amps[..s1].copy_from_slice(&scratch[..s1]);
-        return;
-    }
-
-    other_modes.clear();
-    for i in 0..w {
-        if i != a && i != b {
-            other_modes.push(i);
-        }
-    }
-    pat[..w].fill(0);
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_other(
-        pos: usize,
-        other_modes: &[usize],
-        rem_budget: usize,
-        a: usize,
-        b: usize,
-        pat: &mut [usize],
-        dims: &DimTable,
-        blocks: &[Vec<C64>],
-        amps: &mut [C64],
-        buf_in: &mut [C64],
-        idxs: &mut [usize],
-    ) {
-        if pos == other_modes.len() {
-            let s = rem_budget;
-            if s == 0 {
-                return;
-            }
-            let s1 = s + 1;
-            for k in 0..s1 {
-                pat[a] = k;
-                pat[b] = s - k;
-                let idx = pattern_index(dims, pat);
-                idxs[k] = idx;
-                buf_in[k] = amps[idx];
-            }
-            let block = &blocks[s];
-            for out_k in 0..s1 {
-                let row = out_k * s1;
-                let mut acc = C64::new(0.0, 0.0);
-                for in_k in 0..s1 {
-                    acc += block[row + in_k] * buf_in[in_k];
-                }
-                amps[idxs[out_k]] = acc;
-            }
-            return;
-        }
-        let mode = other_modes[pos];
-        for occ in 0..=rem_budget {
-            pat[mode] = occ;
-            walk_other(
-                pos + 1,
-                other_modes,
-                rem_budget - occ,
-                a,
-                b,
-                pat,
-                dims,
-                blocks,
-                amps,
-                buf_in,
-                idxs,
-            );
-        }
-        pat[mode] = 0;
-    }
-
-    walk_other(
-        0,
-        other_modes,
-        n,
-        a,
-        b,
-        &mut pat[..w],
-        dims,
-        blocks,
-        amps,
-        buf_in,
-        idxs,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,6 +1308,26 @@ impl CompiledFixedNWindowPlan {
         let last_use = compute_last_use_scheduled(m, circuit_ops, order);
         let precomp_max_n = total_input_n.min(FIXED_N_PRECOMP_MAX_N);
 
+        let mut phase_tables: Vec<Vec<C64>> = Vec::new();
+        let mut phase_cache: HashMap<(u8, u64), u32> = HashMap::new();
+        let mut get_phase_table = |is_kerr: bool, val: f64| -> u32 {
+            let key = (u8::from(is_kerr), norm_f64_bits(val));
+            *phase_cache.entry(key).or_insert_with(|| {
+                let idx = phase_tables.len() as u32;
+                let table = if is_kerr {
+                    (0..=precomp_max_n)
+                        .map(|n| C64::from_polar(1.0, val * ((n * n) as f64)))
+                        .collect()
+                } else {
+                    (0..=precomp_max_n)
+                        .map(|n| C64::from_polar(1.0, val * (n as f64)))
+                        .collect()
+                };
+                phase_tables.push(table);
+                idx
+            })
+        };
+
         let mut two_mode_ops: Vec<PrecompTwoMode> = Vec::new();
         let mut two_mode_cache: HashMap<[u64; 8], u32> = HashMap::new();
         let mut get_two_mode = |u2: [C64; 4]| -> u32 {
@@ -1474,7 +1372,12 @@ impl CompiledFixedNWindowPlan {
                         ModeGate::Rotation { phi } => {
                             if let Some(v) = phi.value() {
                                 if v != 0.0 {
-                                    ops.push(FixedNOp::RotationStatic { slot, phi: v });
+                                    let table_idx = get_phase_table(false, v);
+                                    ops.push(FixedNOp::RotationStatic {
+                                        slot,
+                                        phi: v,
+                                        table_idx,
+                                    });
                                 }
                             } else {
                                 ops.push(FixedNOp::RotationDynamic { slot, phi });
@@ -1483,7 +1386,12 @@ impl CompiledFixedNWindowPlan {
                         ModeGate::Kerr { kappa } => {
                             if let Some(v) = kappa.value() {
                                 if v != 0.0 {
-                                    ops.push(FixedNOp::KerrStatic { slot, kappa: v });
+                                    let table_idx = get_phase_table(true, v);
+                                    ops.push(FixedNOp::KerrStatic {
+                                        slot,
+                                        kappa: v,
+                                        table_idx,
+                                    });
                                 }
                             } else {
                                 ops.push(FixedNOp::KerrDynamic { slot, kappa });
@@ -1567,9 +1475,11 @@ impl CompiledFixedNWindowPlan {
                     if k == 1 {
                         let phi = matrix[0].arg();
                         if phi != 0.0 {
+                            let table_idx = get_phase_table(false, phi);
                             ops.push(FixedNOp::RotationStatic {
                                 slot: local_modes[0],
                                 phi,
+                                table_idx,
                             });
                         }
                     } else if k == 2 {
@@ -1584,9 +1494,11 @@ impl CompiledFixedNWindowPlan {
                         let (givens_ops, diag_phases) = givens_decompose(matrix, k);
                         for (i, &phi) in diag_phases.iter().enumerate() {
                             if phi.abs() > 1e-15 {
+                                let table_idx = get_phase_table(false, phi);
                                 ops.push(FixedNOp::RotationStatic {
                                     slot: local_modes[i],
                                     phi,
+                                    table_idx,
                                 });
                             }
                         }
@@ -1660,6 +1572,7 @@ impl CompiledFixedNWindowPlan {
             max_w,
             init_max_n,
             n_results: circuit.n_results(),
+            phase_tables,
             two_mode_ops,
             ops,
         }))
@@ -1705,18 +1618,28 @@ impl CompiledFixedNWindowPlan {
                         cur_n = new_n;
                     }
                 }
-                FixedNOp::RotationStatic { slot, phi } => {
+                FixedNOp::RotationStatic {
+                    slot,
+                    phi,
+                    table_idx,
+                } => {
                     if cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
-                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
-                            *p = C64::from_polar(1.0, phi * (n as f64));
-                        }
+                        let table = &self.phase_tables[table_idx as usize];
+                        let phases: &[C64] = if cur_n < table.len() {
+                            &table[..=cur_n]
+                        } else {
+                            for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                                *p = C64::from_polar(1.0, phi * (n as f64));
+                            }
+                            &ws.phases[..=cur_n]
+                        };
                         apply_diagonal_one_mode(
                             cur_w,
                             cur_n,
                             slot as usize,
                             &ws.dims,
-                            &ws.phases[..=cur_n],
+                            phases,
                             &mut ws.amps[..cur_len],
                         );
                     }
@@ -1743,18 +1666,28 @@ impl CompiledFixedNWindowPlan {
                         );
                     }
                 }
-                FixedNOp::KerrStatic { slot, kappa } => {
+                FixedNOp::KerrStatic {
+                    slot,
+                    kappa,
+                    table_idx,
+                } => {
                     if cur_n > 0 {
                         let cur_len = ws.dims.dim(cur_w, cur_n);
-                        for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
-                            *p = C64::from_polar(1.0, kappa * ((n * n) as f64));
-                        }
+                        let table = &self.phase_tables[table_idx as usize];
+                        let phases: &[C64] = if cur_n < table.len() {
+                            &table[..=cur_n]
+                        } else {
+                            for (n, p) in ws.phases[..=cur_n].iter_mut().enumerate() {
+                                *p = C64::from_polar(1.0, kappa * ((n * n) as f64));
+                            }
+                            &ws.phases[..=cur_n]
+                        };
                         apply_diagonal_one_mode(
                             cur_w,
                             cur_n,
                             slot as usize,
                             &ws.dims,
-                            &ws.phases[..=cur_n],
+                            phases,
                             &mut ws.amps[..cur_len],
                         );
                     }
@@ -1875,7 +1808,7 @@ impl CompiledFixedNWindowPlan {
                                 &ws.dyn_blocks
                             }
                         };
-                        apply_two_mode_blocks_fixed_n(
+                        apply_two_mode_blocks_incremental(
                             cur_w,
                             cur_n,
                             slot_a as usize,
@@ -1883,11 +1816,7 @@ impl CompiledFixedNWindowPlan {
                             &ws.dims,
                             blocks,
                             &mut ws.amps[..cur_len],
-                            &mut ws.scratch[..cur_len],
-                            &mut ws.other_modes,
-                            &mut ws.pat,
-                            &mut ws.buf_in,
-                            &mut ws.idxs,
+                            false,
                         );
                     }
                 }
@@ -1910,7 +1839,7 @@ impl CompiledFixedNWindowPlan {
                         let r = C64::from_polar(tv.sin(), pv);
                         let u2 = [t, -r.conj(), r, t];
                         build_two_mode_blocks_into(&u2, cur_n, &mut ws.dyn_blocks, &ws.sqrt_t);
-                        apply_two_mode_blocks_fixed_n(
+                        apply_two_mode_blocks_incremental(
                             cur_w,
                             cur_n,
                             slot_a as usize,
@@ -1918,11 +1847,7 @@ impl CompiledFixedNWindowPlan {
                             &ws.dims,
                             &ws.dyn_blocks,
                             &mut ws.amps[..cur_len],
-                            &mut ws.scratch[..cur_len],
-                            &mut ws.other_modes,
-                            &mut ws.pat,
-                            &mut ws.buf_in,
-                            &mut ws.idxs,
+                            false,
                         );
                     }
                 }
@@ -2239,6 +2164,10 @@ enum CompiledOp {
         slot: u32,
         mat_idx: u32,
     },
+    Parity1 {
+        slot: u32,
+        pair_idx: u32,
+    },
     CrossKerr {
         slot_a: u32,
         slot_b: u32,
@@ -2322,6 +2251,7 @@ struct CompiledWindowPlan {
     input_states: Vec<Vec<C64>>,
     phase_tables: Vec<Vec<C64>>,
     dense_mats: Vec<Vec<C64>>,
+    parity_mats: Vec<(Vec<C64>, Vec<C64>)>,
     sum_blocks: Vec<PackedSumBlocks>,
     diff_blocks: Vec<PackedDiffBlocks>,
     quad_ops: Vec<PrecompiledQuadProduct2>,
@@ -2452,6 +2382,8 @@ impl CompiledWindowPlan {
         let mut phase_cache: HashMap<(u8, u64), u32> = HashMap::new();
         let mut dense_mats: Vec<Vec<C64>> = Vec::new();
         let mut dense_cache: HashMap<(u8, u64, u64), u32> = HashMap::new();
+        let mut parity_mats: Vec<(Vec<C64>, Vec<C64>)> = Vec::new();
+        let mut parity_cache: HashMap<(u64, u64), u32> = HashMap::new();
         let mut sum_blocks: Vec<PackedSumBlocks> = Vec::new();
         let mut bs_cache: HashMap<(u64, u64), u32> = HashMap::new();
         let mut givens_cache: HashMap<[u64; 8], u32> = HashMap::new();
@@ -2578,13 +2510,13 @@ impl CompiledWindowPlan {
                         ModeGate::Squeezing { r, phi } => {
                             if let (Some(rv), Some(pv)) = (r.value(), phi.value()) {
                                 if rv != 0.0 {
-                                    let key = (1u8, norm_f64_bits(rv), norm_f64_bits(pv));
-                                    let mat_idx = *dense_cache.entry(key).or_insert_with(|| {
-                                        let idx = dense_mats.len() as u32;
-                                        dense_mats.push(squeezing_matrix(rv, pv, cutoff));
+                                    let key = (norm_f64_bits(rv), norm_f64_bits(pv));
+                                    let pair_idx = *parity_cache.entry(key).or_insert_with(|| {
+                                        let idx = parity_mats.len() as u32;
+                                        parity_mats.push(squeezing_parity_blocks(rv, pv, cutoff));
                                         idx
                                     });
-                                    compiled_ops.push(CompiledOp::Dense1 { slot, mat_idx });
+                                    compiled_ops.push(CompiledOp::Parity1 { slot, pair_idx });
                                 }
                             } else {
                                 let gate_idx = dyn_gates.len() as u32;
@@ -3017,6 +2949,7 @@ impl CompiledWindowPlan {
             input_states,
             phase_tables,
             dense_mats,
+            parity_mats,
             sum_blocks,
             diff_blocks,
             quad_ops,
@@ -3121,6 +3054,17 @@ impl CompiledWindowPlan {
                         d,
                         self.pow_d[slot as usize],
                         &self.dense_mats[mat_idx as usize],
+                        &mut ws.scratch[..cur_len],
+                    );
+                }
+                CompiledOp::Parity1 { slot, pair_idx } => {
+                    let (ref ue, ref uo) = self.parity_mats[pair_idx as usize];
+                    apply_parity_1_slice(
+                        &mut ws.amps[..cur_len],
+                        d,
+                        self.pow_d[slot as usize],
+                        ue,
+                        uo,
                         &mut ws.scratch[..cur_len],
                     );
                 }
@@ -3632,6 +3576,134 @@ impl CompiledWindowPlan {
             }
         }
         Ok(results)
+    }
+}
+
+/// Apply a parity-preserving single-mode unitary (such as squeezing) split into
+/// even (`d_even × d_even`) and odd (`d_odd × d_odd`) blocks using `Par::Seq`
+/// `faer` GEMMs and the caller's reusable `scratch` buffer.
+fn apply_parity_1_slice(
+    amps: &mut [C64],
+    d: usize,
+    stride: usize,
+    u_even: &[C64],
+    u_odd: &[C64],
+    scratch: &mut [C64],
+) {
+    let d_even = d.div_ceil(2);
+    let d_odd = d / 2;
+    let one = C64::new(1.0, 0.0);
+    let ue_mat = MatRef::from_row_major_slice(u_even, d_even, d_even);
+    let uo_mat = MatRef::from_row_major_slice(u_odd, d_odd, d_odd);
+
+    if stride == 1 {
+        let n_outer = amps.len() / d;
+        if n_outer == 1 {
+            for r in 0..d_even {
+                let mut acc = C64::new(0.0, 0.0);
+                let row = r * d_even;
+                for c in 0..d_even {
+                    acc += u_even[row + c] * amps[2 * c];
+                }
+                scratch[2 * r] = acc;
+            }
+            for r in 0..d_odd {
+                let mut acc = C64::new(0.0, 0.0);
+                let row = r * d_odd;
+                for c in 0..d_odd {
+                    acc += u_odd[row + c] * amps[2 * c + 1];
+                }
+                scratch[2 * r + 1] = acc;
+            }
+            amps.copy_from_slice(&scratch[..d]);
+            return;
+        }
+        let tile = (n_outer / 2).clamp(1, 128);
+        for c0 in (0..n_outer).step_by(tile) {
+            let cols = (n_outer - c0).min(tile);
+            let half = d_even * cols;
+            let (in_buf, out_buf) = scratch.split_at_mut(half);
+            // Even block (col-major: col `c` holds `d_even` entries)
+            for c in 0..cols {
+                let base = (c0 + c) * d;
+                let dst = c * d_even;
+                for r in 0..d_even {
+                    in_buf[dst + r] = amps[base + 2 * r];
+                }
+            }
+            {
+                let in_m = MatRef::from_column_major_slice(in_buf, d_even, cols);
+                let out_m =
+                    MatMut::from_column_major_slice_mut(&mut out_buf[..half], d_even, cols);
+                faer_matmul(out_m, Accum::Replace, ue_mat, in_m, one, Par::Seq);
+            }
+            for c in 0..cols {
+                let base = (c0 + c) * d;
+                let src = c * d_even;
+                for r in 0..d_even {
+                    amps[base + 2 * r] = out_buf[src + r];
+                }
+            }
+            // Odd block
+            if d_odd > 0 {
+                let odd_len = d_odd * cols;
+                for c in 0..cols {
+                    let base = (c0 + c) * d + 1;
+                    let dst = c * d_odd;
+                    for r in 0..d_odd {
+                        in_buf[dst + r] = amps[base + 2 * r];
+                    }
+                }
+                {
+                    let in_m = MatRef::from_column_major_slice(&in_buf[..odd_len], d_odd, cols);
+                    let out_m =
+                        MatMut::from_column_major_slice_mut(&mut out_buf[..odd_len], d_odd, cols);
+                    faer_matmul(out_m, Accum::Replace, uo_mat, in_m, one, Par::Seq);
+                }
+                for c in 0..cols {
+                    let base = (c0 + c) * d + 1;
+                    let src = c * d_odd;
+                    for r in 0..d_odd {
+                        amps[base + 2 * r] = out_buf[src + r];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let block = stride * d;
+    for chunk in amps.chunks_exact_mut(block) {
+        {
+            let in_e = MatRef::from_row_major_slice_with_stride(chunk, d_even, stride, 2 * stride);
+            let out_e =
+                MatMut::from_row_major_slice_mut(&mut scratch[..d_even * stride], d_even, stride);
+            faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
+        }
+        for r in 0..d_even {
+            chunk[(2 * r) * stride..(2 * r + 1) * stride]
+                .copy_from_slice(&scratch[r * stride..(r + 1) * stride]);
+        }
+        if d_odd > 0 {
+            {
+                let in_o = MatRef::from_row_major_slice_with_stride(
+                    &chunk[stride..],
+                    d_odd,
+                    stride,
+                    2 * stride,
+                );
+                let out_o = MatMut::from_row_major_slice_mut(
+                    &mut scratch[..d_odd * stride],
+                    d_odd,
+                    stride,
+                );
+                faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
+            }
+            for r in 0..d_odd {
+                chunk[(2 * r + 1) * stride..(2 * r + 2) * stride]
+                    .copy_from_slice(&scratch[r * stride..(r + 1) * stride]);
+            }
+        }
     }
 }
 

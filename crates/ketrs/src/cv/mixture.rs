@@ -62,15 +62,11 @@ impl Default for MixtureOptions {
     }
 }
 
-/// One Gaussian component in the overflow-free `(c̃, a, b)` representation:
-/// `μ = a + i b`, `c̃ = c · exp(½ b^T V^{-1} b)`.
-#[derive(Clone, Debug)]
-struct Term {
+/// Per-term metadata in the flattened `(c̃, cov_id)` SoA layout; real and
+/// imaginary means live in contiguous `n_terms × dim` buffers on [`GaussianMixture`].
+#[derive(Clone, Copy, Debug)]
+struct TermMeta {
     w_tilde: C64,
-    a: Vec<f64>,
-    b: Vec<f64>,
-    /// Index into `GaussianMixture::covs` (usually `0` for shared-covariance
-    /// states such as cat, GKP, coherent, squeezed, and thermal states).
     cov_id: usize,
 }
 
@@ -83,7 +79,11 @@ pub struct GaussianMixture {
     /// Distinct real symmetric PD `2m × 2m` covariance matrices (`xxpp` ordering).
     /// Most bosonic qubit states (cat, GKP, Gaussian) have `covs.len() == 1`.
     covs: Vec<Vec<f64>>,
-    terms: Vec<Term>,
+    meta: Vec<TermMeta>,
+    /// Flat contiguous real mean coordinates (`meta.len() * 2 * n_modes`).
+    a: Vec<f64>,
+    /// Flat contiguous imaginary mean coordinates (`meta.len() * 2 * n_modes`).
+    b: Vec<f64>,
     options: MixtureOptions,
     /// Cumulative upper bound on L1 weight pruned during preparation and
     /// post-measurement compression.
@@ -101,12 +101,12 @@ impl GaussianMixture {
         GaussianMixture {
             n_modes,
             covs: vec![cov],
-            terms: vec![Term {
+            meta: vec![TermMeta {
                 w_tilde: C64::new(1.0, 0.0),
-                a: vec![0.0; dim],
-                b: vec![0.0; dim],
                 cov_id: 0,
             }],
+            a: vec![0.0; dim],
+            b: vec![0.0; dim],
             options,
             error_bound: 0.0,
         }
@@ -133,18 +133,13 @@ impl GaussianMixture {
             total_err += err;
         }
 
-        // Build tensor-product terms, pruning negligible cross-mode products
-        // immediately so multi-mode GKP/cat/Fock inputs stay compact with
-        // bounded error, then lazily intern only the covariance combinations
-        // referenced by surviving terms.
+        // Build tensor-product terms directly into flat contiguous buffers,
+        // pruning negligible cross-mode products immediately.
         let dim = 2 * m;
-        #[allow(clippy::type_complexity)]
-        let mut terms: Vec<(C64, Vec<f64>, Vec<f64>, Vec<usize>)> = vec![(
-            C64::new(1.0, 0.0),
-            vec![0.0; dim],
-            vec![0.0; dim],
-            Vec::with_capacity(m),
-        )];
+        let mut w_tildes = vec![C64::new(1.0, 0.0)];
+        let mut a_flat = vec![0.0f64; dim];
+        let mut b_flat = vec![0.0f64; dim];
+        let mut cid_flat: Vec<usize> = Vec::new();
         let mut max_prefix = 1.0f64;
         for (mode, (_, m_terms)) in per_mode.iter().enumerate() {
             let max_mode = m_terms
@@ -154,41 +149,55 @@ impl GaussianMixture {
                 .max(1e-30);
             let next_max = max_prefix * max_mode;
             let prod_cutoff = options.prune_tol * 0.25 * next_max;
-            let mut next = Vec::new();
-            for (w0, a0, b0, c0) in &terms {
+            let prev_n = w_tildes.len();
+            let est = prev_n.saturating_mul(m_terms.len());
+            let mut next_w = Vec::with_capacity(est);
+            let mut next_a = Vec::with_capacity(est.saturating_mul(dim));
+            let mut next_b = Vec::with_capacity(est.saturating_mul(dim));
+            let mut next_cid = Vec::with_capacity(est.saturating_mul(mode + 1));
+            for idx0 in 0..prev_n {
+                let w0 = w_tildes[idx0];
                 let w0_norm = w0.norm();
+                let a0 = &a_flat[idx0 * dim..(idx0 + 1) * dim];
+                let b0 = &b_flat[idx0 * dim..(idx0 + 1) * dim];
+                let c0 = &cid_flat[idx0 * mode..(idx0 + 1) * mode];
                 for &(wt, at, bt, cid) in m_terms {
-                    let w = *w0 * wt;
                     let w_norm = w0_norm * wt.norm();
                     if w_norm < prod_cutoff {
                         total_err += w_norm;
                         continue;
                     }
-                    let mut a = a0.clone();
-                    let mut b = b0.clone();
-                    let mut c = c0.clone();
-                    a[mode] = at[0];
-                    a[m + mode] = at[1];
-                    b[mode] = bt[0];
-                    b[m + mode] = bt[1];
-                    c.push(cid);
-                    next.push((w, a, b, c));
+                    let off = next_a.len();
+                    next_w.push(w0 * wt);
+                    next_a.extend_from_slice(a0);
+                    next_b.extend_from_slice(b0);
+                    next_a[off + mode] = at[0];
+                    next_a[off + m + mode] = at[1];
+                    next_b[off + mode] = bt[0];
+                    next_b[off + m + mode] = bt[1];
+                    next_cid.extend_from_slice(c0);
+                    next_cid.push(cid);
                 }
             }
             max_prefix = next_max;
-            terms = next;
+            w_tildes = next_w;
+            a_flat = next_a;
+            b_flat = next_b;
+            cid_flat = next_cid;
         }
 
+        let n_terms = w_tildes.len();
         let mut cov_map: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut covs: Vec<Vec<f64>> = Vec::new();
-        let mut final_terms = Vec::with_capacity(terms.len());
-        for (w_tilde, a, b, cid_vec) in terms {
-            let cov_id = if let Some(&id) = cov_map.get(&cid_vec) {
+        let mut meta = Vec::with_capacity(n_terms);
+        for (i, w_tilde) in w_tildes.into_iter().enumerate() {
+            let cid_slice = &cid_flat[i * m..(i + 1) * m];
+            let cov_id = if let Some(&id) = cov_map.get(cid_slice) {
                 id
             } else {
                 let id = covs.len();
                 let mut full = vec![0.0; dim * dim];
-                for (mode, &cid) in cid_vec.iter().enumerate() {
+                for (mode, &cid) in cid_slice.iter().enumerate() {
                     let c2 = per_mode[mode].0[cid];
                     let ix = mode;
                     let ip = m + mode;
@@ -198,21 +207,18 @@ impl GaussianMixture {
                     full[ip * dim + ip] = c2[3];
                 }
                 covs.push(full);
-                cov_map.insert(cid_vec, id);
+                cov_map.insert(cid_slice.to_vec(), id);
                 id
             };
-            final_terms.push(Term {
-                w_tilde,
-                a,
-                b,
-                cov_id,
-            });
+            meta.push(TermMeta { w_tilde, cov_id });
         }
 
         Ok(GaussianMixture {
             n_modes: m,
             covs,
-            terms: final_terms,
+            meta,
+            a: a_flat,
+            b: b_flat,
             options,
             error_bound: total_err,
         })
@@ -396,7 +402,7 @@ impl GaussianMixture {
 
     /// Number of Gaussian components currently in the mixture.
     pub fn n_terms(&self) -> usize {
-        self.terms.len()
+        self.meta.len()
     }
 
     /// Cumulative error bound from peak truncation and post-measurement pruning.
@@ -416,6 +422,9 @@ impl GaussianMixture {
             )));
         }
         let dim = 2 * self.n_modes;
+        if dim == 0 {
+            return Ok(self.meta.iter().map(|t| t.w_tilde.re).sum());
+        }
         let mut r_vec = Vec::with_capacity(dim);
         r_vec.extend_from_slice(x);
         r_vec.extend_from_slice(p);
@@ -434,25 +443,62 @@ impl GaussianMixture {
             })
             .collect::<Result<Vec<_>, Error>>()?;
 
-        let eval_term = |t: &Term| -> f64 {
+        let eval_term = |t: &TermMeta, ta: &[f64], tb: &[f64]| -> f64 {
             let (l, log_norm) = &chols[t.cov_id];
-            let diff: Vec<f64> = r_vec.iter().zip(&t.a).map(|(&ri, &ai)| ri - ai).collect();
-            let y_diff = forward_solve_real(l, dim, &diff);
-            let quad: f64 = y_diff.iter().map(|v| v * v).sum();
-            let phase = if t.b.iter().any(|&bi| bi != 0.0) {
-                let y_b = forward_solve_real(l, dim, &t.b);
-                y_b.iter().zip(&y_diff).map(|(&u, &v)| u * v).sum::<f64>()
+            let has_b = tb.iter().any(|&bi| bi != 0.0);
+            if dim <= 64 {
+                let mut diff = [0.0f64; 64];
+                let mut y_diff = [0.0f64; 64];
+                for i in 0..dim {
+                    diff[i] = r_vec[i] - ta[i];
+                }
+                forward_solve_into(l, dim, &diff[..dim], &mut y_diff[..dim]);
+                let mut quad = 0.0;
+                for &v in &y_diff[..dim] {
+                    quad += v * v;
+                }
+                let phase = if has_b {
+                    let mut y_b = [0.0f64; 64];
+                    forward_solve_into(l, dim, tb, &mut y_b[..dim]);
+                    y_b[..dim]
+                        .iter()
+                        .zip(&y_diff[..dim])
+                        .map(|(&u, &v)| u * v)
+                        .sum::<f64>()
+                } else {
+                    0.0
+                };
+                let mag = (-0.5 * quad - log_norm).exp();
+                (t.w_tilde * C64::from_polar(mag, phase)).re
             } else {
-                0.0
-            };
-            let mag = (-0.5 * quad - log_norm).exp();
-            (t.w_tilde * C64::from_polar(mag, phase)).re
+                let diff: Vec<f64> = r_vec.iter().zip(ta).map(|(&ri, &ai)| ri - ai).collect();
+                let y_diff = forward_solve_real(l, dim, &diff);
+                let quad: f64 = y_diff.iter().map(|v| v * v).sum();
+                let phase = if has_b {
+                    let y_b = forward_solve_real(l, dim, tb);
+                    y_b.iter().zip(&y_diff).map(|(&u, &v)| u * v).sum::<f64>()
+                } else {
+                    0.0
+                };
+                let mag = (-0.5 * quad - log_norm).exp();
+                (t.w_tilde * C64::from_polar(mag, phase)).re
+            }
         };
 
-        let val: f64 = if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter().map(eval_term).sum()
+        let val: f64 = if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter()
+                .zip(self.a.par_chunks_exact(dim))
+                .zip(self.b.par_chunks_exact(dim))
+                .map(|((t, ta), tb)| eval_term(t, ta, tb))
+                .sum()
         } else {
-            self.terms.iter().map(eval_term).sum()
+            self.meta
+                .iter()
+                .zip(self.a.chunks_exact(dim))
+                .zip(self.b.chunks_exact(dim))
+                .map(|((t, ta), tb)| eval_term(t, ta, tb))
+                .sum()
         };
         Ok(val)
     }
@@ -522,21 +568,21 @@ impl GaussianMixture {
             .collect();
 
         // Precompute damped effective weight `eff_w[k]`, `a_m`, `b_m`, `inv_s2`, `norm` per term.
-        let prep_term = |t: &Term| -> Option<(C64, f64, f64, f64, f64)> {
+        let prep_term = |t: &TermMeta, ta: &[f64], tb: &[f64]| -> Option<(C64, f64, f64, f64, f64)> {
             let ci = &cov_info[t.cov_id];
-            let bm = t.b[ix];
-            let damp = if rest_dim > 0 && t.b.iter().any(|&bi| bi != 0.0) {
-                let q_rest = if rest_dim <= 16 {
-                    let mut b_rest = [0.0f64; 16];
+            let bm = tb[ix];
+            let damp = if rest_dim > 0 && tb.iter().any(|&bi| bi != 0.0) {
+                let q_rest = if rest_dim <= 64 {
+                    let mut b_rest = [0.0f64; 64];
                     for (r, &i) in rest_idx.iter().enumerate() {
-                        b_rest[r] = t.b[i] - bm * ci.inv_sigma2 * ci.v_col[r];
+                        b_rest[r] = tb[i] - bm * ci.inv_sigma2 * ci.v_col[r];
                     }
                     forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest[..rest_dim])
                 } else {
                     let b_rest: Vec<f64> = rest_idx
                         .iter()
                         .enumerate()
-                        .map(|(r, &i)| t.b[i] - bm * ci.inv_sigma2 * ci.v_col[r])
+                        .map(|(r, &i)| tb[i] - bm * ci.inv_sigma2 * ci.v_col[r])
                         .collect();
                     forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest)
                 };
@@ -548,13 +594,23 @@ impl GaussianMixture {
             if eff_w.norm() < 1e-18 {
                 None
             } else {
-                Some((eff_w, t.a[ix], bm, ci.inv_sigma2, ci.inv_sqrt_2pi_s2))
+                Some((eff_w, ta[ix], bm, ci.inv_sigma2, ci.inv_sqrt_2pi_s2))
             }
         };
-        let term_1d: Vec<(C64, f64, f64, f64, f64)> = if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter().filter_map(prep_term).collect()
+        let term_1d: Vec<(C64, f64, f64, f64, f64)> = if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter()
+                .zip(self.a.par_chunks_exact(dim))
+                .zip(self.b.par_chunks_exact(dim))
+                .filter_map(|((t, ta), tb)| prep_term(t, ta, tb))
+                .collect()
         } else {
-            self.terms.iter().filter_map(prep_term).collect()
+            self.meta
+                .iter()
+                .zip(self.a.chunks_exact(dim))
+                .zip(self.b.chunks_exact(dim))
+                .filter_map(|((t, ta), tb)| prep_term(t, ta, tb))
+                .collect()
         };
 
         let eval_q = |&q: &f64| -> f64 {
@@ -591,52 +647,73 @@ impl GaussianMixture {
     /// Mean photon number `⟨n̂⟩ = ¼(⟨x̂²⟩ + ⟨p̂²⟩ − 2)` on `mode`.
     pub fn mean_photons(&self, mode: usize) -> Result<f64, Error> {
         self.check_mode(mode)?;
+        let dim = 2 * self.n_modes;
         let ix = mode;
         let ip = self.n_modes + mode;
-        let x2 = self.quadrature_second_moment(ix);
-        let p2 = self.quadrature_second_moment(ip);
-        Ok(0.25 * (x2 + p2 - 2.0))
+        // Fused single pass: compute `true_weights()` once for both x² and p².
+        let ws = self.true_weights();
+        let mut total = C64::new(0.0, 0.0);
+        for (((t, ta), tb), &c) in self
+            .meta
+            .iter()
+            .zip(self.a.chunks_exact(dim))
+            .zip(self.b.chunks_exact(dim))
+            .zip(&ws)
+        {
+            let mu_x = C64::new(ta[ix], tb[ix]);
+            let mu_p = C64::new(ta[ip], tb[ip]);
+            let cov = &self.covs[t.cov_id];
+            let v_xx = cov[ix * dim + ix];
+            let v_pp = cov[ip * dim + ip];
+            total += c * (mu_x * mu_x + mu_p * mu_p + (v_xx + v_pp));
+        }
+        Ok(0.25 * (total.re - 2.0))
     }
 
     fn true_weights(&self) -> Vec<C64> {
         let dim = 2 * self.n_modes;
+        if dim == 0 {
+            return self.meta.iter().map(|t| t.w_tilde).collect();
+        }
         let chols: Vec<Vec<f64>> = self
             .covs
             .iter()
             .map(|v| cholesky_real(v, dim).expect("covariance is PD"))
             .collect();
-        let compute = |t: &Term| {
-            if t.b.iter().all(|&bi| bi == 0.0) {
+        let compute = |t: &TermMeta, tb: &[f64]| {
+            if tb.iter().all(|&bi| bi == 0.0) {
                 t.w_tilde
             } else {
-                let q = forward_solve_norm_sqr(&chols[t.cov_id], dim, &t.b);
+                let q = forward_solve_norm_sqr(&chols[t.cov_id], dim, tb);
                 t.w_tilde * (-0.5 * q).exp()
             }
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter().map(compute).collect()
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter()
+                .zip(self.b.par_chunks_exact(dim))
+                .map(|(t, tb)| compute(t, tb))
+                .collect()
         } else {
-            self.terms.iter().map(compute).collect()
+            self.meta
+                .iter()
+                .zip(self.b.chunks_exact(dim))
+                .map(|(t, tb)| compute(t, tb))
+                .collect()
         }
     }
 
     fn quadrature_mean(&self, coord: usize) -> f64 {
-        let ws = self.true_weights();
-        let mut total = C64::new(0.0, 0.0);
-        for (t, &c) in self.terms.iter().zip(&ws) {
-            total += c * C64::new(t.a[coord], t.b[coord]);
-        }
-        total.re
-    }
-
-    fn quadrature_second_moment(&self, coord: usize) -> f64 {
         let dim = 2 * self.n_modes;
         let ws = self.true_weights();
         let mut total = C64::new(0.0, 0.0);
-        for (t, &c) in self.terms.iter().zip(&ws) {
-            let mu = C64::new(t.a[coord], t.b[coord]);
-            let v_cc = self.covs[t.cov_id][coord * dim + coord];
-            total += c * (mu * mu + v_cc);
+        for ((ta, tb), &c) in self
+            .a
+            .chunks_exact(dim)
+            .zip(self.b.chunks_exact(dim))
+            .zip(&ws)
+        {
+            total += c * C64::new(ta[coord], tb[coord]);
         }
         total.re
     }
@@ -681,10 +758,18 @@ impl GaussianMixture {
         let (s, c) = phi.sin_cos();
         let dx = 2.0 * r * c;
         let dp = 2.0 * r * s;
+        let dim = 2 * self.n_modes;
         let ip = self.n_modes + mode;
-        for t in &mut self.terms {
-            t.a[mode] += dx;
-            t.a[ip] += dp;
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.a.par_chunks_exact_mut(dim).for_each(|ta| {
+                ta[mode] += dx;
+                ta[ip] += dp;
+            });
+        } else {
+            for ta in self.a.chunks_exact_mut(dim) {
+                ta[mode] += dx;
+                ta[ip] += dp;
+            }
         }
         Ok(())
     }
@@ -852,27 +937,53 @@ impl GaussianMixture {
             }
         }
         // Update each term's (a, b).
-        let update_term = |t: &mut Term| {
-            let old_a: Vec<f64> = idx.iter().map(|&i| t.a[i]).collect();
-            let old_b: Vec<f64> = idx.iter().map(|&i| t.b[i]).collect();
-            for r in 0..s_dim {
-                let mut aa = 0.0;
-                let mut bb = 0.0;
-                for c in 0..s_dim {
-                    let sc = s[r * s_dim + c];
-                    aa += sc * old_a[c];
-                    bb += sc * old_b[c];
+        let update_term = |(ta, tb): (&mut [f64], &mut [f64])| {
+            if s_dim <= 64 {
+                let mut old_a = [0.0f64; 64];
+                let mut old_b = [0.0f64; 64];
+                for (c, &ic) in idx.iter().enumerate() {
+                    old_a[c] = ta[ic];
+                    old_b[c] = tb[ic];
                 }
-                t.a[idx[r]] = aa;
-                t.b[idx[r]] = bb;
+                for (r, &ir) in idx.iter().enumerate() {
+                    let row = r * s_dim;
+                    let mut aa = 0.0;
+                    let mut bb = 0.0;
+                    for c in 0..s_dim {
+                        let sc = s[row + c];
+                        aa += sc * old_a[c];
+                        bb += sc * old_b[c];
+                    }
+                    ta[ir] = aa;
+                    tb[ir] = bb;
+                }
+            } else {
+                let old_a: Vec<f64> = idx.iter().map(|&i| ta[i]).collect();
+                let old_b: Vec<f64> = idx.iter().map(|&i| tb[i]).collect();
+                for (r, &ir) in idx.iter().enumerate() {
+                    let row = r * s_dim;
+                    let mut aa = 0.0;
+                    let mut bb = 0.0;
+                    for c in 0..s_dim {
+                        let sc = s[row + c];
+                        aa += sc * old_a[c];
+                        bb += sc * old_b[c];
+                    }
+                    ta[ir] = aa;
+                    tb[ir] = bb;
+                }
             }
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter_mut().for_each(update_term);
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.a
+                .par_chunks_exact_mut(dim)
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update_term);
         } else {
-            for t in &mut self.terms {
-                update_term(t);
-            }
+            self.a
+                .chunks_exact_mut(dim)
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update_term);
         }
         Ok(())
     }
@@ -933,29 +1044,35 @@ impl GaussianMixture {
             .map(|v| cholesky_real(v, dim).expect("cov is PD"))
             .collect();
 
-        let update_term = |t: &mut Term| {
-            let has_b = t.b.iter().any(|&bi| bi != 0.0);
+        let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
+            let has_b = tb.iter().any(|&bi| bi != 0.0);
             let old_q = if has_b {
-                forward_solve_norm_sqr(&old_chols[t.cov_id], dim, &t.b)
+                forward_solve_norm_sqr(&old_chols[t.cov_id], dim, tb)
             } else {
                 0.0
             };
-            t.a[ix] *= s;
-            t.a[ip] *= s;
-            t.b[ix] *= s;
-            t.b[ip] *= s;
+            ta[ix] *= s;
+            ta[ip] *= s;
+            tb[ix] *= s;
+            tb[ip] *= s;
             if has_b {
-                let new_q = forward_solve_norm_sqr(&new_chols[t.cov_id], dim, &t.b);
+                let new_q = forward_solve_norm_sqr(&new_chols[t.cov_id], dim, tb);
                 // Guaranteed new_q <= old_q (damping <= 1).
                 t.w_tilde *= (0.5 * (new_q - old_q)).exp();
             }
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter_mut().for_each(update_term);
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter_mut()
+                .zip(self.a.par_chunks_exact_mut(dim))
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update_term);
         } else {
-            for t in &mut self.terms {
-                update_term(t);
-            }
+            self.meta
+                .iter_mut()
+                .zip(self.a.chunks_exact_mut(dim))
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update_term);
         }
         self.prune_and_merge();
         Ok(())
@@ -994,20 +1111,24 @@ impl GaussianMixture {
             cov[ip * dim + ip] = t10 * s10 + t11 * s11;
         }
 
-        let update = |t: &mut Term| {
-            let (ax, ap) = (t.a[ix], t.a[ip]);
-            t.a[ix] = s00 * ax + s01 * ap;
-            t.a[ip] = s10 * ax + s11 * ap;
-            let (bx, bp) = (t.b[ix], t.b[ip]);
-            t.b[ix] = s00 * bx + s01 * bp;
-            t.b[ip] = s10 * bx + s11 * bp;
+        let update = |(ta, tb): (&mut [f64], &mut [f64])| {
+            let (ax, ap) = (ta[ix], ta[ip]);
+            ta[ix] = s00 * ax + s01 * ap;
+            ta[ip] = s10 * ax + s11 * ap;
+            let (bx, bp) = (tb[ix], tb[ip]);
+            tb[ix] = s00 * bx + s01 * bp;
+            tb[ip] = s10 * bx + s11 * bp;
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter_mut().for_each(update);
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.a
+                .par_chunks_exact_mut(dim)
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update);
         } else {
-            for t in &mut self.terms {
-                update(t);
-            }
+            self.a
+                .chunks_exact_mut(dim)
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update);
         }
     }
 
@@ -1059,20 +1180,24 @@ impl GaussianMixture {
             }
         }
 
-        let update = |t: &mut Term| {
-            let oa = [t.a[idx[0]], t.a[idx[1]], t.a[idx[2]], t.a[idx[3]]];
-            let ob = [t.b[idx[0]], t.b[idx[1]], t.b[idx[2]], t.b[idx[3]]];
+        let update = |(ta, tb): (&mut [f64], &mut [f64])| {
+            let oa = [ta[idx[0]], ta[idx[1]], ta[idx[2]], ta[idx[3]]];
+            let ob = [tb[idx[0]], tb[idx[1]], tb[idx[2]], tb[idx[3]]];
             for r in 0..4 {
-                t.a[idx[r]] = s[r][0] * oa[0] + s[r][1] * oa[1] + s[r][2] * oa[2] + s[r][3] * oa[3];
-                t.b[idx[r]] = s[r][0] * ob[0] + s[r][1] * ob[1] + s[r][2] * ob[2] + s[r][3] * ob[3];
+                ta[idx[r]] = s[r][0] * oa[0] + s[r][1] * oa[1] + s[r][2] * oa[2] + s[r][3] * oa[3];
+                tb[idx[r]] = s[r][0] * ob[0] + s[r][1] * ob[1] + s[r][2] * ob[2] + s[r][3] * ob[3];
             }
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter_mut().for_each(update);
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.a
+                .par_chunks_exact_mut(dim)
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update);
         } else {
-            for t in &mut self.terms {
-                update(t);
-            }
+            self.a
+                .chunks_exact_mut(dim)
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update);
         }
     }
 
@@ -1107,8 +1232,8 @@ impl GaussianMixture {
             min_sigma = min_sigma.min(s);
             max_sigma = max_sigma.max(s);
         }
-        for t in &self.terms {
-            let am = t.a[ix];
+        for ta in self.a.chunks_exact(dim) {
+            let am = ta[ix];
             q_lo = q_lo.min(am);
             q_hi = q_hi.max(am);
         }
@@ -1118,9 +1243,10 @@ impl GaussianMixture {
         // Grid resolution resolves both narrow GKP peaks (min_sigma) and
         // interference fringes (π / max |b_m / σ²|).
         let max_freq: f64 = self
-            .terms
+            .meta
             .iter()
-            .map(|t| t.b[ix].abs() / self.covs[t.cov_id][ix * dim + ix].max(1e-12))
+            .zip(self.b.chunks_exact(dim))
+            .map(|(t, tb)| tb[ix].abs() / self.covs[t.cov_id][ix * dim + ix].max(1e-12))
             .fold(0.0, f64::max);
         let dq_target = (0.15 * min_sigma).min(if max_freq > 1e-6 {
             0.3 / max_freq
@@ -1217,16 +1343,16 @@ impl GaussianMixture {
             .collect();
 
         // Exact overflow-free update of each term's `(c̃, a, b)`!
-        let update_term = |t: &mut Term| {
+        let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
             let (inv_s2, norm, v) = &cov_updates[t.cov_id];
-            let has_b = t.b.iter().any(|&bi| bi != 0.0);
+            let has_b = tb.iter().any(|&bi| bi != 0.0);
             let old_q = if has_b {
-                forward_solve_norm_sqr(&old_chols[t.cov_id], dim, &t.b)
+                forward_solve_norm_sqr(&old_chols[t.cov_id], dim, tb)
             } else {
                 0.0
             };
-            let am = t.a[ix];
-            let bm = t.b[ix];
+            let am = ta[ix];
+            let bm = tb[ix];
             let d = outcome - am;
             let ph = bm * d * inv_s2;
 
@@ -1235,29 +1361,35 @@ impl GaussianMixture {
             for i in 0..dim {
                 let vi = v[i];
                 if vi != 0.0 {
-                    t.a[i] += shift_a * vi;
-                    t.b[i] += shift_b * vi;
+                    ta[i] += shift_a * vi;
+                    tb[i] += shift_b * vi;
                 }
             }
-            t.a[ix] = 0.0;
-            t.a[ip] = 0.0;
-            t.b[ix] = 0.0;
-            t.b[ip] = 0.0;
+            ta[ix] = 0.0;
+            ta[ip] = 0.0;
+            tb[ix] = 0.0;
+            tb[ip] = 0.0;
 
-            let new_q = if has_b && t.b.iter().any(|&bi| bi != 0.0) {
-                forward_solve_norm_sqr(&new_chols[t.cov_id], dim, &t.b)
+            let new_q = if has_b && tb.iter().any(|&bi| bi != 0.0) {
+                forward_solve_norm_sqr(&new_chols[t.cov_id], dim, tb)
             } else {
                 0.0
             };
             let log_mag = -0.5 * d * d * inv_s2 + 0.5 * (new_q + bm * bm * inv_s2 - old_q);
             t.w_tilde *= C64::from_polar(norm * log_mag.exp(), ph);
         };
-        if self.terms.len() >= MIXTURE_PAR_MIN_TERMS {
-            self.terms.par_iter_mut().for_each(update_term);
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter_mut()
+                .zip(self.a.par_chunks_exact_mut(dim))
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update_term);
         } else {
-            for t in &mut self.terms {
-                update_term(t);
-            }
+            self.meta
+                .iter_mut()
+                .zip(self.a.chunks_exact_mut(dim))
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update_term);
         }
 
         // Renormalise so Σ c_k = 1, then prune and merge collapsed peaks!
@@ -1289,11 +1421,11 @@ impl GaussianMixture {
                 .max((cov[ix * dim + ix] + 1.0).sqrt())
                 .max((cov[ip * dim + ip] + 1.0).sqrt());
         }
-        for t in &self.terms {
-            x_lo = x_lo.min(t.a[ix]);
-            x_hi = x_hi.max(t.a[ix]);
-            p_lo = p_lo.min(t.a[ip]);
-            p_hi = p_hi.max(t.a[ip]);
+        for ta in self.a.chunks_exact(dim) {
+            x_lo = x_lo.min(ta[ix]);
+            x_hi = x_hi.max(ta[ix]);
+            p_lo = p_lo.min(ta[ip]);
+            p_hi = p_hi.max(ta[ip]);
         }
         x_lo = 0.5 * (x_lo - 5.0 * max_s);
         x_hi = 0.5 * (x_hi + 5.0 * max_s);
@@ -1306,33 +1438,41 @@ impl GaussianMixture {
         let dp = (p_hi - p_lo) / (np as f64);
 
         // Precompute marginal 2D heterodyne parameters per term.
-        let rest_idx: Vec<usize> = (0..dim).filter(|&i| i != ix && i != ip).collect();
-        let rest_dim = rest_idx.len();
-        let het_terms = self.precompute_het_marginal(mode, &rest_idx, rest_dim)?;
+        let het_terms = self.precompute_het_marginal(mode)?;
+        let eval_cell = |cell: usize| -> f64 {
+            let i = cell / np;
+            let j = cell % np;
+            let rx = 2.0 * (x_lo + (i as f64 + 0.5) * dx);
+            let rp = 2.0 * (p_lo + (j as f64 + 0.5) * dp);
+            let mut sum = 0.0;
+            for &(ew, ax, ap, bx, bp, w00, w01, w11, norm) in &het_terms {
+                let ux = rx - ax;
+                let up = rp - ap;
+                let quad = w00 * ux * ux + 2.0 * w01 * ux * up + w11 * up * up;
+                let ph = bx * (w00 * ux + w01 * up) + bp * (w01 * ux + w11 * up);
+                let g = norm * (-0.5 * quad).exp();
+                sum += (ew * C64::from_polar(g, ph)).re;
+            }
+            sum.max(0.0)
+        };
 
-        let mut cdf = Vec::with_capacity(nx * np);
+        let n_cells = nx * np;
+        let mut cdf = Vec::with_capacity(n_cells);
         let mut cum = 0.0;
-        for i in 0..nx {
-            let re = x_lo + (i as f64 + 0.5) * dx;
-            let rx = 2.0 * re;
-            for j in 0..np {
-                let im = p_lo + (j as f64 + 0.5) * dp;
-                let rp = 2.0 * im;
-                let mut sum = 0.0;
-                for &(ew, ax, ap, bx, bp, w00, w01, w11, norm) in &het_terms {
-                    let ux = rx - ax;
-                    let up = rp - ap;
-                    let quad = w00 * ux * ux + 2.0 * w01 * ux * up + w11 * up * up;
-                    let ph = bx * (w00 * ux + w01 * up) + bp * (w01 * ux + w11 * up);
-                    let g = norm * (-0.5 * quad).exp();
-                    sum += (ew * C64::from_polar(g, ph)).re;
-                }
-                cum += sum.max(0.0);
+        if het_terms.len() >= 32 {
+            let vals: Vec<f64> = (0..n_cells).into_par_iter().map(eval_cell).collect();
+            for v in vals {
+                cum += v;
+                cdf.push(cum);
+            }
+        } else {
+            for cell in 0..n_cells {
+                cum += eval_cell(cell);
                 cdf.push(cum);
             }
         }
         let u = rng.random::<f64>() * cum;
-        let cell = cdf.partition_point(|&c| c < u).min(nx * np - 1);
+        let cell = cdf.partition_point(|&c| c < u).min(n_cells - 1);
         let re = x_lo + ((cell / np) as f64 + rng.random::<f64>()) * dx;
         let im = p_lo + ((cell % np) as f64 + rng.random::<f64>()) * dp;
 
@@ -1350,9 +1490,7 @@ impl GaussianMixture {
         let rx = 2.0 * re;
         let rp = 2.0 * im;
 
-        let rest_idx: Vec<usize> = (0..dim).filter(|&i| i != ix && i != ip).collect();
-        let rest_dim = rest_idx.len();
-        let het_terms = self.precompute_het_marginal(mode, &rest_idx, rest_dim)?;
+        let het_terms = self.precompute_het_marginal(mode)?;
         let mut dens = 0.0;
         for &(ew, ax, ap, bx, bp, w00, w01, w11, norm) in &het_terms {
             let ux = rx - ax;
@@ -1432,18 +1570,18 @@ impl GaussianMixture {
             .map(|v| cholesky_real(v, dim).expect("cov is PD"))
             .collect();
 
-        for t in &mut self.terms {
+        let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
             let u = &upds[t.cov_id];
-            let old_q = if t.b.iter().any(|&bi| bi != 0.0) {
-                let y = forward_solve_real(&old_chols[t.cov_id], dim, &t.b);
-                y.iter().map(|v| v * v).sum::<f64>()
+            let has_b = tb.iter().any(|&bi| bi != 0.0);
+            let old_q = if has_b {
+                forward_solve_norm_sqr(&old_chols[t.cov_id], dim, tb)
             } else {
                 0.0
             };
-            let dx = rx - t.a[ix];
-            let dp = rp - t.a[ip];
-            let bx = t.b[ix];
-            let bp = t.b[ip];
+            let dx = rx - ta[ix];
+            let dp = rp - ta[ip];
+            let bx = tb[ix];
+            let bp = tb[ip];
 
             let quad_a = u.w00 * dx * dx + 2.0 * u.w01 * dx * dp + u.w11 * dp * dp;
             let quad_b = u.w00 * bx * bx + 2.0 * u.w01 * bx * bp + u.w11 * bp * bp;
@@ -1454,23 +1592,35 @@ impl GaussianMixture {
             let ub0 = -(u.w00 * bx + u.w01 * bp);
             let ub1 = -(u.w01 * bx + u.w11 * bp);
             for i in 0..dim {
-                t.a[i] += u.cx[i] * ua0 + u.cp[i] * ua1;
-                t.b[i] += u.cx[i] * ub0 + u.cp[i] * ub1;
+                ta[i] += u.cx[i] * ua0 + u.cp[i] * ua1;
+                tb[i] += u.cx[i] * ub0 + u.cp[i] * ub1;
             }
-            t.a[ix] = 0.0;
-            t.a[ip] = 0.0;
-            t.b[ix] = 0.0;
-            t.b[ip] = 0.0;
+            ta[ix] = 0.0;
+            ta[ip] = 0.0;
+            tb[ix] = 0.0;
+            tb[ip] = 0.0;
 
-            let new_q = if t.b.iter().any(|&bi| bi != 0.0) {
-                let y = forward_solve_real(&new_chols[t.cov_id], dim, &t.b);
-                y.iter().map(|v| v * v).sum::<f64>()
+            let new_q = if has_b && tb.iter().any(|&bi| bi != 0.0) {
+                forward_solve_norm_sqr(&new_chols[t.cov_id], dim, tb)
             } else {
                 0.0
             };
             // Exact conversion from c to c̃: exp(½(new_q + quad_b - old_q)) <= 1!
             let log_mag = -0.5 * quad_a + 0.5 * (new_q + quad_b - old_q);
             t.w_tilde *= C64::from_polar(u.norm * log_mag.exp(), ph);
+        };
+        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter_mut()
+                .zip(self.a.par_chunks_exact_mut(dim))
+                .zip(self.b.par_chunks_exact_mut(dim))
+                .for_each(update_term);
+        } else {
+            self.meta
+                .iter_mut()
+                .zip(self.a.chunks_exact_mut(dim))
+                .zip(self.b.chunks_exact_mut(dim))
+                .for_each(update_term);
         }
 
         self.renormalize_and_compress()?;
@@ -1481,8 +1631,6 @@ impl GaussianMixture {
     fn precompute_het_marginal(
         &self,
         mode: usize,
-        rest_idx: &[usize],
-        rest_dim: usize,
     ) -> Result<Vec<(C64, f64, f64, f64, f64, f64, f64, f64, f64)>, Error> {
         let dim = 2 * self.n_modes;
         let ix = mode;
@@ -1500,27 +1648,42 @@ impl GaussianMixture {
             let inv_det = 1.0 / det;
             let (w00, w01, w11) = (c * inv_det, -b * inv_det, a * inv_det);
             let norm = 4.0 / (TAU * det.sqrt());
-            let _ = (rest_idx, rest_dim);
             cov_info.push((old_chol, w00, w01, w11, norm));
         }
 
-        let mut out = Vec::with_capacity(self.terms.len());
-        for t in &self.terms {
+        let prep = |t: &TermMeta, ta: &[f64], tb: &[f64]| {
             let (old_chol, w00, w01, w11, norm) = &cov_info[t.cov_id];
-            let bx = t.b[ix];
-            let bp = t.b[ip];
+            let bx = tb[ix];
+            let bp = tb[ip];
             let quad_b = w00 * bx * bx + 2.0 * w01 * bx * bp + w11 * bp * bp;
-            let old_q = if t.b.iter().any(|&bi| bi != 0.0) {
-                let y = forward_solve_real(old_chol, dim, &t.b);
-                y.iter().map(|v| v * v).sum::<f64>()
+            let old_q = if tb.iter().any(|&bi| bi != 0.0) {
+                forward_solve_norm_sqr(old_chol, dim, tb)
             } else {
                 0.0
             };
             let eff_w = t.w_tilde * (0.5 * (quad_b - old_q)).exp();
             if eff_w.norm() >= 1e-18 {
-                out.push((eff_w, t.a[ix], t.a[ip], bx, bp, *w00, *w01, *w11, *norm));
+                Some((eff_w, ta[ix], ta[ip], bx, bp, *w00, *w01, *w11, *norm))
+            } else {
+                None
             }
-        }
+        };
+
+        let out = if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+            self.meta
+                .par_iter()
+                .zip(self.a.par_chunks_exact(dim))
+                .zip(self.b.par_chunks_exact(dim))
+                .filter_map(|((t, ta), tb)| prep(t, ta, tb))
+                .collect()
+        } else {
+            self.meta
+                .iter()
+                .zip(self.a.chunks_exact(dim))
+                .zip(self.b.chunks_exact(dim))
+                .filter_map(|((t, ta), tb)| prep(t, ta, tb))
+                .collect()
+        };
         Ok(out)
     }
 
@@ -1533,7 +1696,7 @@ impl GaussianMixture {
             ));
         }
         let inv = 1.0 / norm;
-        for t in &mut self.terms {
+        for t in &mut self.meta {
             t.w_tilde *= inv;
         }
         self.prune_and_merge();
@@ -1542,11 +1705,15 @@ impl GaussianMixture {
 
     /// Merge terms with identical `(cov_id, a, b)` (within `merge_tol`) and
     /// drop terms whose weight falls below `prune_tol * max_weight`, recording
-    /// pruned weight in `error_bound`.
+    /// pruned weight in `error_bound`. Uses flat open-addressing hash-merging
+    /// with zero per-term `Vec<i64>` allocations.
     fn prune_and_merge(&mut self) {
-        if self.terms.is_empty() {
+        let n_terms = self.meta.len();
+        if n_terms == 0 {
             return;
         }
+        let dim = 2 * self.n_modes;
+        let key_len = 2 * dim;
         let merge_tol = self.options.merge_tol;
         let inv_q = if merge_tol > 0.0 {
             1.0 / merge_tol
@@ -1554,44 +1721,85 @@ impl GaussianMixture {
             1e12
         };
 
-        // Quantised key for O(M) hash-merging of collapsed peaks.
-        let mut buckets: HashMap<(usize, Vec<i64>, Vec<i64>), usize> =
-            HashMap::with_capacity(self.terms.len());
-        let mut merged: Vec<Term> = Vec::with_capacity(self.terms.len());
+        // Open-addressing hash table storing `merged_idx + 1` (0 = empty).
+        let cap = (n_terms.saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut table = vec![0usize; cap];
+        let mut quant_store: Vec<i64> = Vec::with_capacity(n_terms * key_len);
+        let mut tmp_q = vec![0i64; key_len];
 
-        for t in self.terms.drain(..) {
-            let ka: Vec<i64> = t.a.iter().map(|&x| (x * inv_q).round() as i64).collect();
-            let kb: Vec<i64> = t.b.iter().map(|&x| (x * inv_q).round() as i64).collect();
-            let key = (t.cov_id, ka, kb);
-            if let Some(&idx) = buckets.get(&key) {
-                merged[idx].w_tilde += t.w_tilde;
-            } else {
-                buckets.insert(key, merged.len());
-                merged.push(t);
+        let mut merged_meta: Vec<TermMeta> = Vec::with_capacity(n_terms);
+        let mut merged_a: Vec<f64> = Vec::with_capacity(n_terms * dim);
+        let mut merged_b: Vec<f64> = Vec::with_capacity(n_terms * dim);
+
+        for idx in 0..n_terms {
+            let tm = self.meta[idx];
+            let ta = &self.a[idx * dim..(idx + 1) * dim];
+            let tb = &self.b[idx * dim..(idx + 1) * dim];
+
+            let mut h = mix_u64(tm.cov_id as u64);
+            for i in 0..dim {
+                let qa = (ta[i] * inv_q).round() as i64;
+                tmp_q[i] = qa;
+                h = mix_u64(h ^ (qa as u64));
+            }
+            for i in 0..dim {
+                let qb = (tb[i] * inv_q).round() as i64;
+                tmp_q[dim + i] = qb;
+                h = mix_u64(h ^ (qb as u64));
+            }
+
+            let mut slot = (h as usize) & mask;
+            loop {
+                let entry = table[slot];
+                if entry == 0 {
+                    let m_idx = merged_meta.len();
+                    table[slot] = m_idx + 1;
+                    quant_store.extend_from_slice(&tmp_q);
+                    merged_meta.push(tm);
+                    merged_a.extend_from_slice(ta);
+                    merged_b.extend_from_slice(tb);
+                    break;
+                }
+                let m_idx = entry - 1;
+                if merged_meta[m_idx].cov_id == tm.cov_id
+                    && &quant_store[m_idx * key_len..(m_idx + 1) * key_len] == tmp_q.as_slice()
+                {
+                    merged_meta[m_idx].w_tilde += tm.w_tilde;
+                    break;
+                }
+                slot = (slot + 1) & mask;
             }
         }
 
-        let max_w = merged
+        let max_w = merged_meta
             .iter()
             .map(|t| t.w_tilde.norm())
             .fold(0.0f64, f64::max);
         let cutoff = self.options.prune_tol * max_w;
-        let mut kept = Vec::with_capacity(merged.len());
+        let m_len = merged_meta.len();
+        let mut kept_meta = Vec::with_capacity(m_len);
+        let mut kept_a = Vec::with_capacity(m_len * dim);
+        let mut kept_b = Vec::with_capacity(m_len * dim);
         let mut pruned = 0.0;
-        for t in merged {
-            let w = t.w_tilde.norm();
+        for (i, tm) in merged_meta.into_iter().enumerate() {
+            let w = tm.w_tilde.norm();
             if w >= cutoff && w > 0.0 {
-                kept.push(t);
+                kept_meta.push(tm);
+                kept_a.extend_from_slice(&merged_a[i * dim..(i + 1) * dim]);
+                kept_b.extend_from_slice(&merged_b[i * dim..(i + 1) * dim]);
             } else {
                 pruned += w;
             }
         }
-        if kept.is_empty() {
+        if kept_meta.is_empty() {
             // Never empty the mixture completely.
             return;
         }
         self.error_bound += pruned;
-        self.terms = kept;
+        self.meta = kept_meta;
+        self.a = kept_a;
+        self.b = kept_b;
     }
 }
 
@@ -1833,8 +2041,16 @@ fn cholesky_real(a: &[f64], dim: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-fn forward_solve_real(l: &[f64], dim: usize, b: &[f64]) -> Vec<f64> {
-    let mut y = vec![0.0; dim];
+#[inline(always)]
+fn mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn forward_solve_into(l: &[f64], dim: usize, b: &[f64], y: &mut [f64]) {
     for i in 0..dim {
         let mut s = b[i];
         let row = i * dim;
@@ -1843,13 +2059,18 @@ fn forward_solve_real(l: &[f64], dim: usize, b: &[f64]) -> Vec<f64> {
         }
         y[i] = s / l[row + i];
     }
+}
+
+fn forward_solve_real(l: &[f64], dim: usize, b: &[f64]) -> Vec<f64> {
+    let mut y = vec![0.0; dim];
+    forward_solve_into(l, dim, b, &mut y);
     y
 }
 
-/// Compute `‖L^{-1} b‖₂² = b^T (L L^T)^{-1} b` without heap allocation for `dim <= 16`.
+/// Compute `‖L^{-1} b‖₂² = b^T (L L^T)^{-1} b` without heap allocation for `dim <= 64`.
 fn forward_solve_norm_sqr(l: &[f64], dim: usize, b: &[f64]) -> f64 {
-    if dim <= 16 {
-        let mut y = [0.0f64; 16];
+    if dim <= 64 {
+        let mut y = [0.0f64; 64];
         let mut sum = 0.0;
         for i in 0..dim {
             let mut s = b[i];

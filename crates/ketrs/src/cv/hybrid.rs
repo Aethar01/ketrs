@@ -18,11 +18,13 @@
 use super::fixed_n::{build_two_mode_blocks, givens_decompose};
 use super::fock_ops::{
     beam_splitter_blocks, cached_quad_eigen, cubic_phase_matrix, displacement_matrix,
-    hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_matrix,
+    hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_matrix, squeezing_parity_blocks,
     two_mode_squeezing_blocks,
 };
 use super::state::ModeState;
 use crate::error::Error;
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1081,7 +1083,11 @@ impl HybridState {
 
     /// Probabilities `|ψ_i|²` for every mixed-radix basis state.
     pub fn probabilities(&self) -> Vec<f64> {
-        self.amps.iter().map(|z| z.norm_sqr()).collect()
+        if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_iter().map(|z| z.norm_sqr()).collect()
+        } else {
+            self.amps.iter().map(|z| z.norm_sqr()).collect()
+        }
     }
 
     /// Amplitude `⟨qubit_bits; pattern | ψ⟩`.
@@ -1118,7 +1124,11 @@ impl HybridState {
 
     /// Squared norm `⟨ψ|ψ⟩`.
     pub fn norm_sqr(&self) -> f64 {
-        self.amps.iter().map(|z| z.norm_sqr()).sum()
+        if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_iter().map(|z| z.norm_sqr()).sum()
+        } else {
+            self.amps.iter().map(|z| z.norm_sqr()).sum()
+        }
     }
 
     /// Cutoff truncation error `1 − ⟨ψ|ψ⟩`.
@@ -1130,12 +1140,15 @@ impl HybridState {
     pub fn qubit_prob_one(&self, qubit: usize) -> Result<f64, Error> {
         self.check_q(qubit)?;
         let bit = 1usize << qubit;
-        let mut p1 = 0.0;
-        for (i, z) in self.amps.iter().enumerate() {
-            if (i & bit) != 0 {
-                p1 += z.norm_sqr();
-            }
-        }
+        let block = bit << 1;
+        let sum_chunk = |chunk: &[C64]| -> f64 {
+            chunk[bit..].iter().map(|z| z.norm_sqr()).sum()
+        };
+        let p1 = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_chunks_exact(block).map(sum_chunk).sum()
+        } else {
+            self.amps.chunks_exact(block).map(sum_chunk).sum()
+        };
         Ok(p1)
     }
 
@@ -1143,14 +1156,17 @@ impl HybridState {
     pub fn qubit_z(&self, qubit: usize) -> Result<f64, Error> {
         self.check_q(qubit)?;
         let bit = 1usize << qubit;
-        let mut acc = 0.0;
-        for (i, z) in self.amps.iter().enumerate() {
-            if (i & bit) == 0 {
-                acc += z.norm_sqr();
-            } else {
-                acc -= z.norm_sqr();
-            }
-        }
+        let block = bit << 1;
+        let sum_chunk = |chunk: &[C64]| -> f64 {
+            let p0: f64 = chunk[..bit].iter().map(|z| z.norm_sqr()).sum();
+            let p1: f64 = chunk[bit..].iter().map(|z| z.norm_sqr()).sum();
+            p0 - p1
+        };
+        let acc = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_chunks_exact(block).map(sum_chunk).sum()
+        } else {
+            self.amps.chunks_exact(block).map(sum_chunk).sum()
+        };
         Ok(acc)
     }
 
@@ -1159,12 +1175,18 @@ impl HybridState {
         self.check_q(qubit)?;
         let bit = 1usize << qubit;
         let block = bit << 1;
-        let mut acc = 0.0;
-        for chunk in self.amps.chunks_exact(block) {
-            for j in 0..bit {
-                acc += 2.0 * (chunk[j].conj() * chunk[j + bit]).re;
+        let sum_chunk = |chunk: &[C64]| -> f64 {
+            let mut acc = 0.0;
+            for (&a, &b) in chunk[..bit].iter().zip(&chunk[bit..]) {
+                acc += 2.0 * (a.conj() * b).re;
             }
-        }
+            acc
+        };
+        let acc = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_chunks_exact(block).map(sum_chunk).sum()
+        } else {
+            self.amps.chunks_exact(block).map(sum_chunk).sum()
+        };
         Ok(acc)
     }
 
@@ -1173,12 +1195,18 @@ impl HybridState {
         self.check_q(qubit)?;
         let bit = 1usize << qubit;
         let block = bit << 1;
-        let mut acc = 0.0;
-        for chunk in self.amps.chunks_exact(block) {
-            for j in 0..bit {
-                acc += 2.0 * (chunk[j].conj() * chunk[j + bit]).im;
+        let sum_chunk = |chunk: &[C64]| -> f64 {
+            let mut acc = 0.0;
+            for (&a, &b) in chunk[..bit].iter().zip(&chunk[bit..]) {
+                acc += 2.0 * (a.conj() * b).im;
             }
-        }
+            acc
+        };
+        let acc = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_chunks_exact(block).map(sum_chunk).sum()
+        } else {
+            self.amps.chunks_exact(block).map(sum_chunk).sum()
+        };
         Ok(acc)
     }
 
@@ -1188,8 +1216,8 @@ impl HybridState {
         let d = self.cutoff;
         let stride = self.mode_stride(mode);
         let block = stride * d;
-        let mut total = 0.0;
-        for chunk in self.amps.chunks_exact(block) {
+        let sum_chunk = |chunk: &[C64]| -> f64 {
+            let mut total = 0.0;
             for n in 1..d {
                 let w: f64 = chunk[n * stride..(n + 1) * stride]
                     .iter()
@@ -1197,7 +1225,13 @@ impl HybridState {
                     .sum();
                 total += (n as f64) * w;
             }
-        }
+            total
+        };
+        let total = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps.par_chunks_exact(block).map(sum_chunk).sum()
+        } else {
+            self.amps.chunks_exact(block).map(sum_chunk).sum()
+        };
         Ok(total)
     }
 
@@ -1216,17 +1250,31 @@ impl HybridState {
         let d = self.cutoff;
         let stride = self.mode_stride(mode);
         let block = stride * d;
-        let mut acc = C64::new(0.0, 0.0);
-        for chunk in self.amps.chunks_exact(block) {
+        let sum_chunk = |chunk: &[C64]| -> C64 {
+            let mut acc = C64::new(0.0, 0.0);
             for n in 0..d.saturating_sub(1) {
                 let sq = ((n + 1) as f64).sqrt();
                 let s0 = &chunk[n * stride..(n + 1) * stride];
                 let s1 = &chunk[(n + 1) * stride..(n + 2) * stride];
+                let mut inner = C64::new(0.0, 0.0);
                 for (&a0, &a1) in s0.iter().zip(s1) {
-                    acc += a0.conj() * a1 * sq;
+                    inner += a0.conj() * a1;
                 }
+                acc += inner * sq;
             }
-        }
+            acc
+        };
+        let acc = if self.amps.len() >= PAR_MIN_LEN {
+            self.amps
+                .par_chunks_exact(block)
+                .map(sum_chunk)
+                .reduce(|| C64::new(0.0, 0.0), |a, b| a + b)
+        } else {
+            self.amps
+                .chunks_exact(block)
+                .map(sum_chunk)
+                .fold(C64::new(0.0, 0.0), |a, b| a + b)
+        };
         Ok(acc)
     }
 
@@ -1522,8 +1570,8 @@ impl HybridState {
         if r == 0.0 {
             return Ok(());
         }
-        let u = squeezing_matrix(r, phi, self.cutoff);
-        self.apply_mode_dense_1(mode, &u);
+        let (u_even, u_odd) = squeezing_parity_blocks(r, phi, self.cutoff);
+        self.apply_mode_parity_1(mode, &u_even, &u_odd);
         Ok(())
     }
 
@@ -1597,24 +1645,35 @@ impl HybridState {
         let d = self.cutoff;
         let sa = self.mode_stride(a);
         let sb = self.mode_stride(b);
+        let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+        let hi_block = s_hi * d;
+        let lo_block = s_lo * d;
+        let n_mid = s_hi / lo_block;
         let mut phases = Vec::with_capacity(d * d);
-        for na in 0..d {
-            for nb in 0..d {
-                phases.push(C64::from_polar(1.0, kappa * ((na * nb) as f64)));
+        for n_hi in 0..d {
+            for n_lo in 0..d {
+                phases.push(C64::from_polar(1.0, kappa * ((n_hi * n_lo) as f64)));
             }
         }
-        if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_iter_mut().enumerate().for_each(|(i, z)| {
-                let na = (i / sa) % d;
-                let nb = (i / sb) % d;
-                *z *= phases[na * d + nb];
-            });
-        } else {
-            for (i, z) in self.amps.iter_mut().enumerate() {
-                let na = (i / sa) % d;
-                let nb = (i / sb) % d;
-                *z *= phases[na * d + nb];
+        let kernel = |hi_chunk: &mut [C64]| {
+            for n_hi in 1..d {
+                let hi_off = n_hi * s_hi;
+                let ph_row = &phases[n_hi * d..(n_hi + 1) * d];
+                for mid in 0..n_mid {
+                    let base = hi_off + mid * lo_block;
+                    for (n_lo, &ph) in ph_row.iter().enumerate().skip(1) {
+                        let off = base + n_lo * s_lo;
+                        for z in &mut hi_chunk[off..off + s_lo] {
+                            *z *= ph;
+                        }
+                    }
+                }
             }
+        };
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / hi_block >= 2 {
+            self.amps.par_chunks_exact_mut(hi_block).for_each(kernel);
+        } else {
+            self.amps.chunks_exact_mut(hi_block).for_each(kernel);
         }
         Ok(())
     }
@@ -1786,22 +1845,21 @@ impl HybridState {
             })
             .collect();
 
-        // Pairs (|1, n⟩, |0, n+1⟩) for n = 0..d-2 are mutually disjoint inside each block!
+        // Pairs (|1, n⟩, |0, n+1⟩) for n = 0..d-2 are mutually disjoint inside each block.
+        let step = q_bit << 1;
         let kernel = |chunk: &mut [C64]| {
             for (n, &(c, u01, u10)) in cs.iter().enumerate() {
                 let off_e = n * stride;
                 let off_g = (n + 1) * stride;
-                let mut inner = 0usize;
-                while inner < stride {
-                    if (inner & q_bit) == 0 {
-                        let i_e = off_e + (inner | q_bit); // |1, n⟩
-                        let i_g = off_g + inner; // |0, n+1⟩
-                        let ae = chunk[i_e];
-                        let ag = chunk[i_g];
-                        chunk[i_e] = ae * c + u01 * ag;
-                        chunk[i_g] = u10 * ae + ag * c;
+                for j0 in (0..stride).step_by(step) {
+                    let e_base = off_e + j0 + q_bit;
+                    let g_base = off_g + j0;
+                    for k in 0..q_bit {
+                        let ae = chunk[e_base + k];
+                        let ag = chunk[g_base + k];
+                        chunk[e_base + k] = ae * c + u01 * ag;
+                        chunk[g_base + k] = u10 * ae + ag * c;
                     }
-                    inner += 1;
                 }
             }
         };
@@ -1845,21 +1903,20 @@ impl HybridState {
             })
             .collect();
 
+        let step = q_bit << 1;
         let kernel = |chunk: &mut [C64]| {
             for (n, &(c, u01, u10)) in cs.iter().enumerate() {
                 let off_e = (n + 1) * stride;
                 let off_g = n * stride;
-                let mut inner = 0usize;
-                while inner < stride {
-                    if (inner & q_bit) == 0 {
-                        let i_e = off_e + (inner | q_bit); // |1, n+1⟩
-                        let i_g = off_g + inner; // |0, n⟩
-                        let ae = chunk[i_e];
-                        let ag = chunk[i_g];
-                        chunk[i_e] = ae * c + u01 * ag;
-                        chunk[i_g] = u10 * ae + ag * c;
+                for j0 in (0..stride).step_by(step) {
+                    let e_base = off_e + j0 + q_bit;
+                    let g_base = off_g + j0;
+                    for k in 0..q_bit {
+                        let ae = chunk[e_base + k];
+                        let ag = chunk[g_base + k];
+                        chunk[e_base + k] = ae * c + u01 * ag;
+                        chunk[g_base + k] = u10 * ae + ag * c;
                     }
-                    inner += 1;
                 }
             }
         };
@@ -2116,13 +2173,27 @@ impl HybridState {
         let stride = self.mode_stride(mode);
         let block = stride * d;
         let q_bit = 1usize << qubit;
+        let step = q_bit << 1;
+        let one = C64::new(1.0, 0.0);
         let kernel = |chunk: &mut [C64]| {
             for n in 0..d {
                 let ph0 = p0[n];
                 let ph1 = p1[n];
+                if ph0 == one && ph1 == one {
+                    continue;
+                }
                 let slice = &mut chunk[n * stride..(n + 1) * stride];
-                for (j, z) in slice.iter_mut().enumerate() {
-                    *z *= if (j & q_bit) == 0 { ph0 } else { ph1 };
+                for j0 in (0..stride).step_by(step) {
+                    if ph0 != one {
+                        for z in &mut slice[j0..j0 + q_bit] {
+                            *z *= ph0;
+                        }
+                    }
+                    if ph1 != one {
+                        for z in &mut slice[j0 + q_bit..j0 + step] {
+                            *z *= ph1;
+                        }
+                    }
                 }
             }
         };
@@ -2137,27 +2208,129 @@ impl HybridState {
         let d = self.cutoff;
         let stride = self.mode_stride(mode);
         let block = stride * d;
-        let kernel = |chunk: &mut [C64]| {
-            let mut tmp = vec![C64::new(0.0, 0.0); block];
-            for out_n in 0..d {
-                let dst = &mut tmp[out_n * stride..(out_n + 1) * stride];
-                let row = &u[out_n * d..(out_n + 1) * d];
-                for (in_n, &u_val) in row.iter().enumerate() {
-                    if u_val == C64::new(0.0, 0.0) {
-                        continue;
+        let n_outer = self.amps.len() / block;
+        let zero = C64::new(0.0, 0.0);
+        let one = C64::new(1.0, 0.0);
+        let u_mat = MatRef::from_row_major_slice(u, d, d);
+
+        if n_outer == 1 {
+            let mut out = vec![zero; block];
+            let par = if block >= PAR_MIN_LEN {
+                faer::get_global_parallelism()
+            } else {
+                Par::Seq
+            };
+            let in_m = MatRef::from_row_major_slice(&self.amps, d, stride);
+            let out_m = MatMut::from_row_major_slice_mut(&mut out, d, stride);
+            faer_matmul(out_m, Accum::Replace, u_mat, in_m, one, par);
+            self.amps = out;
+            return;
+        }
+
+        const STRIDE_TILE: usize = 256;
+        let tile = stride.min(STRIDE_TILE);
+        let apply_chunk = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+            if stride <= STRIDE_TILE {
+                {
+                    let in_m = MatRef::from_row_major_slice(chunk, d, stride);
+                    let out_m = MatMut::from_row_major_slice_mut(buf, d, stride);
+                    faer_matmul(out_m, Accum::Replace, u_mat, in_m, one, Par::Seq);
+                }
+                chunk.copy_from_slice(buf);
+            } else {
+                for c0 in (0..stride).step_by(STRIDE_TILE) {
+                    let cols = (stride - c0).min(STRIDE_TILE);
+                    {
+                        let in_m = MatRef::from_row_major_slice(chunk, d, stride).subcols(c0, cols);
+                        let out_m = MatMut::from_row_major_slice_mut(&mut buf[..d * cols], d, cols);
+                        faer_matmul(out_m, Accum::Replace, u_mat, in_m, one, Par::Seq);
                     }
-                    let src = &chunk[in_n * stride..(in_n + 1) * stride];
-                    for (dz, &sz) in dst.iter_mut().zip(src) {
-                        *dz += u_val * sz;
+                    for r in 0..d {
+                        chunk[r * stride + c0..r * stride + c0 + cols]
+                            .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
                     }
                 }
             }
-            chunk.copy_from_slice(&tmp);
         };
+
         if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(block).for_each(kernel);
+            self.amps
+                .par_chunks_exact_mut(block)
+                .for_each_init(|| vec![zero; d * tile], apply_chunk);
         } else {
-            self.amps.chunks_exact_mut(block).for_each(kernel);
+            let mut buf = vec![zero; d * tile];
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_chunk(&mut buf, chunk);
+            }
+        }
+    }
+
+    fn apply_mode_parity_1(&mut self, mode: usize, u_even: &[C64], u_odd: &[C64]) {
+        let d = self.cutoff;
+        let d_even = d.div_ceil(2);
+        let d_odd = d / 2;
+        let stride = self.mode_stride(mode);
+        let block = stride * d;
+        let n_outer = self.amps.len() / block;
+        let zero = C64::new(0.0, 0.0);
+        let one = C64::new(1.0, 0.0);
+        let ue_mat = MatRef::from_row_major_slice(u_even, d_even, d_even);
+        let uo_mat = MatRef::from_row_major_slice(u_odd, d_odd, d_odd);
+
+        const STRIDE_TILE: usize = 256;
+        let tile = stride.min(STRIDE_TILE);
+        let apply_chunk = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+            for c0 in (0..stride).step_by(STRIDE_TILE) {
+                let cols = (stride - c0).min(STRIDE_TILE);
+                {
+                    let in_e = MatRef::from_row_major_slice_with_stride(
+                        chunk,
+                        d_even,
+                        stride,
+                        2 * stride,
+                    )
+                    .subcols(c0, cols);
+                    let out_e =
+                        MatMut::from_row_major_slice_mut(&mut buf[..d_even * cols], d_even, cols);
+                    faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
+                }
+                for r in 0..d_even {
+                    chunk[(2 * r) * stride + c0..(2 * r) * stride + c0 + cols]
+                        .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
+                }
+                if d_odd > 0 {
+                    {
+                        let in_o = MatRef::from_row_major_slice_with_stride(
+                            &chunk[stride..],
+                            d_odd,
+                            stride,
+                            2 * stride,
+                        )
+                        .subcols(c0, cols);
+                        let out_o = MatMut::from_row_major_slice_mut(
+                            &mut buf[..d_odd * cols],
+                            d_odd,
+                            cols,
+                        );
+                        faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
+                    }
+                    for r in 0..d_odd {
+                        chunk[(2 * r + 1) * stride + c0..(2 * r + 1) * stride + c0 + cols]
+                            .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
+                    }
+                }
+            }
+        };
+
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(block)
+                .for_each_init(|| vec![zero; d_even * tile], apply_chunk);
+        } else {
+            let mut buf = vec![zero; d_even * tile];
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_chunk(&mut buf, chunk);
+            }
         }
     }
 
@@ -2166,8 +2339,56 @@ impl HybridState {
         let stride = self.mode_stride(mode);
         let block = stride * d;
         let q_bit = 1usize << qubit;
-        let kernel = |chunk: &mut [C64]| {
-            let mut tmp = vec![C64::new(0.0, 0.0); block];
+        let step = q_bit << 1;
+        let zero = C64::new(0.0, 0.0);
+        let one = C64::new(1.0, 0.0);
+
+        if q_bit >= 8 {
+            let u0_mat = MatRef::from_row_major_slice(u0, d, d);
+            let u1_mat = MatRef::from_row_major_slice(u1, d, d);
+            let apply_chunk = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+                for j0 in (0..stride).step_by(step) {
+                    {
+                        let in0 =
+                            MatRef::from_row_major_slice_with_stride(&chunk[j0..], d, q_bit, stride);
+                        let out0 = MatMut::from_row_major_slice_mut(buf, d, q_bit);
+                        faer_matmul(out0, Accum::Replace, u0_mat, in0, one, Par::Seq);
+                    }
+                    for r in 0..d {
+                        chunk[r * stride + j0..r * stride + j0 + q_bit]
+                            .copy_from_slice(&buf[r * q_bit..(r + 1) * q_bit]);
+                    }
+                    {
+                        let in1 = MatRef::from_row_major_slice_with_stride(
+                            &chunk[j0 + q_bit..],
+                            d,
+                            q_bit,
+                            stride,
+                        );
+                        let out1 = MatMut::from_row_major_slice_mut(buf, d, q_bit);
+                        faer_matmul(out1, Accum::Replace, u1_mat, in1, one, Par::Seq);
+                    }
+                    for r in 0..d {
+                        chunk[r * stride + j0 + q_bit..r * stride + j0 + step]
+                            .copy_from_slice(&buf[r * q_bit..(r + 1) * q_bit]);
+                    }
+                }
+            };
+            if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / block >= 2 {
+                self.amps
+                    .par_chunks_exact_mut(block)
+                    .for_each_init(|| vec![zero; d * q_bit], apply_chunk);
+            } else {
+                let mut buf = vec![zero; d * q_bit];
+                for chunk in self.amps.chunks_exact_mut(block) {
+                    apply_chunk(&mut buf, chunk);
+                }
+            }
+            return;
+        }
+
+        let apply_chunk = |tmp: &mut Vec<C64>, chunk: &mut [C64]| {
+            tmp.fill(zero);
             for out_n in 0..d {
                 let dst = &mut tmp[out_n * stride..(out_n + 1) * stride];
                 let r0 = &u0[out_n * d..(out_n + 1) * d];
@@ -2175,19 +2396,31 @@ impl HybridState {
                 for in_n in 0..d {
                     let v0 = r0[in_n];
                     let v1 = r1[in_n];
+                    if v0 == zero && v1 == zero {
+                        continue;
+                    }
                     let src = &chunk[in_n * stride..(in_n + 1) * stride];
-                    for j in 0..stride {
-                        let u_val = if (j & q_bit) == 0 { v0 } else { v1 };
-                        dst[j] += u_val * src[j];
+                    for j0 in (0..stride).step_by(step) {
+                        for k in 0..q_bit {
+                            dst[j0 + k] += v0 * src[j0 + k];
+                        }
+                        for k in 0..q_bit {
+                            dst[j0 + q_bit + k] += v1 * src[j0 + q_bit + k];
+                        }
                     }
                 }
             }
-            chunk.copy_from_slice(&tmp);
+            chunk.copy_from_slice(tmp);
         };
-        if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(block).for_each(kernel);
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / block >= 2 {
+            self.amps
+                .par_chunks_exact_mut(block)
+                .for_each_init(|| vec![zero; block], apply_chunk);
         } else {
-            self.amps.chunks_exact_mut(block).for_each(kernel);
+            let mut tmp = vec![zero; block];
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_chunk(&mut tmp, chunk);
+            }
         }
     }
 
@@ -2207,50 +2440,82 @@ impl HybridState {
         let hi_block = s_hi * d;
         let n_mid = s_hi / (s_lo * d);
         let max_s = 2 * (d - 1);
+        let zero = C64::new(0.0, 0.0);
 
-        let kernel = |hi_chunk: &mut [C64]| {
-            let mut in_buf = vec![C64::new(0.0, 0.0); d];
-            let mut out_buf = vec![C64::new(0.0, 0.0); d];
-            for mid in 0..n_mid {
-                let mid_off = mid * (s_lo * d);
-                for inner in 0..s_lo {
-                    let base = mid_off + inner;
-                    let blocks = match cond_q1 {
-                        Some((q, b1)) if (inner & (1usize << q)) != 0 => b1,
-                        _ => blocks_q0,
-                    };
-                    for (s, blk) in blocks.iter().enumerate().take(max_s + 1) {
-                        let na_lo = s.saturating_sub(d - 1);
-                        let na_hi = s.min(d - 1);
-                        let dim_s = s + 1;
-                        let span = na_hi - na_lo + 1;
-                        for (k, dst) in in_buf.iter_mut().enumerate().take(span) {
-                            let na = na_lo + k;
-                            let nb = s - na;
-                            *dst = hi_chunk[base + na * sa + nb * sb];
+        let apply_one = |hi_chunk: &mut [C64],
+                         base: usize,
+                         blocks: &[Vec<C64>],
+                         in_buf: &mut [C64],
+                         out_buf: &mut [C64]| {
+            for (s, blk) in blocks.iter().enumerate().take(max_s + 1) {
+                let na_lo = s.saturating_sub(d - 1);
+                let na_hi = s.min(d - 1);
+                let dim_s = s + 1;
+                let span = na_hi - na_lo + 1;
+                for (k, dst) in in_buf.iter_mut().enumerate().take(span) {
+                    let na = na_lo + k;
+                    let nb = s - na;
+                    *dst = hi_chunk[base + na * sa + nb * sb];
+                }
+                for (out_k, dst) in out_buf.iter_mut().enumerate().take(span) {
+                    let out_a = na_lo + out_k;
+                    let row = out_a * dim_s;
+                    let mut acc = zero;
+                    for (in_k, &v) in in_buf.iter().enumerate().take(span) {
+                        acc += blk[row + (na_lo + in_k)] * v;
+                    }
+                    *dst = acc;
+                }
+                for (k, &v) in out_buf.iter().enumerate().take(span) {
+                    let na = na_lo + k;
+                    let nb = s - na;
+                    hi_chunk[base + na * sa + nb * sb] = v;
+                }
+            }
+        };
+
+        let kernel = |(in_buf, out_buf): &mut (Vec<C64>, Vec<C64>), hi_chunk: &mut [C64]| {
+            match cond_q1 {
+                None => {
+                    for mid in 0..n_mid {
+                        let mid_off = mid * (s_lo * d);
+                        for inner in 0..s_lo {
+                            apply_one(hi_chunk, mid_off + inner, blocks_q0, in_buf, out_buf);
                         }
-                        for (out_k, dst) in out_buf.iter_mut().enumerate().take(span) {
-                            let out_a = na_lo + out_k;
-                            let row = out_a * dim_s;
-                            let mut acc = C64::new(0.0, 0.0);
-                            for (in_k, &v) in in_buf.iter().enumerate().take(span) {
-                                acc += blk[row + (na_lo + in_k)] * v;
+                    }
+                }
+                Some((q, blocks_q1)) => {
+                    let q_bit = 1usize << q;
+                    let step = q_bit << 1;
+                    for mid in 0..n_mid {
+                        let mid_off = mid * (s_lo * d);
+                        for j0 in (0..s_lo).step_by(step) {
+                            for k in 0..q_bit {
+                                apply_one(hi_chunk, mid_off + j0 + k, blocks_q0, in_buf, out_buf);
                             }
-                            *dst = acc;
-                        }
-                        for (k, &v) in out_buf.iter().enumerate().take(span) {
-                            let na = na_lo + k;
-                            let nb = s - na;
-                            hi_chunk[base + na * sa + nb * sb] = v;
+                            for k in 0..q_bit {
+                                apply_one(
+                                    hi_chunk,
+                                    mid_off + j0 + q_bit + k,
+                                    blocks_q1,
+                                    in_buf,
+                                    out_buf,
+                                );
+                            }
                         }
                     }
                 }
             }
         };
-        if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(hi_block).for_each(kernel);
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / hi_block >= 2 {
+            self.amps
+                .par_chunks_exact_mut(hi_block)
+                .for_each_init(|| (vec![zero; d], vec![zero; d]), kernel);
         } else {
-            self.amps.chunks_exact_mut(hi_block).for_each(kernel);
+            let mut scratch = (vec![zero; d], vec![zero; d]);
+            for hi_chunk in self.amps.chunks_exact_mut(hi_block) {
+                kernel(&mut scratch, hi_chunk);
+            }
         }
     }
 
@@ -2261,10 +2526,9 @@ impl HybridState {
         let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
         let hi_block = s_hi * d;
         let n_mid = s_hi / (s_lo * d);
+        let zero = C64::new(0.0, 0.0);
 
-        let kernel = |hi_chunk: &mut [C64]| {
-            let mut in_buf = vec![C64::new(0.0, 0.0); d];
-            let mut out_buf = vec![C64::new(0.0, 0.0); d];
+        let kernel = |(in_buf, out_buf): &mut (Vec<C64>, Vec<C64>), hi_chunk: &mut [C64]| {
             for mid in 0..n_mid {
                 let mid_off = mid * (s_lo * d);
                 for inner in 0..s_lo {
@@ -2279,7 +2543,7 @@ impl HybridState {
                         }
                         for (out_k, dst) in out_buf.iter_mut().enumerate().take(len) {
                             let row = out_k * len;
-                            let mut acc = C64::new(0.0, 0.0);
+                            let mut acc = zero;
                             for (in_k, &v) in in_buf.iter().enumerate().take(len) {
                                 acc += blk[row + in_k] * v;
                             }
@@ -2292,10 +2556,15 @@ impl HybridState {
                 }
             }
         };
-        if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(hi_block).for_each(kernel);
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / hi_block >= 2 {
+            self.amps
+                .par_chunks_exact_mut(hi_block)
+                .for_each_init(|| (vec![zero; d], vec![zero; d]), kernel);
         } else {
-            self.amps.chunks_exact_mut(hi_block).for_each(kernel);
+            let mut scratch = (vec![zero; d], vec![zero; d]);
+            for hi_chunk in self.amps.chunks_exact_mut(hi_block) {
+                kernel(&mut scratch, hi_chunk);
+            }
         }
     }
 
@@ -2304,105 +2573,202 @@ impl HybridState {
         let qe = cached_quad_eigen(d);
         let big = qe.big;
         let sign = if is_cx { -0.5 * s } else { 0.5 * s };
-        let mut phase = vec![C64::new(0.0, 0.0); big * big];
+        let mut phase_re = vec![0.0f64; big * big];
+        let mut phase_im = vec![0.0f64; big * big];
         for ka in 0..big {
             let la = qe.evals[ka] * sign;
             let row = ka * big;
             for kb in 0..big {
-                phase[row + kb] = C64::from_polar(1.0, la * qe.evals[kb]);
+                let (si, co) = (la * qe.evals[kb]).sin_cos();
+                phase_re[row + kb] = co;
+                phase_im[row + kb] = si;
             }
         }
+        let vx = MatRef::from_row_major_slice(&qe.vx, d, big);
+        let vx_t = vx.transpose();
+
         let sa = self.mode_stride(a);
         let sb = self.mode_stride(b);
         let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
         let hi_block = s_hi * d;
         let n_mid = s_hi / (s_lo * d);
 
-        let kernel = |hi_chunk: &mut [C64]| {
-            let mut mid = vec![C64::new(0.0, 0.0); big * d];
-            let mut quad = vec![C64::new(0.0, 0.0); big * big];
-            let mut back = vec![C64::new(0.0, 0.0); big * d];
+        const INNER_TILE: usize = 32;
+        let tile_cap = s_lo.min(INNER_TILE);
+
+        struct HybridQuadScratch {
+            t_re: Vec<f64>,
+            t_im: Vec<f64>,
+            m1_re: Vec<f64>,
+            m1_im: Vec<f64>,
+            q_re: Vec<f64>,
+            q_im: Vec<f64>,
+        }
+        let make_scratch = || HybridQuadScratch {
+            t_re: vec![0.0; tile_cap * d * d],
+            t_im: vec![0.0; tile_cap * d * d],
+            m1_re: vec![0.0; tile_cap * d * big],
+            m1_im: vec![0.0; tile_cap * d * big],
+            q_re: vec![0.0; big * big],
+            q_im: vec![0.0; big * big],
+        };
+
+        let kernel = |sc: &mut HybridQuadScratch, hi_chunk: &mut [C64]| {
+            let slab = d * big;
             for mid_i in 0..n_mid {
                 let mid_off = mid_i * (s_lo * d);
-                for inner in 0..s_lo {
-                    let base = mid_off + inner;
-                    for ka in 0..big {
-                        for nb in 0..d {
-                            let mut acc = C64::new(0.0, 0.0);
-                            for na in 0..d {
-                                acc += hi_chunk[base + na * sa + nb * sb] * qe.vx[na * big + ka];
-                            }
-                            mid[ka * d + nb] = acc;
-                        }
-                    }
-                    if is_cx {
-                        for ka in 0..big {
-                            let mrow = &mid[ka * d..(ka + 1) * d];
-                            let prow = &phase[ka * big..(ka + 1) * big];
-                            let qrow = &mut quad[ka * big..(ka + 1) * big];
-                            for kb in 0..big {
-                                let mut acc = C64::new(0.0, 0.0);
-                                for (nb, &mv) in mrow.iter().enumerate() {
-                                    acc += mv * qe.vp[nb * big + kb].conj();
-                                }
-                                qrow[kb] = acc * prow[kb];
-                            }
-                        }
-                        for ka in 0..big {
-                            let qrow = &quad[ka * big..(ka + 1) * big];
-                            let brow = &mut back[ka * d..(ka + 1) * d];
-                            for (nb, dst) in brow.iter_mut().enumerate() {
-                                let vrow = &qe.vp[nb * big..(nb + 1) * big];
-                                let mut acc = C64::new(0.0, 0.0);
-                                for (&qv, &vv) in qrow.iter().zip(vrow) {
-                                    acc += qv * vv;
-                                }
-                                *dst = acc;
-                            }
-                        }
-                    } else {
-                        for ka in 0..big {
-                            let mrow = &mid[ka * d..(ka + 1) * d];
-                            let prow = &phase[ka * big..(ka + 1) * big];
-                            let qrow = &mut quad[ka * big..(ka + 1) * big];
-                            for kb in 0..big {
-                                let mut acc = C64::new(0.0, 0.0);
-                                for (nb, &mv) in mrow.iter().enumerate() {
-                                    acc += mv * qe.vx[nb * big + kb];
-                                }
-                                qrow[kb] = acc * prow[kb];
-                            }
-                        }
-                        for ka in 0..big {
-                            let qrow = &quad[ka * big..(ka + 1) * big];
-                            let brow = &mut back[ka * d..(ka + 1) * d];
-                            for (nb, dst) in brow.iter_mut().enumerate() {
-                                let vrow = &qe.vx[nb * big..(nb + 1) * big];
-                                let mut acc = C64::new(0.0, 0.0);
-                                for (&qv, &vv) in qrow.iter().zip(vrow) {
-                                    acc += qv * vv;
-                                }
-                                *dst = acc;
+                for inner0 in (0..s_lo).step_by(INNER_TILE) {
+                    let tb = (s_lo - inner0).min(INNER_TILE);
+                    let rows_td = tb * d;
+
+                    for bt in 0..tb {
+                        let base = mid_off + inner0 + bt;
+                        let t_off = bt * d * d;
+                        for na in 0..d {
+                            let row = t_off + na * d;
+                            let base_na = base + na * sa;
+                            for nb in 0..d {
+                                let z = hi_chunk[base_na + nb * sb];
+                                let (re, im) = if is_cx {
+                                    match nb & 3 {
+                                        0 => (z.re, z.im),
+                                        1 => (z.im, -z.re),
+                                        2 => (-z.re, -z.im),
+                                        _ => (-z.im, z.re),
+                                    }
+                                } else {
+                                    (z.re, z.im)
+                                };
+                                sc.t_re[row + nb] = re;
+                                sc.t_im[row + nb] = im;
                             }
                         }
                     }
-                    for na in 0..d {
-                        let vrow = &qe.vx[na * big..(na + 1) * big];
-                        for nb in 0..d {
-                            let mut acc = C64::new(0.0, 0.0);
-                            for (ka, &vv) in vrow.iter().enumerate() {
-                                acc += back[ka * d + nb] * vv;
+
+                    // Step 1 (batched): `M1 = T * V_x`.
+                    faer_matmul(
+                        MatMut::from_row_major_slice_mut(
+                            &mut sc.m1_re[..rows_td * big],
+                            rows_td,
+                            big,
+                        ),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&sc.t_re[..rows_td * d], rows_td, d),
+                        vx,
+                        1.0,
+                        Par::Seq,
+                    );
+                    faer_matmul(
+                        MatMut::from_row_major_slice_mut(
+                            &mut sc.m1_im[..rows_td * big],
+                            rows_td,
+                            big,
+                        ),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&sc.t_im[..rows_td * d], rows_td, d),
+                        vx,
+                        1.0,
+                        Par::Seq,
+                    );
+
+                    // Steps 2 & 3: `Q = V_x^T * M1_b`, multiply phase, `M1_b = V_x * Q`.
+                    for bt in 0..tb {
+                        let off = bt * slab;
+                        faer_matmul(
+                            MatMut::from_row_major_slice_mut(&mut sc.q_re, big, big),
+                            Accum::Replace,
+                            vx_t,
+                            MatRef::from_row_major_slice(&sc.m1_re[off..off + slab], d, big),
+                            1.0,
+                            Par::Seq,
+                        );
+                        faer_matmul(
+                            MatMut::from_row_major_slice_mut(&mut sc.q_im, big, big),
+                            Accum::Replace,
+                            vx_t,
+                            MatRef::from_row_major_slice(&sc.m1_im[off..off + slab], d, big),
+                            1.0,
+                            Par::Seq,
+                        );
+                        for idx in 0..(big * big) {
+                            let ar = sc.q_re[idx];
+                            let ai = sc.q_im[idx];
+                            let pr = phase_re[idx];
+                            let pi = phase_im[idx];
+                            sc.q_re[idx] = ar * pr - ai * pi;
+                            sc.q_im[idx] = ar * pi + ai * pr;
+                        }
+                        faer_matmul(
+                            MatMut::from_row_major_slice_mut(&mut sc.m1_re[off..off + slab], d, big),
+                            Accum::Replace,
+                            vx,
+                            MatRef::from_row_major_slice(&sc.q_re, big, big),
+                            1.0,
+                            Par::Seq,
+                        );
+                        faer_matmul(
+                            MatMut::from_row_major_slice_mut(&mut sc.m1_im[off..off + slab], d, big),
+                            Accum::Replace,
+                            vx,
+                            MatRef::from_row_major_slice(&sc.q_im, big, big),
+                            1.0,
+                            Par::Seq,
+                        );
+                    }
+
+                    // Step 4 (batched): `Out = M1 * V_x^T`.
+                    faer_matmul(
+                        MatMut::from_row_major_slice_mut(&mut sc.t_re[..rows_td * d], rows_td, d),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&sc.m1_re[..rows_td * big], rows_td, big),
+                        vx_t,
+                        1.0,
+                        Par::Seq,
+                    );
+                    faer_matmul(
+                        MatMut::from_row_major_slice_mut(&mut sc.t_im[..rows_td * d], rows_td, d),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&sc.m1_im[..rows_td * big], rows_td, big),
+                        vx_t,
+                        1.0,
+                        Par::Seq,
+                    );
+
+                    for bt in 0..tb {
+                        let base = mid_off + inner0 + bt;
+                        let t_off = bt * d * d;
+                        for na in 0..d {
+                            let row = t_off + na * d;
+                            let base_na = base + na * sa;
+                            for nb in 0..d {
+                                let re = sc.t_re[row + nb];
+                                let im = sc.t_im[row + nb];
+                                hi_chunk[base_na + nb * sb] = if is_cx {
+                                    match nb & 3 {
+                                        0 => C64::new(re, im),
+                                        1 => C64::new(-im, re),
+                                        2 => C64::new(-re, -im),
+                                        _ => C64::new(im, -re),
+                                    }
+                                } else {
+                                    C64::new(re, im)
+                                };
                             }
-                            hi_chunk[base + na * sa + nb * sb] = acc;
                         }
                     }
                 }
             }
         };
-        if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(hi_block).for_each(kernel);
+
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / hi_block >= 2 {
+            self.amps
+                .par_chunks_exact_mut(hi_block)
+                .for_each_init(make_scratch, kernel);
         } else {
-            self.amps.chunks_exact_mut(hi_block).for_each(kernel);
+            let mut sc = make_scratch();
+            for hi_chunk in self.amps.chunks_exact_mut(hi_block) {
+                kernel(&mut sc, hi_chunk);
+            }
         }
     }
 }
@@ -2592,5 +2958,70 @@ mod tests {
         let n0_rate: f64 = rows.iter().map(|r| r[1]).sum::<f64>() / 400.0;
         assert!((q1_rate - 0.5).abs() < 0.08);
         assert!((n0_rate - 0.5).abs() < 0.08);
+    }
+
+    #[test]
+    fn parallel_and_high_qubit_hybrid_kernels_match_unitarity_and_analytic() {
+        // 5 qubits (q_bit = 16 >= 8 for qubit 4) × 2 modes × cutoff 12 => 4608 >= PAR_MIN_LEN.
+        let mut c = HybridCircuit::new(5, 2);
+        c.h(4)
+            .unwrap()
+            .rx(0.4, 2)
+            .unwrap()
+            .squeeze(0.25, 0.3, 0)
+            .unwrap()
+            .displace(0.3, -0.2, 1)
+            .unwrap()
+            .conditional_displace(0.2, 0.4, 4, 0)
+            .unwrap()
+            .conditional_rotation(0.35, 4, 1)
+            .unwrap()
+            .jaynes_cummings(0.25, 0.5, 4, 0)
+            .unwrap()
+            .anti_jaynes_cummings(0.15, -0.3, 2, 1)
+            .unwrap()
+            .cx_mode(0.2, 0, 1)
+            .unwrap()
+            .cz_mode(-0.15, 0, 1)
+            .unwrap()
+            .cross_kerr(0.3, 0, 1)
+            .unwrap();
+        let st = HybridState::from_circuit(&c, 12).unwrap();
+        close(st.norm_sqr(), 1.0, 1e-4);
+        let probs = st.probabilities();
+        let sum_p: f64 = probs.iter().sum();
+        close(sum_p, st.norm_sqr(), 1e-12);
+        // Qubits 0, 1, 3 were never touched -> still |0⟩.
+        for q in [0, 1, 3] {
+            close(st.qubit_prob_one(q).unwrap(), 0.0, 1e-12);
+            close(st.qubit_z(q).unwrap(), st.norm_sqr(), 1e-12);
+            close(st.qubit_x(q).unwrap(), 0.0, 1e-12);
+            close(st.qubit_y(q).unwrap(), 0.0, 1e-12);
+        }
+        // Check exact CX+CZ reversibility on a pure 2-mode state with 5 qubits.
+        let mut c2 = HybridCircuit::new(5, 2);
+        c2.h(4)
+            .unwrap()
+            .displace(0.3, 0.1, 0)
+            .unwrap()
+            .squeeze(0.2, -0.2, 1)
+            .unwrap()
+            .cx_mode(0.25, 0, 1)
+            .unwrap()
+            .cx_mode(-0.25, 0, 1)
+            .unwrap()
+            .cz_mode(0.2, 0, 1)
+            .unwrap()
+            .cz_mode(-0.2, 0, 1)
+            .unwrap()
+            .conditional_displace(0.2, 0.0, 4, 0)
+            .unwrap()
+            .conditional_displace(-0.2, 0.0, 4, 0)
+            .unwrap();
+        let st2 = HybridState::from_circuit(&c2, 12).unwrap();
+        close(st2.qubit_x(4).unwrap(), 1.0, 1e-4);
+        close(st2.mean_x(0).unwrap(), 2.0 * 0.3 * 0.1f64.cos(), 1e-4);
+        close(st2.mean_p(0).unwrap(), 2.0 * 0.3 * 0.1f64.sin(), 1e-4);
+        close(st2.mean_photons(1).unwrap(), 0.2f64.sinh().powi(2), 1e-4);
     }
 }

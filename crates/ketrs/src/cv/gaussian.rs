@@ -18,7 +18,8 @@ use super::gate::{ModeGate, TwoModeGate};
 use super::hafnian::{hafnian_repeated, loop_hafnian_repeated, threshold_probability_real};
 use super::state::ModeState;
 use crate::error::Error;
-use faer::Mat;
+use faer::prelude::Solve;
+use faer::{Mat, MatRef, Side};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -536,14 +537,10 @@ impl GaussianState {
             }
         }
 
-        // Complex Hermitian Cholesky σ_Q = L L†.
-        let l = cholesky_herm(&sigma_q, dim).ok_or_else(|| {
-            Error::InvalidArgument("Husimi Q covariance matrix is not positive definite".into())
-        })?;
-        let log_sqrt_det: f64 = (0..dim).map(|i| l[i * dim + i].re.ln()).sum();
-
-        // Compute σ_Q^{-1} by solving L L† x = e_j for each column j.
-        let q_inv = invert_from_cholesky_herm(&l, dim);
+        // Complex Hermitian Cholesky σ_Q = L L† and inverse σ_Q^{-1}.
+        let (log_sqrt_det, q_inv) = cholesky_logdet_and_invert_herm(&sigma_q, dim).ok_or_else(
+            || Error::InvalidArgument("Husimi Q covariance matrix is not positive definite".into()),
+        )?;
 
         // Displacement vector α = (ᾱ, ᾱ*) with ᾱ = ½ (x + i p).
         let is_displaced = self.means.iter().any(|&x| x != 0.0);
@@ -1613,6 +1610,23 @@ impl TerminalGaussianPlan {
 /// Lower-triangular Cholesky factor `L` (`L L^T = A`) of a `dim × dim` real
 /// symmetric positive-definite matrix.
 fn cholesky_real(a: &[f64], dim: usize) -> Option<Vec<f64>> {
+    if dim >= 16 {
+        let m = MatRef::from_row_major_slice(a, dim, dim);
+        let llt = m.llt(Side::Lower).ok()?;
+        let lf = llt.L();
+        let mut l = vec![0.0; dim * dim];
+        for i in 0..dim {
+            let d = lf[(i, i)];
+            if d <= 0.0 || !d.is_finite() {
+                return None;
+            }
+            let row = i * dim;
+            for j in 0..=i {
+                l[row + j] = lf[(i, j)];
+            }
+        }
+        return Some(l);
+    }
     let mut l = vec![0.0; dim * dim];
     for i in 0..dim {
         for j in 0..i {
@@ -1674,6 +1688,44 @@ fn forward_solve_real(l: &[f64], dim: usize, b: &[f64]) -> Vec<f64> {
         y[i] = s / l[row + i];
     }
     y
+}
+
+/// Compute `(log(sqrt(det A)), A^{-1})` for a `dim × dim` Hermitian
+/// positive-definite matrix `A`, using blocked `faer` LLT for `dim >= 16`.
+fn cholesky_logdet_and_invert_herm(a: &[C64], dim: usize) -> Option<(f64, Vec<C64>)> {
+    if dim >= 16 {
+        let m = MatRef::from_row_major_slice(a, dim, dim);
+        let llt = m.llt(Side::Lower).ok()?;
+        let lf = llt.L();
+        let mut log_sqrt_det = 0.0;
+        for i in 0..dim {
+            let d = lf[(i, i)].re;
+            if d <= 0.0 || !d.is_finite() {
+                return None;
+            }
+            log_sqrt_det += d.ln();
+        }
+        let mut rhs = Mat::<C64>::from_fn(dim, dim, |i, j| {
+            if i == j {
+                C64::new(1.0, 0.0)
+            } else {
+                C64::new(0.0, 0.0)
+            }
+        });
+        llt.solve_in_place(rhs.as_mut());
+        let mut inv = vec![C64::new(0.0, 0.0); dim * dim];
+        for i in 0..dim {
+            let row = i * dim;
+            for j in 0..dim {
+                inv[row + j] = rhs[(i, j)];
+            }
+        }
+        return Some((log_sqrt_det, inv));
+    }
+    let l = cholesky_herm(a, dim)?;
+    let log_sqrt_det: f64 = (0..dim).map(|i| l[i * dim + i].re.ln()).sum();
+    let inv = invert_from_cholesky_herm(&l, dim);
+    Some((log_sqrt_det, inv))
 }
 
 /// Lower-triangular Cholesky factor `L` (`L L† = A`) of a `dim × dim` complex
@@ -2086,5 +2138,37 @@ mod tests {
 
         // Wigner function of vacuum at (0, 0) is 1 / (2π).
         close(g.wigner(&[0.0], &[0.0]).unwrap(), 1.0 / (2.0 * PI), 1e-12);
+    }
+
+    #[test]
+    fn large_mode_faer_llt_paths_match_product_exact() {
+        // 10 independent squeezed-displaced modes (dim = 20 >= 16) exercise the
+        // faer LLT paths in `cholesky_real` and `cholesky_logdet_and_invert_herm`.
+        let m = 10;
+        let mut c = ModeCircuit::new(m);
+        let mut expected_p0 = 1.0;
+        let mut expected_p1 = 1.0;
+        for i in 0..m {
+            let r = 0.1 + 0.03 * (i as f64);
+            let a = 0.15 + 0.02 * (i as f64);
+            c.squeeze(r, 0.2 * (i as f64), i).displace(a, -0.1 * (i as f64), i);
+            let mut c1 = ModeCircuit::new(1);
+            c1.squeeze(r, 0.2 * (i as f64), 0)
+                .displace(a, -0.1 * (i as f64), 0);
+            let g1 = GaussianState::from_circuit(&c1).unwrap();
+            expected_p0 *= g1.vacuum_probability();
+            expected_p1 *= if i == 0 || i == 7 {
+                g1.fock_probability(&[1]).unwrap()
+            } else {
+                g1.vacuum_probability()
+            };
+        }
+        let g = GaussianState::from_circuit(&c).unwrap();
+        close(g.purity(), 1.0, 1e-10);
+        close(g.vacuum_probability(), expected_p0, 1e-10);
+        let mut pat = vec![0usize; m];
+        pat[0] = 1;
+        pat[7] = 1;
+        close(g.fock_probability(&pat).unwrap(), expected_p1, 1e-10);
     }
 }

@@ -15,13 +15,14 @@ use super::circuit::{Measurement, ModeCircuit, ModeOp};
 use super::fixed_n::{build_two_mode_blocks, givens_decompose};
 use super::fock_ops::{
     beam_splitter_blocks, cached_quad_eigen, cubic_phase_matrix, displacement_matrix,
-    hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_matrix,
+    hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_parity_blocks,
     two_mode_squeezing_blocks,
 };
 use super::gate::{ModeGate, TwoModeGate};
 use crate::error::Error;
-use crate::mps::linalg::{matmul, thin_qr, thin_svd};
-use faer::Mat;
+use crate::mps::linalg::{thin_qr, thin_svd};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -77,6 +78,16 @@ impl Site {
             right: 1,
             data: amps,
         }
+    }
+
+    #[inline]
+    fn as_left_matrix(&self, d: usize) -> MatRef<'_, C64> {
+        MatRef::from_row_major_slice(&self.data, self.left * d, self.right)
+    }
+
+    #[inline]
+    fn as_right_matrix(&self, d: usize) -> MatRef<'_, C64> {
+        MatRef::from_row_major_slice(&self.data, self.left, d * self.right)
     }
 }
 
@@ -510,15 +521,14 @@ impl BosonicMps {
         let d = self.cutoff;
         let s = &self.sites[i];
         let rows = s.left * d;
-        let cols = s.right;
-        let a_mat = Mat::from_fn(rows, cols, |r, c| s.data[r * cols + c]);
-        let (q, r_mat) = thin_qr(a_mat.as_ref());
+        let (q, r_mat) = thin_qr(s.as_left_matrix(d));
         let new_bond = q.ncols();
 
         let mut q_data = vec![C64::new(0.0, 0.0); rows * new_bond];
         for r in 0..rows {
+            let row = r * new_bond;
             for c in 0..new_bond {
-                q_data[r * new_bond + c] = q[(r, c)];
+                q_data[row + c] = q[(r, c)];
             }
         }
         self.sites[i] = Site {
@@ -529,14 +539,15 @@ impl BosonicMps {
 
         let next = &self.sites[i + 1];
         let next_cols = d * next.right;
-        let b_mat = Mat::from_fn(next.left, next_cols, |r, c| next.data[r * next_cols + c]);
-        let prod = matmul(r_mat.as_ref(), b_mat.as_ref());
         let mut next_data = vec![C64::new(0.0, 0.0); new_bond * next_cols];
-        for r in 0..new_bond {
-            for c in 0..next_cols {
-                next_data[r * next_cols + c] = prod[(r, c)];
-            }
-        }
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut next_data, new_bond, next_cols),
+            Accum::Replace,
+            r_mat.as_ref(),
+            next.as_right_matrix(d),
+            C64::new(1.0, 0.0),
+            Par::Seq,
+        );
         self.sites[i + 1] = Site {
             left: new_bond,
             right: next.right,
@@ -549,20 +560,19 @@ impl BosonicMps {
         let i = self.center;
         let d = self.cutoff;
         let s = &self.sites[i];
-        let rows = s.left;
         let cols = d * s.right;
-        // LQ decomposition of M (rows × cols) via QR of M^T (cols × rows):
-        // M^T = Q R => M = R^T Q^T, where Q^T has orthonormal rows (right-isometric)!
-        // Note: use conjugate-transpose M† = Q R => M = R† Q† so rows of Q† are
-        // orthonormal in the Hermitian inner product: Q† (Q†)† = Q† Q = I!
-        let m_adj = Mat::from_fn(cols, rows, |r, c| s.data[c * cols + r].conj());
+        // LQ decomposition of M (rows × cols) via QR of M† (cols × rows):
+        // M† = Q R => M = R† Q† so rows of Q† are orthonormal in the Hermitian
+        // inner product: Q† (Q†)† = Q† Q = I.
+        let m_adj = s.as_right_matrix(d).adjoint().to_owned();
         let (q, r_mat) = thin_qr(m_adj.as_ref());
         let new_bond = q.ncols();
 
         let mut qt_data = vec![C64::new(0.0, 0.0); new_bond * cols];
         for r in 0..new_bond {
+            let row = r * cols;
             for c in 0..cols {
-                qt_data[r * cols + c] = q[(c, r)].conj();
+                qt_data[row + c] = q[(c, r)].conj();
             }
         }
         self.sites[i] = Site {
@@ -573,15 +583,15 @@ impl BosonicMps {
 
         let prev = &self.sites[i - 1];
         let prev_rows = prev.left * d;
-        let a_mat = Mat::from_fn(prev_rows, prev.right, |r, c| prev.data[r * prev.right + c]);
-        let r_adj = Mat::from_fn(prev.right, new_bond, |r, c| r_mat[(c, r)].conj());
-        let prod = matmul(a_mat.as_ref(), r_adj.as_ref());
         let mut prev_data = vec![C64::new(0.0, 0.0); prev_rows * new_bond];
-        for r in 0..prev_rows {
-            for c in 0..new_bond {
-                prev_data[r * new_bond + c] = prod[(r, c)];
-            }
-        }
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut prev_data, prev_rows, new_bond),
+            Accum::Replace,
+            prev.as_left_matrix(d),
+            r_mat.as_ref().adjoint(),
+            C64::new(1.0, 0.0),
+            Par::Seq,
+        );
         self.sites[i - 1] = Site {
             left: prev.left,
             right: new_bond,
@@ -636,23 +646,68 @@ impl BosonicMps {
         self.move_center(mode);
         let d = self.cutoff;
         let s = &mut self.sites[mode];
+        let one = C64::new(1.0, 0.0);
+        let u_mat = MatRef::from_row_major_slice(u, d, d);
         let mut out = vec![C64::new(0.0, 0.0); s.data.len()];
-        for l in 0..s.left {
-            for out_p in 0..d {
-                let u_row = &u[out_p * d..(out_p + 1) * d];
-                let dst = &mut out[(l * d + out_p) * s.right..(l * d + out_p + 1) * s.right];
-                for (in_p, &u_val) in u_row.iter().enumerate() {
-                    if u_val == C64::new(0.0, 0.0) {
-                        continue;
-                    }
-                    let src = &s.data[(l * d + in_p) * s.right..(l * d + in_p + 1) * s.right];
-                    for (dst_z, &src_z) in dst.iter_mut().zip(src) {
-                        *dst_z += u_val * src_z;
-                    }
-                }
+        if s.right == 1 {
+            // `s.data` has shape `s.left × d` row-major = `d × s.left` column-major.
+            let in_m = MatRef::from_column_major_slice(&s.data, d, s.left);
+            let out_m = MatMut::from_column_major_slice_mut(&mut out, d, s.left);
+            faer_matmul(out_m, Accum::Replace, u_mat, in_m, one, Par::Seq);
+        } else {
+            let block = d * s.right;
+            for l in 0..s.left {
+                let off = l * block;
+                let in_m = MatRef::from_row_major_slice(&s.data[off..off + block], d, s.right);
+                let out_m =
+                    MatMut::from_row_major_slice_mut(&mut out[off..off + block], d, s.right);
+                faer_matmul(out_m, Accum::Replace, u_mat, in_m, one, Par::Seq);
             }
         }
         s.data = out;
+    }
+
+    fn apply_parity_1(&mut self, mode: usize, u_even: &[C64], u_odd: &[C64]) {
+        self.move_center(mode);
+        let d = self.cutoff;
+        let d_even = d.div_ceil(2);
+        let d_odd = d / 2;
+        let s = &mut self.sites[mode];
+        let one = C64::new(1.0, 0.0);
+        let ue_mat = MatRef::from_row_major_slice(u_even, d_even, d_even);
+        let uo_mat = MatRef::from_row_major_slice(u_odd, d_odd, d_odd);
+        let right = s.right;
+        let block = d * right;
+        let mut buf = vec![C64::new(0.0, 0.0); d_even * right];
+        for l in 0..s.left {
+            let chunk = &mut s.data[l * block..(l + 1) * block];
+            {
+                let in_e = MatRef::from_row_major_slice_with_stride(chunk, d_even, right, 2 * right);
+                let out_e = MatMut::from_row_major_slice_mut(&mut buf, d_even, right);
+                faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
+            }
+            for r in 0..d_even {
+                chunk[(2 * r) * right..(2 * r + 1) * right]
+                    .copy_from_slice(&buf[r * right..(r + 1) * right]);
+            }
+            if d_odd > 0 {
+                {
+                    let in_o = MatRef::from_row_major_slice_with_stride(
+                        &chunk[right..],
+                        d_odd,
+                        right,
+                        2 * right,
+                    );
+                    let out_o =
+                        MatMut::from_row_major_slice_mut(&mut buf[..d_odd * right], d_odd, right);
+                    faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
+                }
+                for r in 0..d_odd {
+                    chunk[(2 * r + 1) * right..(2 * r + 2) * right]
+                        .copy_from_slice(&buf[r * right..(r + 1) * right]);
+                }
+            }
+        }
     }
 
     /// Rotation `R(φ) = exp(i φ n̂)` on `mode`.
@@ -701,8 +756,8 @@ impl BosonicMps {
         if r == 0.0 {
             return Ok(());
         }
-        let u = squeezing_matrix(r, phi, self.cutoff);
-        self.apply_dense_1(mode, &u);
+        let (u_even, u_odd) = squeezing_parity_blocks(r, phi, self.cutoff);
+        self.apply_parity_1(mode, &u_even, &u_odd);
         Ok(())
     }
 
@@ -785,15 +840,22 @@ impl BosonicMps {
         if kappa == 0.0 {
             return Ok(());
         }
+        let d = self.cutoff;
+        let mut phases = Vec::with_capacity(d * d);
+        for pa in 0..d {
+            for pb in 0..d {
+                phases.push(C64::from_polar(1.0, kappa * ((pa * pb) as f64)));
+            }
+        }
         self.apply_two_mode_routed(a, b, |theta_mat, chi_l, chi_r, d, _swapped| {
-            for l in 0..chi_l {
-                for pa in 0..d {
-                    let row = l * d + pa;
-                    for pb in 0..d {
-                        let ph = C64::from_polar(1.0, kappa * ((pa * pb) as f64));
-                        let col0 = pb * chi_r;
-                        for r in 0..chi_r {
-                            theta_mat[(row, col0 + r)] *= ph;
+            for pb in 1..d {
+                let col0 = pb * chi_r;
+                for r in 0..chi_r {
+                    let col = col0 + r;
+                    for l in 0..chi_l {
+                        let row0 = l * d;
+                        for pa in 1..d {
+                            theta_mat[(row0 + pa, col)] *= phases[pa * d + pb];
                         }
                     }
                 }
@@ -898,14 +960,17 @@ impl BosonicMps {
         }
         let d = self.cutoff;
         let chi_l = self.sites[i].left;
-        let chi_m = self.sites[i].right;
         let chi_r = self.sites[i + 1].right;
 
-        let a_mat = Mat::from_fn(chi_l * d, chi_m, |r, c| self.sites[i].data[r * chi_m + c]);
-        let b_mat = Mat::from_fn(chi_m, d * chi_r, |r, c| {
-            self.sites[i + 1].data[r * (d * chi_r) + c]
-        });
-        let mut theta = matmul(a_mat.as_ref(), b_mat.as_ref());
+        let mut theta = Mat::<C64>::zeros(chi_l * d, d * chi_r);
+        faer_matmul(
+            theta.as_mut(),
+            Accum::Replace,
+            self.sites[i].as_left_matrix(d),
+            self.sites[i + 1].as_right_matrix(d),
+            C64::new(1.0, 0.0),
+            Par::Seq,
+        );
 
         gate_fn(&mut theta, chi_l, chi_r, d);
 
@@ -1117,21 +1182,19 @@ impl BosonicMps {
         let d = self.cutoff;
         let s = &self.sites[mode];
         let mut rho = vec![C64::new(0.0, 0.0); d * d];
+        let block = d * s.right;
+        let one = C64::new(1.0, 0.0);
         for l in 0..s.left {
-            for m in 0..d {
-                let bm = (l * d + m) * s.right;
-                for n in m..d {
-                    let bn = (l * d + n) * s.right;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for r in 0..s.right {
-                        acc += s.data[bm + r] * s.data[bn + r].conj();
-                    }
-                    rho[m * d + n] += acc;
-                    if m != n {
-                        rho[n * d + m] += acc.conj();
-                    }
-                }
-            }
+            let a = MatRef::from_row_major_slice(&s.data[l * block..(l + 1) * block], d, s.right);
+            let accum = if l == 0 { Accum::Replace } else { Accum::Add };
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut rho, d, d),
+                accum,
+                a,
+                a.adjoint(),
+                one,
+                Par::Seq,
+            );
         }
         rho
     }
@@ -1176,7 +1239,8 @@ fn coherent_ket(alpha: C64, out: &mut [C64]) {
 }
 
 /// Apply total-photon-conserving `(s + 1) × (s + 1)` blocks (such as `BS` or
-/// Givens 2-mode unitaries) to the two-site MPS tensor `theta` (`(chi_l*d) × (d*chi_r)`).
+/// Givens 2-mode unitaries) to the two-site MPS tensor `theta` (`(chi_l*d) × (d*chi_r)`),
+/// batching all `chi_l * chi_r` bond pairs into one `Par::Seq` `faer` GEMM per sector.
 fn apply_sum_blocks_theta(
     theta: &mut Mat<C64>,
     chi_l: usize,
@@ -1186,42 +1250,68 @@ fn apply_sum_blocks_theta(
     swapped: bool,
 ) {
     let max_s = 2 * (d - 1);
-    let mut in_buf = vec![C64::new(0.0, 0.0); d];
-    let mut out_buf = vec![C64::new(0.0, 0.0); d];
-    for l in 0..chi_l {
-        for r in 0..chi_r {
-            for (s, blk) in blocks.iter().enumerate().take(max_s + 1) {
-                let na_lo = s.saturating_sub(d - 1);
-                let na_hi = s.min(d - 1);
-                let dim_s = s + 1;
-                let span = na_hi - na_lo + 1;
-                for (k, dst) in in_buf.iter_mut().enumerate().take(span) {
-                    let na = na_lo + k;
-                    let nb = s - na;
-                    let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
-                    *dst = theta[(l * d + p0, p1 * chi_r + r)];
-                }
-                for (out_k, dst) in out_buf.iter_mut().enumerate().take(span) {
-                    let out_a = na_lo + out_k;
-                    let row = out_a * dim_s;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for (in_k, &v) in in_buf.iter().enumerate().take(span) {
-                        acc += blk[row + (na_lo + in_k)] * v;
+    let nbonds = chi_l * chi_r;
+    if nbonds == 0 {
+        return;
+    }
+    let zero = C64::new(0.0, 0.0);
+    let one = C64::new(1.0, 0.0);
+    let mut in_buf = vec![zero; d * nbonds];
+    let mut out_buf = vec![zero; d * nbonds];
+
+    for (s, blk) in blocks.iter().enumerate().take(max_s + 1) {
+        let na_lo = s.saturating_sub(d - 1);
+        let na_hi = s.min(d - 1);
+        let dim_s = s + 1;
+        let span = na_hi - na_lo + 1;
+        if span == 1 {
+            let val = blk[na_lo * dim_s + na_lo];
+            if val != one {
+                let na = na_lo;
+                let nb = s - na;
+                let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
+                for r in 0..chi_r {
+                    let col = p1 * chi_r + r;
+                    for l in 0..chi_l {
+                        theta[(l * d + p0, col)] *= val;
                     }
-                    *dst = acc;
                 }
-                for (k, &v) in out_buf.iter().enumerate().take(span) {
+            }
+            continue;
+        }
+        let len = span * nbonds;
+        for r in 0..chi_r {
+            for l in 0..chi_l {
+                let b_col = (r * chi_l + l) * span;
+                for k in 0..span {
                     let na = na_lo + k;
                     let nb = s - na;
                     let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
-                    theta[(l * d + p0, p1 * chi_r + r)] = v;
+                    in_buf[b_col + k] = theta[(l * d + p0, p1 * chi_r + r)];
+                }
+            }
+        }
+        let blk_mat =
+            MatRef::from_row_major_slice_with_stride(&blk[na_lo * dim_s + na_lo..], span, span, dim_s);
+        let in_mat = MatRef::from_column_major_slice(&in_buf[..len], span, nbonds);
+        let out_mat = MatMut::from_column_major_slice_mut(&mut out_buf[..len], span, nbonds);
+        faer_matmul(out_mat, Accum::Replace, blk_mat, in_mat, one, Par::Seq);
+        for r in 0..chi_r {
+            for l in 0..chi_l {
+                let b_col = (r * chi_l + l) * span;
+                for k in 0..span {
+                    let na = na_lo + k;
+                    let nb = s - na;
+                    let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
+                    theta[(l * d + p0, p1 * chi_r + r)] = out_buf[b_col + k];
                 }
             }
         }
     }
 }
 
-/// Apply photon-difference-conserving blocks (`TwoModeSqueezing`) to `theta`.
+/// Apply photon-difference-conserving blocks (`TwoModeSqueezing`) to `theta`,
+/// batching all `chi_l * chi_r` bond pairs into one `Par::Seq` `faer` GEMM per block.
 fn apply_diff_blocks_theta(
     theta: &mut Mat<C64>,
     chi_l: usize,
@@ -1230,38 +1320,61 @@ fn apply_diff_blocks_theta(
     blocks: &[Vec<C64>],
     swapped: bool,
 ) {
-    let mut in_buf = vec![C64::new(0.0, 0.0); d];
-    let mut out_buf = vec![C64::new(0.0, 0.0); d];
-    for l in 0..chi_l {
-        for r in 0..chi_r {
-            for (b_idx, blk) in blocks.iter().enumerate() {
-                let diff = b_idx as isize - (d as isize - 1);
-                let len = d - diff.unsigned_abs();
-                let oa = diff.max(0) as usize;
-                let ob = (-diff).max(0) as usize;
-                for (k, dst) in in_buf.iter_mut().enumerate().take(len) {
-                    let (p0, p1) = if swapped {
-                        (k + ob, k + oa)
-                    } else {
-                        (k + oa, k + ob)
-                    };
-                    *dst = theta[(l * d + p0, p1 * chi_r + r)];
-                }
-                for (out_k, dst) in out_buf.iter_mut().enumerate().take(len) {
-                    let row = out_k * len;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for (in_k, &v) in in_buf.iter().enumerate().take(len) {
-                        acc += blk[row + in_k] * v;
+    let nbonds = chi_l * chi_r;
+    if nbonds == 0 {
+        return;
+    }
+    let zero = C64::new(0.0, 0.0);
+    let one = C64::new(1.0, 0.0);
+    let mut in_buf = vec![zero; d * nbonds];
+    let mut out_buf = vec![zero; d * nbonds];
+
+    for (b_idx, blk) in blocks.iter().enumerate() {
+        let diff = b_idx as isize - (d as isize - 1);
+        let len = d - diff.unsigned_abs();
+        let oa = diff.max(0) as usize;
+        let ob = (-diff).max(0) as usize;
+        if len == 1 {
+            let val = blk[0];
+            if val != one {
+                let (p0, p1) = if swapped { (ob, oa) } else { (oa, ob) };
+                for r in 0..chi_r {
+                    let col = p1 * chi_r + r;
+                    for l in 0..chi_l {
+                        theta[(l * d + p0, col)] *= val;
                     }
-                    *dst = acc;
                 }
-                for (k, &v) in out_buf.iter().enumerate().take(len) {
+            }
+            continue;
+        }
+        let total = len * nbonds;
+        for r in 0..chi_r {
+            for l in 0..chi_l {
+                let b_col = (r * chi_l + l) * len;
+                for k in 0..len {
                     let (p0, p1) = if swapped {
                         (k + ob, k + oa)
                     } else {
                         (k + oa, k + ob)
                     };
-                    theta[(l * d + p0, p1 * chi_r + r)] = v;
+                    in_buf[b_col + k] = theta[(l * d + p0, p1 * chi_r + r)];
+                }
+            }
+        }
+        let blk_mat = MatRef::from_row_major_slice(blk, len, len);
+        let in_mat = MatRef::from_column_major_slice(&in_buf[..total], len, nbonds);
+        let out_mat = MatMut::from_column_major_slice_mut(&mut out_buf[..total], len, nbonds);
+        faer_matmul(out_mat, Accum::Replace, blk_mat, in_mat, one, Par::Seq);
+        for r in 0..chi_r {
+            for l in 0..chi_l {
+                let b_col = (r * chi_l + l) * len;
+                for k in 0..len {
+                    let (p0, p1) = if swapped {
+                        (k + ob, k + oa)
+                    } else {
+                        (k + oa, k + ob)
+                    };
+                    theta[(l * d + p0, p1 * chi_r + r)] = out_buf[b_col + k];
                 }
             }
         }
@@ -1270,8 +1383,9 @@ fn apply_diff_blocks_theta(
 
 /// Apply `CX(s) = exp(−i s x̂_a p̂_b / 2)` (`is_cx = true`) or
 /// `CZ(s) = exp(i s x̂_a x̂_b / 2)` (`is_cx = false`) directly to the two-site
-/// tensor `theta` in `O(χ_L χ_R d big²)` using the cached padded quadrature
-/// eigenbases without forming a `d² × d²` matrix.
+/// tensor `theta` in `O(χ_L χ_R d big²)` using tiled batched real `faer` GEMMs
+/// on the cached padded quadrature eigenbasis `V_x` (folding `(∓i)^n` into
+/// load/store for `CX` so all transforms remain purely real).
 fn apply_quad_product_theta(
     theta: &mut Mat<C64>,
     chi_l: usize,
@@ -1281,101 +1395,175 @@ fn apply_quad_product_theta(
     is_cx: bool,
     swapped: bool,
 ) {
+    let nbonds = chi_l * chi_r;
+    if nbonds == 0 {
+        return;
+    }
     let qe = cached_quad_eigen(d);
     let big = qe.big;
     let sign = if is_cx { -0.5 * s } else { 0.5 * s };
 
-    // Precompute phase table `exp(i * sign * λ_ka * λ_kb)` (big × big).
-    let mut phase = vec![C64::new(0.0, 0.0); big * big];
+    let mut phase_re = vec![0.0f64; big * big];
+    let mut phase_im = vec![0.0f64; big * big];
     for ka in 0..big {
         let la = qe.evals[ka] * sign;
         let row = ka * big;
         for kb in 0..big {
-            phase[row + kb] = C64::from_polar(1.0, la * qe.evals[kb]);
+            let (si, co) = (la * qe.evals[kb]).sin_cos();
+            phase_re[row + kb] = co;
+            phase_im[row + kb] = si;
         }
     }
 
-    let mut mid = vec![C64::new(0.0, 0.0); big * d];
-    let mut quad = vec![C64::new(0.0, 0.0); big * big];
-    let mut back = vec![C64::new(0.0, 0.0); big * d];
+    let vx = MatRef::from_row_major_slice(&qe.vx, d, big);
+    let vx_t = vx.transpose();
 
-    for l in 0..chi_l {
-        for r in 0..chi_r {
-            // Step 1: transform `a` from Fock (d) to x̂-eigenbasis (big):
-            // mid[ka, nb] = Σ_na vx[na, ka] * T[na, nb].
-            for ka in 0..big {
-                for nb in 0..d {
-                    let mut acc = C64::new(0.0, 0.0);
-                    for na in 0..d {
-                        let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
-                        acc += theta[(l * d + p0, p1 * chi_r + r)] * qe.vx[na * big + ka];
-                    }
-                    mid[ka * d + nb] = acc;
-                }
-            }
-            // Step 2: transform `b` to p̂ (CX) or x̂ (CZ) eigenbasis and multiply phase.
-            if is_cx {
-                for ka in 0..big {
-                    let mrow = &mid[ka * d..(ka + 1) * d];
-                    let prow = &phase[ka * big..(ka + 1) * big];
-                    let qrow = &mut quad[ka * big..(ka + 1) * big];
-                    for kb in 0..big {
-                        let mut acc = C64::new(0.0, 0.0);
-                        for nb in 0..d {
-                            acc += mrow[nb] * qe.vp[nb * big + kb].conj();
-                        }
-                        qrow[kb] = acc * prow[kb];
-                    }
-                }
-                // Step 3: transform `b` back to Fock: back[ka, nb] = Σ_kb vp[nb, kb] * quad[ka, kb].
-                for ka in 0..big {
-                    let qrow = &quad[ka * big..(ka + 1) * big];
-                    let brow = &mut back[ka * d..(ka + 1) * d];
-                    for nb in 0..d {
-                        let vrow = &qe.vp[nb * big..(nb + 1) * big];
-                        let mut acc = C64::new(0.0, 0.0);
-                        for kb in 0..big {
-                            acc += qrow[kb] * vrow[kb];
-                        }
-                        brow[nb] = acc;
-                    }
-                }
-            } else {
-                for ka in 0..big {
-                    let mrow = &mid[ka * d..(ka + 1) * d];
-                    let prow = &phase[ka * big..(ka + 1) * big];
-                    let qrow = &mut quad[ka * big..(ka + 1) * big];
-                    for kb in 0..big {
-                        let mut acc = C64::new(0.0, 0.0);
-                        for nb in 0..d {
-                            acc += mrow[nb] * qe.vx[nb * big + kb];
-                        }
-                        qrow[kb] = acc * prow[kb];
-                    }
-                }
-                for ka in 0..big {
-                    let qrow = &quad[ka * big..(ka + 1) * big];
-                    let brow = &mut back[ka * d..(ka + 1) * d];
-                    for nb in 0..d {
-                        let vrow = &qe.vx[nb * big..(nb + 1) * big];
-                        let mut acc = C64::new(0.0, 0.0);
-                        for kb in 0..big {
-                            acc += qrow[kb] * vrow[kb];
-                        }
-                        brow[nb] = acc;
-                    }
-                }
-            }
-            // Step 4: transform `a` back to Fock.
+    const BOND_TILE: usize = 32;
+    let tile_cap = nbonds.min(BOND_TILE);
+    let mut t_re = vec![0.0f64; tile_cap * d * d];
+    let mut t_im = vec![0.0f64; tile_cap * d * d];
+    let mut m1_re = vec![0.0f64; tile_cap * d * big];
+    let mut m1_im = vec![0.0f64; tile_cap * d * big];
+    let mut q_re = vec![0.0f64; big * big];
+    let mut q_im = vec![0.0f64; big * big];
+
+    for b0 in (0..nbonds).step_by(BOND_TILE) {
+        let tb = (nbonds - b0).min(BOND_TILE);
+        let rows_td = tb * d;
+
+        // Load `tb` bond slabs of shape `d × d` into row-major `(tb * d) × d`.
+        // For CX, fold `(-i)^nb` into input so the `b` transform uses real `V_x`.
+        for bt in 0..tb {
+            let b = b0 + bt;
+            let r = b / chi_l;
+            let l = b % chi_l;
+            let base = bt * d * d;
             for na in 0..d {
-                let vrow = &qe.vx[na * big..(na + 1) * big];
+                let row = base + na * d;
                 for nb in 0..d {
-                    let mut acc = C64::new(0.0, 0.0);
-                    for ka in 0..big {
-                        acc += back[ka * d + nb] * vrow[ka];
-                    }
                     let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
-                    theta[(l * d + p0, p1 * chi_r + r)] = acc;
+                    let z = theta[(l * d + p0, p1 * chi_r + r)];
+                    let (re, im) = if is_cx {
+                        match nb & 3 {
+                            0 => (z.re, z.im),
+                            1 => (z.im, -z.re),
+                            2 => (-z.re, -z.im),
+                            _ => (-z.im, z.re),
+                        }
+                    } else {
+                        (z.re, z.im)
+                    };
+                    t_re[row + nb] = re;
+                    t_im[row + nb] = im;
+                }
+            }
+        }
+
+        // Step 1 (batched): `M1 = T * V_x` (`(tb * d) × big`).
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut m1_re[..rows_td * big], rows_td, big),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&t_re[..rows_td * d], rows_td, d),
+            vx,
+            1.0,
+            Par::Seq,
+        );
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut m1_im[..rows_td * big], rows_td, big),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&t_im[..rows_td * d], rows_td, d),
+            vx,
+            1.0,
+            Par::Seq,
+        );
+
+        // Steps 2 & 3 (per bond in tile): `Q = V_x^T * M1_b`, multiply phase, `M1_b = V_x * Q`.
+        let slab = d * big;
+        for bt in 0..tb {
+            let off = bt * slab;
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut q_re, big, big),
+                Accum::Replace,
+                vx_t,
+                MatRef::from_row_major_slice(&m1_re[off..off + slab], d, big),
+                1.0,
+                Par::Seq,
+            );
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut q_im, big, big),
+                Accum::Replace,
+                vx_t,
+                MatRef::from_row_major_slice(&m1_im[off..off + slab], d, big),
+                1.0,
+                Par::Seq,
+            );
+            for idx in 0..(big * big) {
+                let ar = q_re[idx];
+                let ai = q_im[idx];
+                let pr = phase_re[idx];
+                let pi = phase_im[idx];
+                q_re[idx] = ar * pr - ai * pi;
+                q_im[idx] = ar * pi + ai * pr;
+            }
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut m1_re[off..off + slab], d, big),
+                Accum::Replace,
+                vx,
+                MatRef::from_row_major_slice(&q_re, big, big),
+                1.0,
+                Par::Seq,
+            );
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(&mut m1_im[off..off + slab], d, big),
+                Accum::Replace,
+                vx,
+                MatRef::from_row_major_slice(&q_im, big, big),
+                1.0,
+                Par::Seq,
+            );
+        }
+
+        // Step 4 (batched): `Out = M1 * V_x^T` (`(tb * d) × d`).
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut t_re[..rows_td * d], rows_td, d),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&m1_re[..rows_td * big], rows_td, big),
+            vx_t,
+            1.0,
+            Par::Seq,
+        );
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut t_im[..rows_td * d], rows_td, d),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&m1_im[..rows_td * big], rows_td, big),
+            vx_t,
+            1.0,
+            Par::Seq,
+        );
+
+        // Scatter back to `theta`, folding `(+i)^nb` for CX.
+        for bt in 0..tb {
+            let b = b0 + bt;
+            let r = b / chi_l;
+            let l = b % chi_l;
+            let base = bt * d * d;
+            for na in 0..d {
+                let row = base + na * d;
+                for nb in 0..d {
+                    let re = t_re[row + nb];
+                    let im = t_im[row + nb];
+                    let z = if is_cx {
+                        match nb & 3 {
+                            0 => C64::new(re, im),
+                            1 => C64::new(-im, re),
+                            2 => C64::new(-re, -im),
+                            _ => C64::new(im, -re),
+                        }
+                    } else {
+                        C64::new(re, im)
+                    };
+                    let (p0, p1) = if swapped { (nb, na) } else { (na, nb) };
+                    theta[(l * d + p0, p1 * chi_r + r)] = z;
                 }
             }
         }
