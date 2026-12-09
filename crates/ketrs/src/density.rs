@@ -14,13 +14,22 @@ use crate::error::Error;
 use crate::fusion::local_matrix;
 use crate::gate::Gate;
 use crate::observable::{Pauli, PauliString, PauliSum};
-use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary};
+use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary, diagonal_entry};
 use crate::statevector::{Statevector, Step};
 use num_complex::Complex64 as C64;
 use rand::Rng;
+use rayon::prelude::*;
 
 const ZERO: C64 = C64::new(0.0, 0.0);
 const ONE: C64 = C64::new(1.0, 0.0);
+
+/// Density matrix element count (`dim²`) above which element-wise operations
+/// run in parallel.
+const DENSITY_PARALLEL_THRESHOLD: usize = 1 << 14;
+/// Row count (`dim`) above which `expectation` runs in parallel.
+const EXPECTATION_PARALLEL_DIM: usize = 1 << 8;
+/// Tile side length for cache-blocked square matrix transposes.
+const TRANSPOSE_TILE: usize = 32;
 
 /// A quantum channel on `k` qubits, given by Kraus operators: `ρ → Σ Kᵢ ρ
 /// Kᵢ†`, with `Σ Kᵢ† Kᵢ = 1`. Matrices are `2^k × 2^k`, row-major, with
@@ -210,6 +219,46 @@ fn scaled(m: &[C64], p: f64) -> Vec<C64> {
     m.iter().map(|&x| x * p.sqrt()).collect()
 }
 
+/// Out-of-place transpose of a `dim × dim` matrix: `out[r * dim + c] = src[c * dim + r]`.
+/// Cache-blocked and parallelised across row stripes for large dimensions.
+fn transpose_square(src: &[C64], dim: usize) -> Vec<C64> {
+    let mut dst = vec![ZERO; dim * dim];
+    if dim <= TRANSPOSE_TILE {
+        for r in 0..dim {
+            let row = &mut dst[r * dim..(r + 1) * dim];
+            for (c, o) in row.iter_mut().enumerate() {
+                *o = src[c * dim + r];
+            }
+        }
+        return dst;
+    }
+    let transpose_stripe = |stripe_idx: usize, stripe: &mut [C64]| {
+        let r0 = stripe_idx * TRANSPOSE_TILE;
+        let rows = stripe.len() / dim;
+        for c0 in (0..dim).step_by(TRANSPOSE_TILE) {
+            let cols = (dim - c0).min(TRANSPOSE_TILE);
+            for dr in 0..rows {
+                let r = r0 + dr;
+                let dst_row = &mut stripe[dr * dim + c0..dr * dim + c0 + cols];
+                for dc in 0..cols {
+                    dst_row[dc] = src[(c0 + dc) * dim + r];
+                }
+            }
+        }
+    };
+    let stripe_elems = TRANSPOSE_TILE * dim;
+    if dim * dim >= DENSITY_PARALLEL_THRESHOLD {
+        dst.par_chunks_mut(stripe_elems)
+            .enumerate()
+            .for_each(|(idx, stripe)| transpose_stripe(idx, stripe));
+    } else {
+        for (idx, stripe) in dst.chunks_mut(stripe_elems).enumerate() {
+            transpose_stripe(idx, stripe);
+        }
+    }
+    dst
+}
+
 /// The matrix of `string` on `n_qubits` qubits.
 fn pauli_matrix(n_qubits: usize, string: &PauliString) -> Vec<C64> {
     let dim = 1 << n_qubits;
@@ -285,9 +334,22 @@ impl DensityMatrix {
     pub fn from_statevector(psi: &Statevector) -> Self {
         let a = psi.amplitudes();
         let dim = a.len();
-        let amps = (0..dim * dim)
-            .map(|k| a[k % dim] * a[k / dim].conj())
-            .collect();
+        let mut amps = vec![ZERO; dim * dim];
+        let fill_col = |j: usize, col: &mut [C64]| {
+            let aj_conj = a[j].conj();
+            for (o, &ai) in col.iter_mut().zip(a) {
+                *o = ai * aj_conj;
+            }
+        };
+        if dim * dim >= DENSITY_PARALLEL_THRESHOLD {
+            amps.par_chunks_exact_mut(dim)
+                .enumerate()
+                .for_each(|(j, col)| fill_col(j, col));
+        } else {
+            for (j, col) in amps.chunks_exact_mut(dim).enumerate() {
+                fill_col(j, col);
+            }
+        }
         DensityMatrix {
             n_qubits: psi.n_qubits(),
             vec: Statevector::from_amplitudes(amps).expect("power of two"),
@@ -301,9 +363,7 @@ impl DensityMatrix {
         if rho.len() != dim * dim {
             return Err(Error::InvalidLength(rho.len()));
         }
-        let amps = (0..dim * dim)
-            .map(|k| rho[(k % dim) * dim + k / dim])
-            .collect();
+        let amps = transpose_square(rho, dim);
         Ok(DensityMatrix {
             n_qubits,
             vec: Statevector::from_amplitudes(amps)?,
@@ -326,10 +386,7 @@ impl DensityMatrix {
 
     /// The matrix, row-major: `out[i·2ⁿ + j] = ρᵢⱼ`.
     pub fn to_matrix(&self) -> Vec<C64> {
-        let dim = self.dim();
-        (0..dim * dim)
-            .map(|k| self.element(k / dim, k % dim))
-            .collect()
+        transpose_square(self.vec.amplitudes(), self.dim())
     }
 
     /// `Tr ρ`.
@@ -357,13 +414,28 @@ impl DensityMatrix {
         }
         let a = psi.amplitudes();
         let dim = self.dim();
-        let mut sum = ZERO;
-        for i in 0..dim {
-            for j in 0..dim {
-                sum += a[i].conj() * self.element(i, j) * a[j];
+        let amps = self.vec.amplitudes();
+        let col_contrib = |j: usize, col: &[C64]| -> f64 {
+            let mut acc = ZERO;
+            for (&ai, &rij) in a.iter().zip(col) {
+                acc += ai.conj() * rij;
             }
-        }
-        Ok(sum.re)
+            (acc * a[j]).re
+        };
+        let sum: f64 = if dim * dim >= DENSITY_PARALLEL_THRESHOLD {
+            let parts: Vec<f64> = amps
+                .par_chunks_exact(dim)
+                .enumerate()
+                .map(|(j, col)| col_contrib(j, col))
+                .collect();
+            parts.into_iter().sum()
+        } else {
+            amps.chunks_exact(dim)
+                .enumerate()
+                .map(|(j, col)| col_contrib(j, col))
+                .sum()
+        };
+        Ok(sum)
     }
 
     /// `Tr(ρH)` for a Hermitian `observable`.
@@ -372,19 +444,30 @@ impl DensityMatrix {
         let amps = self.vec.amplitudes();
         let dim = self.dim();
         // Tr(ρP) = Σₖ c(k) ρ_{k, k⊕x}, with P|k⟩ = c(k)|k ⊕ x⟩.
-        let mut sum = ZERO;
-        for k in 0..dim {
-            let d: f64 = grouped
-                .diagonal
-                .iter()
-                .map(|&(z, c)| if (k & z).count_ones() % 2 == 1 { -c } else { c })
-                .sum();
-            sum += amps[k + dim * k] * d;
+        let row_term = |k: usize| -> f64 {
+            let d = diagonal_entry(&grouped.diagonal, k);
+            let mut acc = amps[k + dim * k] * d;
             for g in &grouped.groups {
-                sum += g.coefficient(k) * amps[k + dim * (k ^ g.x)];
+                acc += g.coefficient(k) * amps[k + dim * (k ^ g.x)];
             }
-        }
-        Ok(sum.re)
+            acc.re
+        };
+        let sum: f64 = if dim >= EXPECTATION_PARALLEL_DIM {
+            const CHUNK: usize = 64;
+            let n_chunks = dim.div_ceil(CHUNK);
+            let parts: Vec<f64> = (0..n_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let start = c * CHUNK;
+                    let end = (start + CHUNK).min(dim);
+                    (start..end).map(row_term).sum::<f64>()
+                })
+                .collect();
+            parts.into_iter().sum()
+        } else {
+            (0..dim).map(row_term).sum()
+        };
+        Ok(sum)
     }
 
     /// Draw `shots` basis-state indices from the diagonal.

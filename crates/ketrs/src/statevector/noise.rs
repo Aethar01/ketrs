@@ -12,6 +12,8 @@
 //! the tiled kernels. Other channels (amplitude and phase damping) read
 //! their probabilities from the reduced density matrix of their qubits.
 
+use super::kernels::{BLOCK, PARALLEL_THRESHOLD};
+use super::krylov::scale;
 use super::{DenseState, Step};
 use crate::circuit::Circuit;
 use crate::density::{Channel, NoiseModel};
@@ -20,6 +22,7 @@ use crate::scalar::Scalar;
 use crate::trajectory::{self, Trajectory};
 use num_complex::Complex64 as C64;
 use rand::Rng;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 impl<T: Scalar> DenseState<T> {
@@ -167,7 +170,31 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
         if gates.global_phase() != 0.0 {
             let phase = T::from_complex(C64::cis(gates.global_phase()))
                 .ok_or_else(|| Error::NotReal("global phase is not real".into()))?;
-            self.state.amps.iter_mut().for_each(|a| *a *= phase);
+            scale(&mut self.state.amps, phase);
+        }
+        Ok(())
+    }
+
+    fn flip_qubit(&mut self, qubit: usize) -> Result<(), Error> {
+        let stride = 1usize << qubit;
+        let amps = &mut self.state.amps;
+        if amps.len() >= PARALLEL_THRESHOLD {
+            if 2 * stride < amps.len() {
+                amps.par_chunks_exact_mut(2 * stride).for_each(|chunk| {
+                    let (lo, hi) = chunk.split_at_mut(stride);
+                    lo.swap_with_slice(hi);
+                });
+            } else {
+                let (lo, hi) = amps.split_at_mut(stride);
+                lo.par_chunks_mut(BLOCK)
+                    .zip(hi.par_chunks_mut(BLOCK))
+                    .for_each(|(a, b)| a.swap_with_slice(b));
+            }
+        } else {
+            for chunk in amps.chunks_exact_mut(2 * stride) {
+                let (lo, hi) = chunk.split_at_mut(stride);
+                lo.swap_with_slice(hi);
+            }
         }
         Ok(())
     }
@@ -195,6 +222,11 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
         Ok(self.clone())
     }
 
+    fn copy_from(&mut self, source: &Self) -> Result<(), Error> {
+        self.state.amps.copy_from_slice(&source.state.amps);
+        Ok(())
+    }
+
     fn sample_qubits<R: Rng>(
         &mut self,
         shots: usize,
@@ -209,6 +241,9 @@ impl<T: Scalar> DenseState<T> {
     /// `ρ[a][b] = Σ ψ(a, rest) ψ*(b, rest)` over the other qubits, with
     /// basis bit `k` of `a` and `b` for `qubits[k]`; row-major.
     fn reduced_density_matrix(&self, qubits: &[usize]) -> Vec<C64> {
+        if qubits.len() == 1 {
+            return self.reduced_density_matrix_1q(qubits[0]);
+        }
         let dim = 1 << qubits.len();
         let mask = qubits.iter().fold(0usize, |m, &q| m | 1 << q);
         let spread = |a: usize| {
@@ -218,19 +253,117 @@ impl<T: Scalar> DenseState<T> {
                 .fold(0, |acc, (k, &q)| acc | (a >> k & 1) << q)
         };
         let offsets: Vec<usize> = (0..dim).map(spread).collect();
-        let mut rho = vec![C64::new(0.0, 0.0); dim * dim];
-        let mut column = vec![C64::new(0.0, 0.0); dim];
-        for base in (0..self.amps.len()).filter(|i| i & mask == 0) {
-            for (c, &o) in column.iter_mut().zip(&offsets) {
-                *c = self.amps[base | o].to_complex();
-            }
-            for a in 0..dim {
-                for b in 0..dim {
-                    rho[a * dim + b] += column[a] * column[b].conj();
+        let amps = &self.amps;
+        let len = amps.len();
+
+        let accumulate_range = |start: usize, chunk_len: usize| -> Vec<C64> {
+            let mut rho = vec![C64::new(0.0, 0.0); dim * dim];
+            let mut column = vec![C64::new(0.0, 0.0); dim];
+            let low_mask = mask & (chunk_len - 1);
+            let mut lo = 0usize;
+            while lo < chunk_len {
+                let base = start | lo;
+                for (c, &o) in column.iter_mut().zip(&offsets) {
+                    *c = amps[base | o].to_complex();
                 }
+                for a in 0..dim {
+                    let ca = column[a];
+                    for b in a..dim {
+                        rho[a * dim + b] += ca * column[b].conj();
+                    }
+                }
+                lo = (lo | low_mask).wrapping_add(1) & !low_mask;
+            }
+            rho
+        };
+
+        let mut rho = if len >= PARALLEL_THRESHOLD {
+            let n_chunks = len / BLOCK;
+            (0..n_chunks)
+                .into_par_iter()
+                .filter(|&c| ((c * BLOCK) & mask) == 0)
+                .map(|c| accumulate_range(c * BLOCK, BLOCK))
+                .reduce(
+                    || vec![C64::new(0.0, 0.0); dim * dim],
+                    |mut a, b| {
+                        for (ai, bi) in a.iter_mut().zip(b) {
+                            *ai += bi;
+                        }
+                        a
+                    },
+                )
+        } else {
+            accumulate_range(0, len)
+        };
+
+        for a in 0..dim {
+            for b in (a + 1)..dim {
+                rho[b * dim + a] = rho[a * dim + b].conj();
             }
         }
         rho
+    }
+
+    /// Fast path for 1-qubit reduced density matrix using three accumulators
+    /// directly over contiguous `(lo, hi)` pairs.
+    fn reduced_density_matrix_1q(&self, qubit: usize) -> Vec<C64> {
+        let stride = 1usize << qubit;
+        let amps = &self.amps;
+        let pair_acc = |lo: &[T], hi: &[T]| -> (f64, f64, C64) {
+            let (mut r00, mut r11, mut r01) = (0.0f64, 0.0f64, C64::new(0.0, 0.0));
+            for (&a, &b) in lo.iter().zip(hi) {
+                r00 += a.norm_sqr();
+                r11 += b.norm_sqr();
+                r01 += a.to_complex() * b.to_complex().conj();
+            }
+            (r00, r11, r01)
+        };
+        let (r00, r11, r01) = if amps.len() >= PARALLEL_THRESHOLD {
+            if stride < BLOCK {
+                amps.par_chunks_exact(BLOCK)
+                    .map(|block| {
+                        let (mut s00, mut s11, mut s01) = (0.0f64, 0.0f64, C64::new(0.0, 0.0));
+                        for chunk in block.chunks_exact(2 * stride) {
+                            let (lo, hi) = chunk.split_at(stride);
+                            let (a, b, c) = pair_acc(lo, hi);
+                            s00 += a;
+                            s11 += b;
+                            s01 += c;
+                        }
+                        (s00, s11, s01)
+                    })
+                    .reduce(
+                        || (0.0, 0.0, C64::new(0.0, 0.0)),
+                        |(a0, b0, c0), (a1, b1, c1)| (a0 + a1, b0 + b1, c0 + c1),
+                    )
+            } else {
+                let blocks_per_half = stride / BLOCK;
+                let total_tasks = amps.len() / (2 * BLOCK);
+                (0..total_tasks)
+                    .into_par_iter()
+                    .map(|t| {
+                        let h = t / blocks_per_half;
+                        let b = (t % blocks_per_half) * BLOCK;
+                        let base = h * (2 * stride) + b;
+                        pair_acc(&amps[base..base + BLOCK], &amps[base + stride..base + stride + BLOCK])
+                    })
+                    .reduce(
+                        || (0.0, 0.0, C64::new(0.0, 0.0)),
+                        |(a0, b0, c0), (a1, b1, c1)| (a0 + a1, b0 + b1, c0 + c1),
+                    )
+            }
+        } else {
+            let (mut s00, mut s11, mut s01) = (0.0f64, 0.0f64, C64::new(0.0, 0.0));
+            for chunk in amps.chunks_exact(2 * stride) {
+                let (lo, hi) = chunk.split_at(stride);
+                let (a, b, c) = pair_acc(lo, hi);
+                s00 += a;
+                s11 += b;
+                s01 += c;
+            }
+            (s00, s11, s01)
+        };
+        vec![C64::new(r00, 0.0), r01, r01.conj(), C64::new(r11, 0.0)]
     }
 }
 

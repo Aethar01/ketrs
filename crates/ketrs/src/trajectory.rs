@@ -12,8 +12,9 @@ use crate::circuit::Circuit;
 use crate::classical::{Expr, Instruction, Piece};
 use crate::error::Error;
 use crate::gate::Gate;
-use rand::Rng;
+use rand::{Rng, RngCore};
 use rand_distr::{Binomial, Distribution};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -21,8 +22,64 @@ use std::rc::Rc;
 /// than hang on a condition that never fails.
 const MAX_LOOP_PASSES: usize = 1_000_000;
 
+/// Fast, deterministic per-shot PRNG (`xoshiro256++` seeded via `SplitMix64`)
+/// so parallel noisy trajectories are reproducible from the caller's RNG
+/// regardless of thread count.
+struct ShotRng {
+    s: [u64; 4],
+}
+
+impl ShotRng {
+    fn from_seed(base_seed: u64, shot: u64) -> Self {
+        let mut z = base_seed ^ shot.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = || {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        ShotRng {
+            s: [next(), next(), next(), next()],
+        }
+    }
+}
+
+impl RngCore for ShotRng {
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let (chunks, rem) = dest.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = self.next_u64().to_le_bytes();
+        }
+        if !rem.is_empty() {
+            rem.copy_from_slice(&self.next_u64().to_le_bytes()[..rem.len()]);
+        }
+    }
+}
+
 /// What an engine needs to follow a circuit's random history.
-pub(crate) trait Trajectory: Sized {
+pub(crate) trait Trajectory: Sized + Send + Sync {
     /// Whether running gates is deterministic, so that shots can share
     /// their simulation until their outcomes differ. Not so for noisy
     /// trajectories.
@@ -34,6 +91,12 @@ pub(crate) trait Trajectory: Sized {
     /// Run the circuit's gates as part of a trajectory, with any noise.
     fn run_gates_in<R: Rng>(&mut self, gates: &Circuit, _rng: &mut R) -> Result<(), Error> {
         self.run_gates(gates)
+    }
+    /// Apply Pauli X to `qubit`, used by `Reset` after collapsing to `|1⟩`.
+    fn flip_qubit(&mut self, qubit: usize) -> Result<(), Error> {
+        let mut flip = Circuit::new(self.n_qubits());
+        flip.gate(Gate::X, qubit);
+        self.run_gates(&flip)
     }
     /// The bit recorded for a measurement with `outcome`: the outcome
     /// itself unless reading it out can fail.
@@ -50,6 +113,11 @@ pub(crate) trait Trajectory: Sized {
     fn collapse(&mut self, qubit: usize, outcome: bool, weights: (f64, f64)) -> Result<(), Error>;
     /// An independent copy, for another shot.
     fn duplicate(&self) -> Result<Self, Error>;
+    /// Overwrite `self` with `source`, reusing allocated buffers where possible.
+    fn copy_from(&mut self, source: &Self) -> Result<(), Error> {
+        *self = source.duplicate()?;
+        Ok(())
+    }
     /// For each of `shots` samples of every qubit, the values of `qubits`
     /// packed with `qubits[k]` at bit `k`. The state is unchanged.
     fn sample_qubits<R: Rng>(
@@ -88,19 +156,71 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
         ));
     }
     let mut counts = BTreeMap::new();
-    if !E::DETERMINISTIC {
-        for _ in 0..shots {
-            let mut state = engine.duplicate()?;
-            let mut clbits = vec![false; circuit.n_clbits()];
-            top_level(follow(&mut state, &circuit.pieces(), &mut clbits, rng)?)?;
-            *counts.entry(pack_bits(&clbits)).or_insert(0) += 1;
-        }
-        return Ok(counts);
-    }
     if shots == 0 {
         return Ok(counts);
     }
     let pieces = circuit.pieces();
+    if !E::DETERMINISTIC {
+        let n_clbits = circuit.n_clbits();
+        let base_seed: u64 = rng.random();
+        if shots == 1 {
+            let mut state = engine.duplicate()?;
+            let mut clbits = vec![false; n_clbits];
+            let mut shot_rng = ShotRng::from_seed(base_seed, 0);
+            top_level(follow(&mut state, &pieces, &mut clbits, &mut shot_rng)?)?;
+            *counts.entry(pack_bits(&clbits)).or_insert(0) += 1;
+            return Ok(counts);
+        }
+        return (0..shots)
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        None::<(E, Vec<bool>)>,
+                        Ok::<BTreeMap<u64, usize>, Error>(BTreeMap::new()),
+                    )
+                },
+                |(mut buf, mut res), shot| {
+                    if res.is_err() {
+                        return (buf, res);
+                    }
+                    let step: Result<u64, Error> = (|| {
+                        let (state, clbits) = match &mut buf {
+                            Some((state, clbits)) => {
+                                state.copy_from(engine)?;
+                                clbits.fill(false);
+                                (state, clbits)
+                            }
+                            None => {
+                                let state = engine.duplicate()?;
+                                let clbits = vec![false; n_clbits];
+                                let (state, clbits) = buf.insert((state, clbits));
+                                (state, clbits)
+                            }
+                        };
+                        let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
+                        top_level(follow(state, &pieces, clbits, &mut shot_rng)?)?;
+                        Ok(pack_bits(clbits))
+                    })();
+                    match step {
+                        Ok(bits) => {
+                            if let Ok(map) = &mut res {
+                                *map.entry(bits).or_insert(0) += 1;
+                            }
+                        }
+                        Err(e) => res = Err(e),
+                    }
+                    (buf, res)
+                },
+            )
+            .map(|(_, res)| res)
+            .try_reduce(BTreeMap::new, |mut a, b| {
+                for (k, v) in b {
+                    *a.entry(k).or_insert(0) += v;
+                }
+                Ok(a)
+            });
+    }
     let tail = tail_start(&pieces);
     let mut frames = vec![Frame::block(pieces)];
     let mut clbits = vec![false; circuit.n_clbits()];
@@ -178,9 +298,7 @@ fn follow<E: Trajectory, R: Rng>(
             }
             Piece::Instruction(Instruction::Reset { qubit }) => {
                 if engine.measure_qubit(*qubit, rng)? {
-                    let mut flip = Circuit::new(engine.n_qubits());
-                    flip.gate(Gate::X, *qubit);
-                    engine.run_gates(&flip)?;
+                    engine.flip_qubit(*qubit)?;
                 }
             }
             Piece::Instruction(Instruction::IfElse {
@@ -351,11 +469,7 @@ fn branch<E: Trajectory, R: Rng>(
                 state.collapse(qubit, outcome, weights)?;
                 match clbit {
                     Some(c) => clbits[c] = outcome,
-                    None if outcome => {
-                        let mut flip = Circuit::new(state.n_qubits());
-                        flip.gate(Gate::X, qubit);
-                        state.run_gates(&flip)?;
-                    }
+                    None if outcome => state.flip_qubit(qubit)?,
                     None => {}
                 }
                 Ok::<_, Error>(())
