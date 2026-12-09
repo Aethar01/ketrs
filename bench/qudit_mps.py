@@ -120,10 +120,10 @@ def main() -> None:
     mpo = build_benchmark_mpo(n=17, target_w=45, seed=0)
     dims = mpo.site_dims
 
-    # 1. Start from chi=64 random real MPS and time a full 1-site DMRG sweep (krylov_dim=8).
+    # 1. Start from chi=64 random real MPS and time a full 1-site DMRG sweep (auto-selected since max d > 4).
     psi = ketrs.QuditMps.random(dims, bond=chi, seed=42, real=True)
     # Warmup 1 sweep
-    psi.dmrg(mpo, max_bond=chi, cutoff=1e-10, n_sweeps=1, tol=0.0, gse_sweeps=0, one_site=True, krylov_dim=8)
+    psi.dmrg(mpo, max_bond=chi, cutoff=1e-10, n_sweeps=1, tol=0.0, gse_sweeps=0, krylov_dim=8)
 
     t0 = time.perf_counter()
     e, sweeps, _ = psi.dmrg(
@@ -133,7 +133,6 @@ def main() -> None:
         n_sweeps=2,
         tol=0.0,
         gse_sweeps=0,
-        one_site=True,
         krylov_dim=8,
     )
     t_dmrg_sweep = (time.perf_counter() - t0) / 2.0
@@ -148,11 +147,11 @@ def main() -> None:
         f"{t_np_matvec * 1e3:.1f} ms  (~{est_np_sweep:.1f} s/sweep, ketrs speedup ~{est_np_sweep / t_dmrg_sweep:.1f}x)"
     )
 
-    # 2. 1-site TDVP step (complex128, chi=64, krylov_dim=10).
+    # 2. 1-site TDVP step (complex128, chi=64, krylov_dim=10; auto-selects 1-site & skips GSE at saturated chi).
     psi_t = psi.copy()
-    psi_t.tdvp_step(mpo, 0.02, max_bond=chi, cutoff=1e-10, krylov_dim=10, one_site=True)  # warmup
+    psi_t.tdvp_step(mpo, 0.02, max_bond=chi, cutoff=1e-10, krylov_dim=10)  # warmup
     t0 = time.perf_counter()
-    psi_t.tdvp_step(mpo, 0.02, max_bond=chi, cutoff=1e-10, krylov_dim=10, one_site=True)
+    psi_t.tdvp_step(mpo, 0.02, max_bond=chi, cutoff=1e-10, krylov_dim=10)
     t_tdvp = time.perf_counter() - t0
     print(f"ketrs 1-site TDVP step (N=17, chi={chi}, complex128, krylov_dim=10): {t_tdvp:.3f} s/step")
 

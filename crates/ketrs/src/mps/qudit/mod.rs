@@ -13,14 +13,18 @@
 //! - 2-site and GSE-1-site DMRG ([`QuditMps::dmrg`]),
 //! - 2-site and GSE-1-site TDVP ([`QuditMps::tdvp_step`], [`QuditMps::tdvp`]).
 
+mod circuit;
 mod dmrg;
 mod effective;
 mod mpo;
 mod scalar;
+mod statevector;
 mod tdvp;
 
+pub use circuit::{QuditCircuit, QuditOp};
 pub use dmrg::{QuditDmrgOptions, QuditDmrgResult};
 pub use mpo::{LocalChain, QuditMpo, QuditMpoDenseSite, QuditMpoEntry, QuditMpoRealSite};
+pub use statevector::QuditStatevector;
 pub use tdvp::{QuditTdvpOptions, QuditTdvpStepOptions};
 
 use crate::error::Error;
@@ -92,12 +96,21 @@ pub(crate) enum QuditStorage {
     Complex(Vec<SiteTensor<C64>>),
 }
 
+/// Default bond-dimension cap for [`QuditMps`] operations when not overridden.
+pub const DEFAULT_QUDIT_MAX_BOND: usize = 64;
+/// Default discarded-weight cutoff for [`QuditMps`] operations when not overridden.
+pub const DEFAULT_QUDIT_CUTOFF: f64 = 1e-12;
+
 /// Open-boundary mixed-dimension Matrix Product State.
 #[derive(Clone, Debug)]
 pub struct QuditMps {
     pub(crate) storage: QuditStorage,
     /// Orthogonality center if the chain is currently in mixed-canonical form.
     pub(crate) center: Option<usize>,
+    /// Default bond-dimension cap used by `run`, `dmrg`, `tdvp`, and `apply_mpo`.
+    pub(crate) max_bond_cap: usize,
+    /// Default discarded-weight cutoff used by `run`, `dmrg`, `tdvp`, and `apply_mpo`.
+    pub(crate) cutoff: f64,
 }
 
 impl QuditMps {
@@ -140,7 +153,200 @@ impl QuditMps {
         Ok(QuditMps {
             storage: QuditStorage::Real(sites),
             center: Some(0),
+            max_bond_cap: DEFAULT_QUDIT_MAX_BOND,
+            cutoff: DEFAULT_QUDIT_CUTOFF,
         })
+    }
+
+    /// Execute `circuit` from its initial computational basis state, keeping at
+    /// most `max_bond` singular values per bond and discarding weight below
+    /// `cutoff`.
+    pub fn from_circuit(
+        circuit: &QuditCircuit,
+        max_bond: usize,
+        cutoff: f64,
+    ) -> Result<Self, Error> {
+        if max_bond == 0 {
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
+        }
+        if !(cutoff >= 0.0 && cutoff.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "cutoff must be finite and non-negative".into(),
+            ));
+        }
+        let mut mps = Self::product_state(circuit.dims(), circuit.initial_basis())?;
+        mps.max_bond_cap = max_bond;
+        mps.cutoff = cutoff;
+        mps.run(circuit)?;
+        Ok(mps)
+    }
+
+    /// Apply every operation in `circuit` to this MPS in place, using the
+    /// state's truncation settings (`max_bond_cap`, `cutoff`).
+    ///
+    /// Non-adjacent two-qudit gates are routed automatically with exact
+    /// mixed-dimension SWAPs (even across sites with differing local
+    /// dimensions), and `QuditOp::Evolve` runs auto-configured TDVP.
+    pub fn run(&mut self, circuit: &QuditCircuit) -> Result<&mut Self, Error> {
+        if circuit.dims() != self.dims().as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match MPS dims {:?}",
+                circuit.dims(),
+                self.dims()
+            )));
+        }
+        let max_bond = self.max_bond_cap;
+        let cutoff = self.cutoff;
+        for op in circuit.ops() {
+            match op {
+                QuditOp::OneSite { site, matrix } => {
+                    self.apply_one_site_gate(*site, matrix)?;
+                }
+                QuditOp::TwoSite { a, b, matrix } => {
+                    self.apply_two_site_gate(*a, *b, matrix, max_bond, cutoff)?;
+                }
+                QuditOp::Evolve { mpo, time, steps } => {
+                    if *time == 0.0 {
+                        continue;
+                    }
+                    let n_steps =
+                        steps.unwrap_or_else(|| ((time.abs() / 0.05).ceil() as usize).max(1));
+                    let tdvp_opts = QuditTdvpOptions {
+                        max_bond,
+                        cutoff,
+                        ..QuditTdvpOptions::default()
+                    };
+                    self.tdvp(mpo, *time, n_steps, &tdvp_opts)?;
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Configure the state-level default truncation settings (`max_bond`, `cutoff`)
+    /// used by [`run`](Self::run) and as defaults when calling solvers.
+    pub fn set_truncation(&mut self, max_bond: usize, cutoff: f64) -> Result<(), Error> {
+        if max_bond == 0 {
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
+        }
+        if !(cutoff >= 0.0 && cutoff.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "cutoff must be finite and non-negative".into(),
+            ));
+        }
+        self.max_bond_cap = max_bond;
+        self.cutoff = cutoff;
+        Ok(())
+    }
+
+    /// Default bond-dimension cap configured on this MPS.
+    pub fn max_bond_cap(&self) -> usize {
+        self.max_bond_cap
+    }
+
+    /// Default discarded-weight cutoff configured on this MPS.
+    pub fn cutoff(&self) -> f64 {
+        self.cutoff
+    }
+
+    /// Apply a single-qudit operator `matrix` (row-major `d_site × d_site`) to `site`.
+    pub fn apply_one_site_gate(&mut self, site: usize, matrix: &[C64]) -> Result<(), Error> {
+        let n = self.n_sites();
+        if site >= n {
+            return Err(Error::InvalidArgument(format!(
+                "site {site} out of range for {n} sites"
+            )));
+        }
+        let d = self.dims()[site];
+        if matrix.len() != d * d {
+            return Err(Error::InvalidArgument(format!(
+                "single-qudit gate on site {site} expected {} entries, got {}",
+                d * d,
+                matrix.len()
+            )));
+        }
+        let gate_is_real = matrix.iter().all(|c| c.im == 0.0);
+        if !gate_is_real {
+            self.promote_to_complex();
+        }
+        match &mut self.storage {
+            QuditStorage::Real(sites) => {
+                let u_re: Vec<f64> = matrix.iter().map(|c| c.re).collect();
+                apply_one_site_tensor(&mut sites[site], &u_re);
+            }
+            QuditStorage::Complex(sites) => {
+                apply_one_site_tensor(&mut sites[site], matrix);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a two-qudit operator `matrix` (row-major `(d_a * d_b) × (d_a * d_b)`
+    /// in `|p_a, p_b⟩` order) to any pair `(a, b)` (`a != b`), using exact
+    /// mixed-dimension SWAP routing when `|a - b| > 1`.
+    pub fn apply_two_site_gate(
+        &mut self,
+        a: usize,
+        b: usize,
+        matrix: &[C64],
+        max_bond: usize,
+        cutoff: f64,
+    ) -> Result<(), Error> {
+        let n = self.n_sites();
+        if a >= n || b >= n || a == b {
+            return Err(Error::InvalidArgument(format!(
+                "invalid site pair ({a}, {b}) for {n} sites"
+            )));
+        }
+        if max_bond == 0 {
+            return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
+        }
+        if !(cutoff >= 0.0 && cutoff.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "cutoff must be finite and non-negative".into(),
+            ));
+        }
+        let dims = self.dims();
+        let (da, db) = (dims[a], dims[b]);
+        let dim = da * db;
+        if matrix.len() != dim * dim {
+            return Err(Error::InvalidArgument(format!(
+                "two-qudit gate on ({a}, {b}) expected {} entries, got {}",
+                dim * dim,
+                matrix.len()
+            )));
+        }
+        let (lo, hi, mat) = if a < b {
+            (a, b, matrix.to_vec())
+        } else {
+            let mut perm = vec![C64::new(0.0, 0.0); dim * dim];
+            for pa_out in 0..da {
+                for pb_out in 0..db {
+                    for pa_in in 0..da {
+                        for pb_in in 0..db {
+                            let src = (pa_out * db + pb_out) * dim + (pa_in * db + pb_in);
+                            let dst = (pb_out * da + pa_out) * dim + (pb_in * da + pa_in);
+                            perm[dst] = matrix[src];
+                        }
+                    }
+                }
+            }
+            (b, a, perm)
+        };
+        let gate_is_real = mat.iter().all(|c| c.im == 0.0);
+        if !gate_is_real {
+            self.promote_to_complex();
+        }
+        match &mut self.storage {
+            QuditStorage::Real(sites) => {
+                let u_re: Vec<f64> = mat.iter().map(|c| c.re).collect();
+                apply_two_site_routed(sites, &mut self.center, lo, hi, &u_re, max_bond, cutoff);
+            }
+            QuditStorage::Complex(sites) => {
+                apply_two_site_routed(sites, &mut self.center, lo, hi, &mat, max_bond, cutoff);
+            }
+        }
+        Ok(())
     }
 
     /// Construct a random normalised `QuditMps` in right-canonical form with
@@ -198,6 +404,8 @@ impl QuditMps {
             QuditMps {
                 storage: QuditStorage::Real(sites),
                 center: None,
+                max_bond_cap: DEFAULT_QUDIT_MAX_BOND,
+                cutoff: DEFAULT_QUDIT_CUTOFF,
             }
         } else {
             let sites: Vec<SiteTensor<C64>> = (0..n)
@@ -217,6 +425,8 @@ impl QuditMps {
             QuditMps {
                 storage: QuditStorage::Complex(sites),
                 center: None,
+                max_bond_cap: DEFAULT_QUDIT_MAX_BOND,
+                cutoff: DEFAULT_QUDIT_CUTOFF,
             }
         };
         mps.canonicalize_right();
@@ -300,6 +510,8 @@ impl QuditMps {
         Ok(QuditMps {
             storage,
             center: None,
+            max_bond_cap: DEFAULT_QUDIT_MAX_BOND,
+            cutoff: DEFAULT_QUDIT_CUTOFF,
         })
     }
 
@@ -358,6 +570,8 @@ impl QuditMps {
         Ok(QuditMps {
             storage: QuditStorage::Real(sites),
             center: None,
+            max_bond_cap: DEFAULT_QUDIT_MAX_BOND,
+            cutoff: DEFAULT_QUDIT_CUTOFF,
         })
     }
 
@@ -568,6 +782,8 @@ impl QuditMps {
             QuditMps {
                 storage: QuditStorage::Real(add_sites(a, b, c1.re, c2.re)),
                 center: None,
+                max_bond_cap: self.max_bond_cap.max(other.max_bond_cap),
+                cutoff: self.cutoff.min(other.cutoff),
             }
         } else {
             let a_owned;
@@ -589,6 +805,8 @@ impl QuditMps {
             QuditMps {
                 storage: QuditStorage::Complex(add_sites(a, b, c1, c2)),
                 center: None,
+                max_bond_cap: self.max_bond_cap.max(other.max_bond_cap),
+                cutoff: self.cutoff.min(other.cutoff),
             }
         };
         if normalize {
@@ -699,6 +917,8 @@ impl QuditMps {
             Ok(QuditMps {
                 storage: QuditStorage::Real(out_sites),
                 center: Some(n - 1),
+                max_bond_cap: self.max_bond_cap,
+                cutoff: self.cutoff,
             })
         } else {
             let mut c_sites = match &self.storage {
@@ -714,6 +934,8 @@ impl QuditMps {
             Ok(QuditMps {
                 storage: QuditStorage::Complex(out_sites),
                 center: Some(n - 1),
+                max_bond_cap: self.max_bond_cap,
+                cutoff: self.cutoff,
             })
         }
     }
@@ -1510,4 +1732,155 @@ pub(crate) fn enrich_krylov_sites<T: HasScratch>(
         .map(|s| s.expect("all sites expanded"))
         .collect();
     *center = Some(0);
+}
+
+/// Apply a single-qudit gate matrix `u` (`d × d`, row-major) to `site` in place.
+fn apply_one_site_tensor<T: QuditScalar>(site: &mut SiteTensor<T>, u: &[T]) {
+    let (l, d, r) = (site.left, site.phys, site.right);
+    let u_mat = MatRef::from_row_major_slice(u, d, d);
+    let mut out = vec![T::ZERO; l * d * r];
+    for row in 0..l {
+        let src = MatRef::from_row_major_slice(&site.data[row * d * r..(row + 1) * d * r], d, r);
+        let dst = MatMut::from_row_major_slice_mut(&mut out[row * d * r..(row + 1) * d * r], d, r);
+        T::q_matmul_into(dst, u_mat, src, Par::Seq);
+    }
+    site.data = out;
+}
+
+/// Shift the orthogonality center to `target` using thin QR / thin LQ sweeps.
+fn move_center_sites<T: QuditScalar>(
+    sites: &mut [SiteTensor<T>],
+    center: &mut Option<usize>,
+    target: usize,
+) {
+    if center.is_none() {
+        canonicalize_right_sites(sites, center);
+    }
+    let mut c = center.expect("canonicalised");
+    while c < target {
+        let (q, r_mat) = T::q_thin_qr(sites[c].as_left_matrix());
+        let k = q.ncols();
+        sites[c] = SiteTensor {
+            left: sites[c].left,
+            phys: sites[c].phys,
+            right: k,
+            data: T::mat_to_row_major(q.as_ref()),
+        };
+        let next = T::q_matmul(r_mat.as_ref(), sites[c + 1].as_right_matrix());
+        sites[c + 1] = SiteTensor {
+            left: k,
+            phys: sites[c + 1].phys,
+            right: sites[c + 1].right,
+            data: T::mat_to_row_major(next.as_ref()),
+        };
+        c += 1;
+    }
+    while c > target {
+        let (l_mat, q_r) = T::q_thin_lq(sites[c].as_right_matrix());
+        let k = q_r.nrows();
+        sites[c] = SiteTensor {
+            left: k,
+            phys: sites[c].phys,
+            right: sites[c].right,
+            data: T::mat_to_row_major(q_r.as_ref()),
+        };
+        let prev = T::q_matmul(sites[c - 1].as_left_matrix(), l_mat.as_ref());
+        sites[c - 1] = SiteTensor {
+            left: sites[c - 1].left,
+            phys: sites[c - 1].phys,
+            right: k,
+            data: T::mat_to_row_major(prev.as_ref()),
+        };
+        c -= 1;
+    }
+    *center = Some(target);
+}
+
+/// Swap adjacent sites `i` and `i + 1` (even when `d_i != d_{i+1}`).
+fn swap_adjacent_sites<T: QuditScalar>(
+    sites: &mut [SiteTensor<T>],
+    center: &mut Option<usize>,
+    i: usize,
+    max_bond: usize,
+    cutoff: f64,
+) {
+    move_center_sites(sites, center, i);
+    let (l, d1, d2, r) = (
+        sites[i].left,
+        sites[i].phys,
+        sites[i + 1].phys,
+        sites[i + 1].right,
+    );
+    let theta = two_site_vector(&sites[i], &sites[i + 1]);
+    let mut swapped = vec![T::ZERO; theta.len()];
+    for l_idx in 0..l {
+        for p1 in 0..d1 {
+            for p2 in 0..d2 {
+                let src = &theta[((l_idx * d1 + p1) * d2 + p2) * r..][..r];
+                let dst = &mut swapped[((l_idx * d2 + p2) * d1 + p1) * r..][..r];
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    let (left_t, right_t) = split_two_site(&swapped, l, d2, d1, r, max_bond, cutoff, Absorb::Right);
+    sites[i] = left_t;
+    sites[i + 1] = right_t;
+    *center = Some(i + 1);
+}
+
+/// Apply an adjacent two-site gate `u` (`(d1 * d2) × (d1 * d2)`) on `(i, i + 1)`.
+fn apply_adjacent_two_site<T: QuditScalar>(
+    sites: &mut [SiteTensor<T>],
+    center: &mut Option<usize>,
+    i: usize,
+    u: &[T],
+    max_bond: usize,
+    cutoff: f64,
+) {
+    move_center_sites(sites, center, i);
+    let (l, d1, d2, r) = (
+        sites[i].left,
+        sites[i].phys,
+        sites[i + 1].phys,
+        sites[i + 1].right,
+    );
+    let phys = d1 * d2;
+    let theta = two_site_vector(&sites[i], &sites[i + 1]);
+    let u_mat = MatRef::from_row_major_slice(u, phys, phys);
+    let mut evolved = vec![T::ZERO; theta.len()];
+    for l_idx in 0..l {
+        let src =
+            MatRef::from_row_major_slice(&theta[l_idx * phys * r..(l_idx + 1) * phys * r], phys, r);
+        let dst = MatMut::from_row_major_slice_mut(
+            &mut evolved[l_idx * phys * r..(l_idx + 1) * phys * r],
+            phys,
+            r,
+        );
+        T::q_matmul_into(dst, u_mat, src, Par::Seq);
+    }
+    let (left_t, right_t) = split_two_site(&evolved, l, d1, d2, r, max_bond, cutoff, Absorb::Right);
+    sites[i] = left_t;
+    sites[i + 1] = right_t;
+    *center = Some(i + 1);
+}
+
+/// Apply a two-site gate `u` on `(lo, hi)` (`lo < hi`), routing with exact
+/// mixed-dimension SWAPs if `hi > lo + 1`.
+fn apply_two_site_routed<T: QuditScalar>(
+    sites: &mut [SiteTensor<T>],
+    center: &mut Option<usize>,
+    lo: usize,
+    hi: usize,
+    u: &[T],
+    max_bond: usize,
+    cutoff: f64,
+) {
+    debug_assert!(lo < hi);
+    for k in (lo + 1..hi).rev() {
+        swap_adjacent_sites(sites, center, k, max_bond, cutoff);
+    }
+    apply_adjacent_two_site(sites, center, lo, u, max_bond, cutoff);
+    for k in lo + 1..hi {
+        swap_adjacent_sites(sites, center, k, max_bond, cutoff);
+    }
 }

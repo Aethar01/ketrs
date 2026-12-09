@@ -32,10 +32,13 @@ pub struct QuditDmrgOptions {
     pub n_sweeps: usize,
     /// Stop once a post-GSE sweep changes the energy by less than this (default `1e-8`).
     pub tol: f64,
-    /// Number of initial sweeps that run Krylov GSE enrichment before sweeping (default `2`).
-    pub gse_sweeps: usize,
-    /// Run GSE-1-site DMRG (`true`) instead of 2-site DMRG (`false`).
-    pub one_site: bool,
+    /// Number of initial sweeps that run Krylov GSE enrichment before sweeping
+    /// (`None` picks `2` automatically for multi-site chains).
+    pub gse_sweeps: Option<usize>,
+    /// Run GSE-1-site DMRG (`Some(true)`), 2-site DMRG (`Some(false)`), or
+    /// auto-select (`None`: 2-site when `max(dims) <= 4`, GSE-1-site when
+    /// `max(dims) > 4`).
+    pub one_site: Option<bool>,
     /// Maximum Lanczos Krylov subspace dimension per local eigensolve (default `12`).
     pub krylov_dim: usize,
 }
@@ -47,8 +50,8 @@ impl Default for QuditDmrgOptions {
             cutoff: 1e-10,
             n_sweeps: 8,
             tol: 1e-8,
-            gse_sweeps: 2,
-            one_site: false,
+            gse_sweeps: None,
+            one_site: None,
             krylov_dim: 12,
         }
     }
@@ -186,6 +189,9 @@ fn dmrg_impl<T: HasScratch>(
     }
 
     let enrich_mpo = gse_mpo.unwrap_or(mpo);
+    let max_d = sites.iter().map(|s| s.phys).max().unwrap_or(1);
+    let one_site = options.one_site.unwrap_or(max_d > 4);
+    let gse_sweeps = options.gse_sweeps.unwrap_or(2);
     let mut left_envs: Vec<Option<Env<T>>> = vec![None; n];
     let mut right_envs: Vec<Option<Env<T>>> = vec![None; n];
     left_envs[0] = Some(Env::boundary());
@@ -198,7 +204,7 @@ fn dmrg_impl<T: HasScratch>(
 
     for sweep in 0..options.n_sweeps {
         // GSE enrichment on the first `gse_sweeps` sweeps (cutoff = 0.0 during enrichment).
-        if sweep < options.gse_sweeps {
+        if sweep < gse_sweeps {
             enrich_krylov_sites(sites, center, enrich_mpo, DMRG_GSE_EPS, options.max_bond);
             right_stale = true;
         }
@@ -212,7 +218,7 @@ fn dmrg_impl<T: HasScratch>(
             right_stale = false;
         }
 
-        if options.one_site {
+        if one_site {
             // 1-site right half-sweep: i = 0 .. n-1.
             for i in 0..n {
                 let (l, r) = (sites[i].left, sites[i].right);
@@ -396,7 +402,7 @@ fn dmrg_impl<T: HasScratch>(
 
         let prev_e = sweep_energies.last().copied().unwrap_or(f64::INFINITY);
         sweep_energies.push(energy);
-        if sweep >= options.gse_sweeps && (prev_e - energy).abs() < options.tol {
+        if sweep >= gse_sweeps && (prev_e - energy).abs() < options.tol {
             converged = true;
             break;
         }

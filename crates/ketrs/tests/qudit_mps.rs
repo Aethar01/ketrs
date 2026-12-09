@@ -2,8 +2,8 @@
 
 use faer::Mat;
 use ketrs::{
-    Complex64 as C64, LocalChain, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite, QuditMps,
-    QuditTdvpOptions, QuditTdvpStepOptions,
+    Complex64 as C64, LocalChain, QuditCircuit, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite,
+    QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
 };
 
 fn zero_mat(d: usize) -> Vec<C64> {
@@ -396,8 +396,8 @@ fn dmrg_two_site_and_gse_one_site_match_ed_on_mixed_dims() {
         cutoff: 1e-12,
         n_sweeps: 10,
         tol: 1e-12,
-        gse_sweeps: 2,
-        one_site: false,
+        gse_sweeps: Some(2),
+        one_site: Some(false),
         krylov_dim: 12,
     };
     let res_2s = mps_2s.dmrg(&mpo, &opts_2s, None).unwrap();
@@ -418,8 +418,8 @@ fn dmrg_two_site_and_gse_one_site_match_ed_on_mixed_dims() {
         cutoff: 1e-12,
         n_sweeps: 12,
         tol: 1e-12,
-        gse_sweeps: 3,
-        one_site: true,
+        gse_sweeps: Some(3),
+        one_site: Some(true),
         krylov_dim: 12,
     };
     let res_1s = mps_1s.dmrg(&mpo, &opts_1s, None).unwrap();
@@ -534,8 +534,8 @@ fn dmrg_gse_escapes_pure_four_site_product_state_trap() {
         cutoff: 1e-12,
         n_sweeps: 6,
         tol: 1e-12,
-        gse_sweeps: 2,
-        one_site: true,
+        gse_sweeps: Some(2),
+        one_site: Some(true),
         krylov_dim: 12,
     };
     let res = psi_gse.dmrg(&mpo, &opts, None).unwrap();
@@ -564,10 +564,10 @@ fn tdvp_two_site_and_gse_one_site_and_ramp_match_exact_expm() {
     let opts_2s = QuditTdvpOptions {
         max_bond: 36,
         cutoff: 0.0,
-        gse_steps: 3,
+        gse_steps: Some(3),
         gse_eps: 1e-5,
         krylov_dim: 14,
-        one_site: false,
+        one_site: Some(false),
     };
     let mut psi_2s_coarse = psi0.clone();
     psi_2s_coarse.tdvp(&mpo, t_max, 20, &opts_2s).unwrap();
@@ -591,10 +591,10 @@ fn tdvp_two_site_and_gse_one_site_and_ramp_match_exact_expm() {
     let opts_1s = QuditTdvpOptions {
         max_bond: 36,
         cutoff: 0.0,
-        gse_steps: 4,
+        gse_steps: Some(4),
         gse_eps: 1e-5,
         krylov_dim: 14,
-        one_site: true,
+        one_site: Some(true),
     };
     let mut psi_1s_coarse = psi0.clone();
     psi_1s_coarse.tdvp(&mpo, t_max, 20, &opts_1s).unwrap();
@@ -640,13 +640,15 @@ fn tdvp_two_site_and_gse_one_site_and_ramp_match_exact_expm() {
         max_bond: 36,
         cutoff: 1e-14,
         krylov_dim: 14,
-        one_site: false,
+        one_site: Some(false),
+        auto_gse: Some(false),
     };
     let step_1s = QuditTdvpStepOptions {
         max_bond: 36,
         cutoff: 1e-14,
         krylov_dim: 14,
-        one_site: true,
+        one_site: Some(true),
+        auto_gse: Some(false),
     };
     for step in 0..n_steps {
         let s = (step as f64 + 0.5) / n_steps as f64;
@@ -732,4 +734,100 @@ fn single_site_and_dense_tensor_edge_cases() {
     mps.tdvp_step(&mpo, 0.3, &QuditTdvpStepOptions::default())
         .unwrap();
     assert!(vec_diff(&mps.to_statevector().unwrap(), &exact_sv) < 1e-12);
+}
+
+#[test]
+fn write_one_circuit_run_on_statevector_and_mps_with_zero_tuning() {
+    let dims = [2, 3, 4, 2, 3]; // mixed dims, total dim = 144
+    let mpo = build_mixed_real_hamiltonian(&dims);
+
+    // Write ONE circuit using standard gates, non-adjacent mixed-dim 2-site gates
+    // (both a < b and a > b), and continuous-time MPO evolution.
+    let mut circ = QuditCircuit::new(dims.to_vec()).unwrap();
+    circ.set_basis(vec![0, 1, 2, 0, 1]).unwrap();
+    circ.h(0)
+        .unwrap()
+        .ry(0.7, 1)
+        .unwrap()
+        .rx(0.4, 2)
+        .unwrap()
+        .rz(-0.5, 3)
+        .unwrap()
+        .dft(4)
+        .unwrap()
+        .cshift(0, 2, 1) // non-adjacent, a < b, across d=3
+        .unwrap()
+        .cphase(0.6, 4, 1) // non-adjacent, a > b, across d=2,4
+        .unwrap()
+        .cz(1, 3)
+        .unwrap()
+        .swap(0, 3) // equal dims (d=2) non-adjacent swap
+        .unwrap()
+        .evolve(mpo.clone(), 0.2, None)
+        .unwrap();
+
+    // Run on exact QuditStatevector and on QuditMps with default settings.
+    let sv = QuditStatevector::from_circuit(&circ).unwrap();
+    let mps = QuditMps::from_circuit(&circ, 64, 1e-12).unwrap();
+
+    let err = vec_diff(&sv.amplitudes(), &mps.to_statevector().unwrap());
+    assert!(err < 1e-6, "QuditCircuit SV vs MPS mismatch: {err}");
+    assert!((sv.expectation(&mpo).unwrap() - mps.expectation(&mpo).unwrap()).abs() < 1e-7);
+
+    // Local probabilities match across both engines.
+    let p_sv = sv.local_probabilities();
+    let p_mps = mps.local_probabilities();
+    for (a, b) in p_sv.iter().zip(&p_mps) {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-7);
+        }
+    }
+
+    // Circuit inverse returns to the initial computational basis state.
+    let mut rt = circ.clone();
+    rt.extend(&circ.inverse()).unwrap();
+    let sv_rt = QuditStatevector::from_circuit(&rt).unwrap();
+    let sv_init = QuditStatevector::product_state(&dims, &[0, 1, 2, 0, 1]).unwrap();
+    assert!(vec_diff(&sv_rt.amplitudes(), &sv_init.amplitudes()) < 1e-10);
+
+    // Zero-config ground state: QuditStatevector::ground_state vs QuditMps::dmrg(default).
+    let (e_sv, gs_sv) = QuditStatevector::ground_state(&mpo, 1e-12, 500, 0).unwrap();
+    assert!(gs_sv.is_real());
+    let mut gs_mps = QuditMps::product_state(&dims, &[0; 5]).unwrap();
+    let res = gs_mps
+        .dmrg(&mpo, &QuditDmrgOptions::default(), None)
+        .unwrap();
+    assert!(
+        (res.energy - e_sv).abs() < 1e-8,
+        "zero-config DMRG {} vs matrix-free SV ground_state {}",
+        res.energy,
+        e_sv
+    );
+
+    // High-d auto-selection (d > 4 automatically picks GSE-1-site in DMRG & TDVP).
+    let high_dims = [5, 6, 5]; // dim = 150, max_d = 6 > 4 -> auto one_site = true!
+    let high_mpo = build_mixed_real_hamiltonian(&high_dims);
+    let (e_high_sv, _) = QuditStatevector::ground_state(&high_mpo, 1e-12, 500, 0).unwrap();
+    let mut high_mps = QuditMps::product_state(&high_dims, &[0, 0, 0]).unwrap();
+    let high_res = high_mps
+        .dmrg(&high_mpo, &QuditDmrgOptions::default(), None)
+        .unwrap();
+    assert!(
+        (high_res.energy - e_high_sv).abs() < 1e-8,
+        "auto GSE-1-site high-d DMRG {} vs SV {}",
+        high_res.energy,
+        e_high_sv
+    );
+
+    // Zero-config tdvp_step ramp (no manual enrich_krylov call needed!).
+    let mut sv_ev = QuditStatevector::product_state(&high_dims, &[1, 2, 0]).unwrap();
+    let mut mps_ev = QuditMps::product_state(&high_dims, &[1, 2, 0]).unwrap();
+    for _ in 0..16 {
+        sv_ev.evolve(&high_mpo, 0.0125).unwrap();
+        mps_ev
+            .tdvp_step(&high_mpo, 0.0125, &QuditTdvpStepOptions::default())
+            .unwrap();
+    }
+    let ramp_err = vec_diff(&sv_ev.amplitudes(), &mps_ev.to_statevector().unwrap());
+    assert!(ramp_err < 1e-4, "auto-GSE tdvp_step error: {ramp_err}");
 }

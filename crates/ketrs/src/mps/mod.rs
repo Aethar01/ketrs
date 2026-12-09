@@ -41,9 +41,9 @@ pub use charges::Charge;
 pub use dmrg::{DmrgOptions, DmrgResult};
 pub use periodic::PeriodicMps;
 pub use qudit::{
-    LocalChain, QuditDmrgOptions, QuditDmrgResult, QuditMpo, QuditMpoDenseSite, QuditMpoEntry,
-    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditTdvpOptions,
-    QuditTdvpStepOptions,
+    LocalChain, QuditCircuit, QuditDmrgOptions, QuditDmrgResult, QuditMpo, QuditMpoDenseSite,
+    QuditMpoEntry, QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditOp,
+    QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
 };
 pub use symmetric::MAX_CHARGE_LEAK;
 

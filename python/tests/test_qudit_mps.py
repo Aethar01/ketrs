@@ -286,6 +286,66 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
     np.testing.assert_allclose(psi_ramp.to_statevector(), sv_exact, atol=1e-4)
 
 
+def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
+    dims = [2, 3, 4, 2, 3]
+    mpo = build_mixed_mpo(dims)
+
+    # Write ONE circuit once, run on both QuditStatevector and QuditMps.
+    circ = (
+        ketrs.QuditCircuit(dims)
+        .set_basis([0, 1, 2, 0, 1])
+        .h(0)
+        .ry(0.7, 1)
+        .rx(0.4, 2)
+        .rz(-0.5, 3)
+        .dft(4)
+        .cshift(0, 2)  # non-adjacent mixed-dim a < b
+        .cphase(0.6, 4, 1)  # non-adjacent mixed-dim a > b
+        .cz(1, 3)
+        .swap(0, 3)
+        .evolve(mpo, 0.2)
+    )
+    assert circ.dims == dims
+    assert len(circ) == 10
+
+    sv = ketrs.QuditStatevector.from_circuit(circ)
+    mps = ketrs.QuditMps.from_circuit(circ)
+
+    np.testing.assert_allclose(mps.to_statevector(), sv.amplitudes(), atol=1e-6)
+    assert abs(mps.expectation(mpo) - sv.expectation(mpo)) < 1e-7
+    for p_m, p_s in zip(mps.local_probabilities(), sv.local_probabilities()):
+        np.testing.assert_allclose(p_m, p_s, atol=1e-7)
+
+    # Both engines share the exact same sample() shape and marginals.
+    s_sv = sv.sample(10_000, seed=5)
+    s_mps = mps.sample(10_000, seed=5)
+    assert s_sv.shape == s_mps.shape == (10_000, len(dims))
+    assert s_sv.dtype == s_mps.dtype == np.int64
+
+    # Inverse cancels circuit back to initial basis state.
+    rt = circ.copy().extend(circ.inverse())
+    sv_rt = ketrs.QuditStatevector.from_circuit(rt)
+    sv_init = ketrs.QuditStatevector.product_state(dims, [0, 1, 2, 0, 1])
+    np.testing.assert_allclose(sv_rt.amplitudes(), sv_init.amplitudes(), atol=1e-10)
+
+    # Zero-config ground state on high-d chain (auto picks GSE-1-site for d > 4).
+    high_dims = [5, 6, 5]
+    high_mpo = build_mixed_mpo(high_dims)
+    e_exact, gs_sv = ketrs.QuditStatevector.ground_state(high_mpo)
+    assert gs_sv.is_real
+    gs_mps = ketrs.QuditMps.product_state(high_dims, [0, 0, 0])
+    e_mps, _, _ = gs_mps.dmrg(high_mpo)  # zero solver knobs!
+    assert abs(e_mps - e_exact) < 1e-8
+
+    # Zero-config tdvp_step ramp (no manual enrich_krylov needed!).
+    sv_ev = ketrs.QuditStatevector.product_state(high_dims, [1, 2, 0])
+    mps_ev = ketrs.QuditMps.product_state(high_dims, [1, 2, 0])
+    for _ in range(16):
+        sv_ev.evolve(high_mpo, 0.0125)
+        mps_ev.tdvp_step(high_mpo, 0.0125)
+    np.testing.assert_allclose(mps_ev.to_statevector(), sv_ev.amplitudes(), atol=1e-4)
+
+
 def test_validation_errors():
     with pytest.raises(ValueError):
         ketrs.QuditMps.product_state([2, 3], [0, 3])

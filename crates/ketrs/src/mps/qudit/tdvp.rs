@@ -28,15 +28,20 @@ const ZERO: C64 = C64::new(0.0, 0.0);
 /// Settings for [`QuditMps::tdvp_step`].
 #[derive(Clone, Debug)]
 pub struct QuditTdvpStepOptions {
-    /// Maximum bond dimension for 2-site TDVP splits (default `64`).
+    /// Maximum bond dimension for 2-site TDVP splits / auto-GSE (default `64`).
     pub max_bond: usize,
     /// Discarded-weight SVD cutoff for 2-site TDVP splits (default `1e-10`).
     pub cutoff: f64,
     /// Maximum Krylov subspace dimension per local exponential (default `14`).
     pub krylov_dim: usize,
-    /// Use 1-site TDVP with exact `H_0` backward bond evolution (`true`) instead
-    /// of 2-site TDVP (`false`).
-    pub one_site: bool,
+    /// Use 1-site TDVP with exact `H_0` backward bond evolution (`Some(true)`),
+    /// 2-site TDVP (`Some(false)`), or auto-select (`None`: 2-site when
+    /// `max(dims) <= 4`, 1-site when `max(dims) > 4`).
+    pub one_site: Option<bool>,
+    /// Whether to automatically run Krylov GSE enrichment before the step when
+    /// any interior bond is below its capacity (`None` enables auto-GSE
+    /// automatically when bonds are below capacity; `Some(false)` disables it).
+    pub auto_gse: Option<bool>,
 }
 
 impl Default for QuditTdvpStepOptions {
@@ -45,7 +50,8 @@ impl Default for QuditTdvpStepOptions {
             max_bond: 64,
             cutoff: 1e-10,
             krylov_dim: 14,
-            one_site: false,
+            one_site: None,
+            auto_gse: None,
         }
     }
 }
@@ -57,14 +63,18 @@ pub struct QuditTdvpOptions {
     pub max_bond: usize,
     /// Discarded-weight SVD cutoff for 2-site TDVP splits (default `1e-10`).
     pub cutoff: f64,
-    /// Number of initial steps that run Krylov GSE enrichment before evolving (default `3`).
-    pub gse_steps: usize,
+    /// Number of initial steps that run Krylov GSE enrichment before evolving
+    /// (`None` enriches automatically while bonds are still growing, up to 4
+    /// steps, stopping early once a GSE step adds no new directions).
+    pub gse_steps: Option<usize>,
     /// Krylov perturbation weight for GSE enrichment (default `1e-5`).
     pub gse_eps: f64,
     /// Maximum Krylov subspace dimension per local exponential (default `14`).
     pub krylov_dim: usize,
-    /// Use GSE-1-site TDVP (`true`) instead of 2-site TDVP (`false`).
-    pub one_site: bool,
+    /// Use GSE-1-site TDVP (`Some(true)`), 2-site TDVP (`Some(false)`), or
+    /// auto-select (`None`: 2-site when `max(dims) <= 4`, GSE-1-site when
+    /// `max(dims) > 4`).
+    pub one_site: Option<bool>,
 }
 
 impl Default for QuditTdvpOptions {
@@ -72,10 +82,10 @@ impl Default for QuditTdvpOptions {
         QuditTdvpOptions {
             max_bond: 64,
             cutoff: 1e-10,
-            gse_steps: 3,
+            gse_steps: None,
             gse_eps: 1e-5,
             krylov_dim: 14,
-            one_site: false,
+            one_site: None,
         }
     }
 }
@@ -100,11 +110,23 @@ impl QuditMps {
             unreachable!("promoted to complex");
         };
         let n = sites.len();
+        let max_d = sites.iter().map(|s| s.phys).max().unwrap_or(1);
+        let one_site = options.one_site.unwrap_or(max_d > 4);
         canonicalize_right_sites(sites, &mut self.center);
-        if options.one_site && n > 1 {
+        if one_site && n > 1 {
             let cur_max = sites[..n - 1].iter().map(|s| s.right).max().unwrap_or(1);
             if cur_max > options.max_bond {
                 compress_sites(sites, &mut self.center, options.max_bond, options.cutoff);
+            }
+        }
+        // Auto-GSE when bonds are still below capacity (no-op once bonds saturate max_bond).
+        if n > 1 {
+            let should_gse = match options.auto_gse {
+                Some(v) => v,
+                None => bonds_below_cap(sites, options.max_bond),
+            };
+            if should_gse {
+                enrich_krylov_sites(sites, &mut self.center, mpo, 1e-5, options.max_bond);
             }
         }
         let mut left_envs: Vec<Option<Env<C64>>> = vec![None; n];
@@ -117,6 +139,12 @@ impl QuditMps {
             right_envs[i - 1] = Some(update_right(prev, &sites[i], &mpo.sites[i], is_real));
         }
 
+        let resolved = ResolvedStepOptions {
+            max_bond: options.max_bond,
+            cutoff: options.cutoff,
+            krylov_dim: options.krylov_dim,
+            one_site,
+        };
         tdvp_sweep_c64(
             sites,
             &mut self.center,
@@ -124,13 +152,13 @@ impl QuditMps {
             &mut left_envs,
             &mut right_envs,
             dt,
-            options,
+            &resolved,
         )
     }
 
     /// Evolve `self` by `exp(-i H t_max)` in `n_steps` symmetric second-order
-    /// TDVP steps, running Krylov GSE enrichment before the first
-    /// `options.gse_steps` steps.
+    /// TDVP steps, running Krylov GSE enrichment automatically while bonds are
+    /// growing (or for an explicit `options.gse_steps` count).
     pub fn tdvp(
         &mut self,
         mpo: &QuditMpo,
@@ -160,19 +188,21 @@ impl QuditMps {
             unreachable!("promoted to complex");
         };
         let n = sites.len();
+        let max_d = sites.iter().map(|s| s.phys).max().unwrap_or(1);
+        let one_site = options.one_site.unwrap_or(max_d > 4);
         canonicalize_right_sites(sites, &mut self.center);
-        if options.one_site && n > 1 {
+        if one_site && n > 1 {
             let cur_max = sites[..n - 1].iter().map(|s| s.right).max().unwrap_or(1);
             if cur_max > options.max_bond {
                 compress_sites(sites, &mut self.center, options.max_bond, options.cutoff);
             }
         }
 
-        let step_opts = QuditTdvpStepOptions {
+        let resolved = ResolvedStepOptions {
             max_bond: options.max_bond,
             cutoff: options.cutoff,
             krylov_dim: options.krylov_dim,
-            one_site: options.one_site,
+            one_site,
         };
         let is_real = mpo.is_real();
         let mut left_envs: Vec<Option<Env<C64>>> = vec![None; n];
@@ -180,17 +210,30 @@ impl QuditMps {
         left_envs[0] = Some(Env::boundary());
         right_envs[n - 1] = Some(Env::boundary());
         let mut right_stale = true;
+        let mut auto_gse_active = options.gse_steps.is_none();
 
         for step in 0..n_steps {
-            if step < options.gse_steps && n > 1 {
-                enrich_krylov_sites(
-                    sites,
-                    &mut self.center,
-                    mpo,
-                    options.gse_eps,
-                    options.max_bond,
-                );
-                right_stale = true;
+            if n > 1 {
+                let run_gse = match options.gse_steps {
+                    Some(limit) => step < limit,
+                    None => auto_gse_active && step < 4 && bonds_below_cap(sites, options.max_bond),
+                };
+                if run_gse {
+                    let before_bonds: Vec<usize> = sites[..n - 1].iter().map(|s| s.right).collect();
+                    enrich_krylov_sites(
+                        sites,
+                        &mut self.center,
+                        mpo,
+                        options.gse_eps,
+                        options.max_bond,
+                    );
+                    let after_bonds: Vec<usize> = sites[..n - 1].iter().map(|s| s.right).collect();
+                    if after_bonds != before_bonds {
+                        right_stale = true;
+                    } else if options.gse_steps.is_none() {
+                        auto_gse_active = false;
+                    }
+                }
             }
             if right_stale {
                 right_envs[n - 1] = Some(Env::boundary());
@@ -207,11 +250,34 @@ impl QuditMps {
                 &mut left_envs,
                 &mut right_envs,
                 dt,
-                &step_opts,
+                &resolved,
             )?;
         }
         Ok(())
     }
+}
+
+struct ResolvedStepOptions {
+    max_bond: usize,
+    cutoff: f64,
+    krylov_dim: usize,
+    one_site: bool,
+}
+
+fn bonds_below_cap<T>(sites: &[SiteTensor<T>], max_bond: usize) -> bool {
+    let n = sites.len();
+    if n <= 1 {
+        return false;
+    }
+    let mut left_cap = vec![1usize; n + 1];
+    for i in 0..n {
+        left_cap[i + 1] = left_cap[i].saturating_mul(sites[i].phys).min(max_bond);
+    }
+    let mut right_cap = vec![1usize; n + 1];
+    for i in (0..n).rev() {
+        right_cap[i] = right_cap[i + 1].saturating_mul(sites[i].phys).min(max_bond);
+    }
+    (0..n - 1).any(|i| sites[i].right < left_cap[i + 1].min(right_cap[i + 1]))
 }
 
 fn validate_step_options(
@@ -249,7 +315,7 @@ fn tdvp_sweep_c64(
     left_envs: &mut [Option<Env<C64>>],
     right_envs: &mut [Option<Env<C64>>],
     dt: f64,
-    options: &QuditTdvpStepOptions,
+    options: &ResolvedStepOptions,
 ) -> Result<(), Error> {
     let n = sites.len();
     let is_real = mpo.is_real();
