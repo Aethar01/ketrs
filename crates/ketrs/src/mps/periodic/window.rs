@@ -1150,11 +1150,11 @@ impl LocalProblem {
         options: &crate::statevector::eigen::EigenOptions,
         null_tol: f64,
         cap_norm: bool,
-    ) -> Result<crate::statevector::eigen::Ritz<C64>, Error> {
+    ) -> Result<(crate::statevector::eigen::Ritz<C64>, Option<f64>), Error> {
         if self.n_is_identity {
             let dim = v0.len();
             if self.short_ring || dim <= 16 {
-                return super::solver::solve_generalized_lowest(
+                let (ritz, init_e) = super::solver::solve_generalized_lowest(
                     &self.ham_linear_op(),
                     &self.norm_linear_op(),
                     v0,
@@ -1162,7 +1162,8 @@ impl LocalProblem {
                     None,
                     options,
                     null_tol,
-                );
+                )?;
+                return Ok((ritz, Some(init_e)));
             }
             let nrm = crate::statevector::krylov::norm(v0);
             let u0: Vec<C64> = if nrm > 0.0 {
@@ -1172,21 +1173,25 @@ impl LocalProblem {
                 u[0] = ONE;
                 u
             };
-            let (value, vector, converged) = lanczos_full_reorth(
+            let (value, vector, converged, init_e) = lanczos_full_reorth(
                 &self.ham_linear_op(),
                 &u0,
                 options.tolerance,
                 dim.min(options.max_iterations).min(64),
             );
-            return Ok(crate::statevector::eigen::Ritz {
-                value,
-                vector,
-                converged,
-            });
+            let e0 = if nrm > 0.0 { init_e } else { f64::INFINITY };
+            return Ok((
+                crate::statevector::eigen::Ritz {
+                    value,
+                    vector,
+                    converged,
+                },
+                Some(e0),
+            ));
         }
         if let Some(proj) = BondMetricProjector::try_build(self, null_tol.max(1e-10)) {
             let v0_norm = crate::statevector::krylov::norm(v0).max(1.0);
-            let mut ritz = proj.solve_lowest(self, v0, options)?;
+            let (mut ritz, mut init_e) = proj.solve_lowest(self, v0, options)?;
             // On 2-site updates (which undergo Frobenius SVD truncation), back
             // off if inverting a near-null mode of `N_bond` inflated `‖θ̃‖_F`.
             // On 1-site updates there is zero truncation, so keep full accuracy!
@@ -1201,12 +1206,17 @@ impl LocalProblem {
                     let Some(proj_reg) = BondMetricProjector::try_build(self, reg) else {
                         break;
                     };
-                    ritz = proj_reg.solve_lowest(self, v0, options)?;
+                    (ritz, init_e) = proj_reg.solve_lowest(self, v0, options)?;
                 }
             }
-            return Ok(ritz);
+            // When PWE truncation raised `null_tol` above exact machine-null
+            // tolerance, modes dropped from `N_bond` can still have non-zero
+            // weight under full `(H, N)`. Signal `None` so callers verify
+            // monotonicity against the full operators.
+            let exact_e0 = if null_tol > 1e-9 { None } else { Some(init_e) };
+            return Ok((ritz, exact_e0));
         }
-        super::solver::solve_generalized_lowest(
+        let (ritz, init_e) = super::solver::solve_generalized_lowest(
             &self.ham_linear_op(),
             &self.norm_linear_op(),
             v0,
@@ -1214,7 +1224,8 @@ impl LocalProblem {
             Some(&self.n_diag),
             options,
             null_tol,
-        )
+        )?;
+        Ok((ritz, Some(init_e)))
     }
 
     /// Evolve `i Ñ dx/dt = H̃ x` in place for time `dt`. Uses exact bond-metric
@@ -2276,7 +2287,7 @@ impl BondMetricProjector {
         prob: &LocalProblem,
         v0: &[C64],
         options: &crate::statevector::eigen::EigenOptions,
-    ) -> Result<crate::statevector::eigen::Ritz<C64>, Error> {
+    ) -> Result<(crate::statevector::eigen::Ritz<C64>, f64), Error> {
         let pdim = self.proj_dim();
         let dense_len = prob.l_eff * prob.phys * prob.r_eff;
         let op = ProjectedHamOp {
@@ -2286,7 +2297,7 @@ impl BondMetricProjector {
         };
         let z0_raw = self.project_in(v0);
         let z_norm = crate::statevector::krylov::norm(&z0_raw);
-        let mut z0 = if z_norm > 0.0 {
+        let z0: Vec<C64> = if z_norm > 0.0 {
             z0_raw.iter().map(|&a| a / z_norm).collect()
         } else {
             let mut u = vec![ZERO; pdim];
@@ -2298,7 +2309,7 @@ impl BondMetricProjector {
         // Lanczos from `z0` (storing only ≤ 48 tiny projected vectors!) avoids
         // the 2-pass replay and ghost-copy slowdown of un-reorthogonalised
         // Lanczos, converging in ~5–18 matvecs!
-        let (e0, z_sol, converged) = if pdim <= 12 {
+        let (e0, z_sol, converged, init_e) = if pdim <= 12 {
             let mut h_mat = Mat::<C64>::zeros(pdim, pdim);
             let mut e = vec![ZERO; pdim];
             let mut col = vec![ZERO; pdim];
@@ -2318,16 +2329,31 @@ impl BondMetricProjector {
                     h_mat[(j, i)] = hij.conj();
                 }
             }
+            let init_e = if z_norm > 1e-7 {
+                let mut acc = 0.0f64;
+                for i in 0..pdim {
+                    let mut row_acc = ZERO;
+                    for j in 0..pdim {
+                        row_acc += h_mat[(i, j)] * z0[j];
+                    }
+                    acc += (z0[i].conj() * row_acc).re;
+                }
+                acc
+            } else {
+                f64::INFINITY
+            };
             let (vals, u) = hermitian_evd(h_mat.as_ref());
             let vec: Vec<C64> = (0..pdim).map(|i| u[(i, 0)]).collect();
-            (vals[0], vec, true)
+            (vals[0], vec, true, init_e)
         } else {
-            lanczos_full_reorth(
+            let (val, vec, conv, alpha0) = lanczos_full_reorth(
                 &op,
                 &z0,
                 options.tolerance,
                 pdim.min(options.max_iterations).min(64),
-            )
+            );
+            let init_e = if z_norm > 1e-7 { alpha0 } else { f64::INFINITY };
+            (val, vec, conv, init_e)
         };
         // Preserve `v0`'s null-space component in `ker(Ñ)` ONLY when `v0` has
         // negligible weight in dropped positive modes of `N_bond` (otherwise
@@ -2356,12 +2382,14 @@ impl BondMetricProjector {
         } else {
             self.expand_to_solver(&z_sol, v0.len())
         };
-        let _ = &mut z0;
-        Ok(crate::statevector::eigen::Ritz {
-            value: e0,
-            vector,
-            converged,
-        })
+        Ok((
+            crate::statevector::eigen::Ritz {
+                value: e0,
+                vector,
+                converged,
+            },
+            init_e,
+        ))
     }
 
     fn evolve(&self, prob: &LocalProblem, x: &mut [C64], dt: f64) -> Result<(), Error> {
@@ -2554,23 +2582,39 @@ struct ProjectedHamOp<'a> {
 
 impl LinearOperator<C64> for ProjectedHamOp<'_> {
     fn apply(&self, z: &[C64], out: &mut [C64]) {
-        let mut dense_in = vec![ZERO; self.dense_len];
-        let mut dense_out = vec![ZERO; self.dense_len];
-        self.proj.expand_to_dense(z, &mut dense_in);
-        self.ham.apply(&dense_in, &mut dense_out);
-        self.proj.contract_from_dense(&dense_out, out);
+        let len = self.dense_len;
+        PACKED_SCRATCH.with(|cell| {
+            if let Ok(mut sc) = cell.try_borrow_mut() {
+                ensure_len(&mut sc.dense_in, len);
+                ensure_len(&mut sc.dense_out, len);
+                let PackedScratch {
+                    dense_in,
+                    dense_out,
+                } = &mut *sc;
+                self.proj.expand_to_dense(z, &mut dense_in[..len]);
+                self.ham.apply(&dense_in[..len], &mut dense_out[..len]);
+                self.proj.contract_from_dense(&dense_out[..len], out);
+            } else {
+                let mut dense_in = vec![ZERO; len];
+                let mut dense_out = vec![ZERO; len];
+                self.proj.expand_to_dense(z, &mut dense_in);
+                self.ham.apply(&dense_in, &mut dense_out);
+                self.proj.contract_from_dense(&dense_out, out);
+            }
+        });
     }
 }
 
 /// 1-pass full-reorthogonalization Lanczos for small-to-medium projected
 /// Hermitian operators (`pdim ≤ 1600`): zero replay pass, guaranteed exact
 /// orthogonality, converges in ~5–20 matvecs!
+/// Returns `(best_energy, eigenvector, converged, initial_rayleigh_quotient)`.
 fn lanczos_full_reorth(
     op: &impl LinearOperator<C64>,
     v0: &[C64],
     tol: f64,
     max_iters: usize,
-) -> (f64, Vec<C64>, bool) {
+) -> (f64, Vec<C64>, bool, f64) {
     use crate::mps::linalg::symmetric_evd_f64;
     use crate::statevector::krylov::{dot, norm};
 
@@ -2647,7 +2691,8 @@ fn lanczos_full_reorth(
     if sn > 0.0 {
         sol.iter_mut().for_each(|a| *a /= sn);
     }
-    (best_e, sol, converged)
+    let init_e = alphas.first().copied().unwrap_or(f64::INFINITY);
+    (best_e, sol, converged, init_e)
 }
 
 /// Wrapper applying a dense gauge-coordinate operator on compact symmetric

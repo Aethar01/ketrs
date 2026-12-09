@@ -30,7 +30,36 @@ use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+
+#[derive(Default)]
+struct TransferScratch {
+    y: Vec<C64>,
+    z: Vec<C64>,
+    w: Vec<C64>,
+}
+
+thread_local! {
+    static TRANSFER_SCRATCH: RefCell<TransferScratch> = RefCell::new(TransferScratch::default());
+}
+
+fn ensure_scratch(buf: &mut Vec<C64>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, ZERO);
+    }
+}
+
+fn with_transfer_scratch<R>(f: impl FnOnce(&mut TransferScratch) -> R) -> R {
+    TRANSFER_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            f(&mut sc)
+        } else {
+            let mut sc = TransferScratch::default();
+            f(&mut sc)
+        }
+    })
+}
 
 type SymTransferMode = (f64, Label, Label, Mat<C64>, Mat<C64>);
 type ExpectationTerm = (usize, f64, Vec<(usize, Pauli)>);
@@ -68,7 +97,101 @@ const RSVD_OVERSAMPLE: usize = 8;
 /// Apply a single-site transfer operator `T(B, A, op)` left-to-right to a batch
 /// of `batch` matrices `X[j]` of shape `(l_bra × l_ket)`, stored consecutively
 /// as `batch` row-major blocks (`data` length `batch * l_bra * l_ket`).
-/// Returns `batch` row-major matrices of shape `(r_bra × r_ket)`.
+/// Writes `batch` row-major matrices of shape `(r_bra × r_ket)` into `out`.
+pub(super) fn batch_transfer_right_into(
+    x: &[C64],
+    batch: usize,
+    bra: &Tensor,
+    ket: &Tensor,
+    op: Local,
+    out: &mut Vec<C64>,
+) {
+    let (lb, rb) = (bra.left, bra.right);
+    let (lk, rk) = (ket.left, ket.right);
+    debug_assert_eq!(x.len(), batch * lb * lk);
+    let out_len = batch * rb * rk;
+    out.resize(out_len, ZERO);
+    if batch == 0 || lb == 0 || rb == 0 || lk == 0 || rk == 0 {
+        out.fill(ZERO);
+        return;
+    }
+
+    with_transfer_scratch(|sc| {
+        // Step 1: Y[(j, α'), (p', β)] = Σ_α X[(j, α'), α] * ket[α, (p', β)]
+        // Shape: (batch * lb) × (2 * rk)
+        let y_len = batch * lb * 2 * rk;
+        ensure_scratch(&mut sc.y, y_len);
+        let y = &mut sc.y[..y_len];
+        let x_mat = MatRef::from_row_major_slice(x, batch * lb, lk);
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(y, batch * lb, 2 * rk),
+            Accum::Replace,
+            x_mat,
+            ket.as_right_matrix(),
+            ONE,
+            par_for(batch * lb * lk * rk),
+        );
+
+        // Step 2: Apply local operator O[p, p'] and permute to Z[(α', p), (j, β)]
+        // Shape: (lb * 2) × (batch * rk)
+        let cols = batch * rk;
+        let z_len = lb * 2 * cols;
+        ensure_scratch(&mut sc.z, z_len);
+        let z = &mut sc.z[..z_len];
+        let op_rows = [op_entry(op, 0), op_entry(op, 1)];
+        if op_rows[0].is_none() || op_rows[1].is_none() {
+            z.fill(ZERO);
+        }
+        for (p_out, entry) in op_rows.iter().enumerate() {
+            let Some((p_in, f)) = *entry else { continue };
+            for j in 0..batch {
+                let col_off = j * rk;
+                for al in 0..lb {
+                    let src = &y[((j * lb + al) * 2 + p_in) * rk..][..rk];
+                    let dst = &mut z[(al * 2 + p_out) * cols + col_off..][..rk];
+                    if f == ONE {
+                        dst.copy_from_slice(src);
+                    } else if f == C64::new(-1.0, 0.0) {
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d = -s;
+                        }
+                    } else {
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d = f * s;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: W[β', (j, β)] = Σ_{α', p} bra*[α', p, β'] Z[(α', p), (j, β)]
+        // Shape: rb × (batch * rk)
+        let w_len = rb * cols;
+        ensure_scratch(&mut sc.w, w_len);
+        let w = &mut sc.w[..w_len];
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(w, rb, cols),
+            Accum::Replace,
+            bra.as_left_matrix().adjoint(),
+            MatRef::from_row_major_slice(z, lb * 2, cols),
+            ONE,
+            par_for(rb * lb * cols),
+        );
+
+        // Transpose (β', j, β) -> (j, β', β).
+        for bp in 0..rb {
+            for j in 0..batch {
+                let src = &w[bp * cols + j * rk..][..rk];
+                let dst = &mut out[(j * rb + bp) * rk..][..rk];
+                dst.copy_from_slice(src);
+            }
+        }
+    });
+}
+
+/// Apply a single-site transfer operator `T(B, A, op)` left-to-right to a batch
+/// of `batch` matrices `X[j]` of shape `(l_bra × l_ket)`, returning `batch`
+/// row-major matrices of shape `(r_bra × r_ket)`.
 pub(super) fn batch_transfer_right(
     x: &[C64],
     batch: usize,
@@ -76,71 +199,102 @@ pub(super) fn batch_transfer_right(
     ket: &Tensor,
     op: Local,
 ) -> Vec<C64> {
+    let mut out = Vec::new();
+    batch_transfer_right_into(x, batch, bra, ket, op, &mut out);
+    out
+}
+
+/// Apply a single-site transfer operator `T(B, A, op)` right-to-left to a batch
+/// of `batch` matrices `X[j]` of shape `(r_bra × r_ket)`, writing the result
+/// into `out`.
+pub(super) fn batch_transfer_left_into(
+    x: &[C64],
+    batch: usize,
+    bra: &Tensor,
+    ket: &Tensor,
+    op: Local,
+    out: &mut Vec<C64>,
+) {
     let (lb, rb) = (bra.left, bra.right);
     let (lk, rk) = (ket.left, ket.right);
-    debug_assert_eq!(x.len(), batch * lb * lk);
+    debug_assert_eq!(x.len(), batch * rb * rk);
+    let out_len = batch * lb * lk;
+    out.resize(out_len, ZERO);
     if batch == 0 || lb == 0 || rb == 0 || lk == 0 || rk == 0 {
-        return vec![ZERO; batch * rb * rk];
+        out.fill(ZERO);
+        return;
     }
 
-    // Step 1: Y[(j, α'), (p', β)] = Σ_α X[(j, α'), α] * ket[α, (p', β)]
-    // Shape: (batch * lb) × (2 * rk)
-    let x_mat = MatRef::from_row_major_slice(x, batch * lb, lk);
-    let mut y = vec![ZERO; batch * lb * 2 * rk];
-    faer_matmul(
-        MatMut::from_row_major_slice_mut(&mut y, batch * lb, 2 * rk),
-        Accum::Replace,
-        x_mat,
-        ket.as_right_matrix(),
-        ONE,
-        par_for(batch * lb * lk * rk),
-    );
+    with_transfer_scratch(|sc| {
+        // Step 1: Y[(j, β'), (α, p')] = Σ_β X[(j, β'), β] * A^T[β, (α, p')]
+        let y_len = batch * rb * lk * 2;
+        ensure_scratch(&mut sc.y, y_len);
+        let y = &mut sc.y[..y_len];
+        let x_mat = MatRef::from_row_major_slice(x, batch * rb, rk);
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(y, batch * rb, lk * 2),
+            Accum::Replace,
+            x_mat,
+            ket.as_left_matrix().transpose(),
+            ONE,
+            par_for(batch * rb * rk * lk),
+        );
 
-    // Step 2: Apply local operator O[p, p'] and permute to Z[(α', p), (j, β)]
-    // Shape: (lb * 2) × (batch * rk)
-    let cols = batch * rk;
-    let mut z = vec![ZERO; lb * 2 * cols];
-    let op_rows = [op_entry(op, 0), op_entry(op, 1)];
-    for (p_out, entry) in op_rows.iter().enumerate() {
-        let Some((p_in, f)) = *entry else { continue };
-        for j in 0..batch {
-            let col_off = j * rk;
-            for al in 0..lb {
-                let src = &y[((j * lb + al) * 2 + p_in) * rk..][..rk];
-                let dst = &mut z[(al * 2 + p_out) * cols + col_off..][..rk];
-                if f == ONE {
-                    dst.copy_from_slice(src);
-                } else {
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d = f * s;
+        // Step 2: Apply O[p, p'] and permute to Z[(p, β'), (j, α)]
+        // Shape: (2 * rb) × (batch * lk)
+        let cols = batch * lk;
+        let z_len = 2 * rb * cols;
+        ensure_scratch(&mut sc.z, z_len);
+        let z = &mut sc.z[..z_len];
+        let op_rows = [op_entry(op, 0), op_entry(op, 1)];
+        if op_rows[0].is_none() || op_rows[1].is_none() {
+            z.fill(ZERO);
+        }
+        for (p_out, entry) in op_rows.iter().enumerate() {
+            let Some((p_in, f)) = *entry else { continue };
+            for j in 0..batch {
+                for bp in 0..rb {
+                    let y_row = &y[(j * rb + bp) * lk * 2..][..lk * 2];
+                    let dst = &mut z[(p_out * rb + bp) * cols + j * lk..][..lk];
+                    if f == ONE {
+                        for al in 0..lk {
+                            dst[al] = y_row[al * 2 + p_in];
+                        }
+                    } else if f == C64::new(-1.0, 0.0) {
+                        for al in 0..lk {
+                            dst[al] = -y_row[al * 2 + p_in];
+                        }
+                    } else {
+                        for al in 0..lk {
+                            dst[al] = f * y_row[al * 2 + p_in];
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Step 3: W[β', (j, β)] = Σ_{α', p} bra*[α', p, β'] Z[(α', p), (j, β)]
-    // Shape: rb × (batch * rk)
-    let mut w = vec![ZERO; rb * cols];
-    faer_matmul(
-        MatMut::from_row_major_slice_mut(&mut w, rb, cols),
-        Accum::Replace,
-        bra.as_left_matrix().adjoint(),
-        MatRef::from_row_major_slice(&z, lb * 2, cols),
-        ONE,
-        par_for(rb * lb * cols),
-    );
+        // Step 3: W[α', (j, α)] = Σ_{p, β'} bra*[α', (p, β')] * Z[(p, β'), (j, α)]
+        let w_len = lb * cols;
+        ensure_scratch(&mut sc.w, w_len);
+        let w = &mut sc.w[..w_len];
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(w, lb, cols),
+            Accum::Replace,
+            bra.as_right_matrix().conjugate(),
+            MatRef::from_row_major_slice(z, 2 * rb, cols),
+            ONE,
+            par_for(lb * rb * cols),
+        );
 
-    // Transpose (β', j, β) -> (j, β', β).
-    let mut out = vec![ZERO; batch * rb * rk];
-    for bp in 0..rb {
-        for j in 0..batch {
-            let src = &w[bp * cols + j * rk..][..rk];
-            let dst = &mut out[(j * rb + bp) * rk..][..rk];
-            dst.copy_from_slice(src);
+        // Transpose (α', j, α) -> (j, α', α).
+        for ap in 0..lb {
+            for j in 0..batch {
+                let src = &w[ap * cols + j * lk..][..lk];
+                let dst = &mut out[(j * lb + ap) * lk..][..lk];
+                dst.copy_from_slice(src);
+            }
         }
-    }
-    out
+    });
 }
 
 /// Apply a single-site transfer operator `T(B, A, op)` right-to-left to a batch
@@ -153,71 +307,8 @@ pub(super) fn batch_transfer_left(
     ket: &Tensor,
     op: Local,
 ) -> Vec<C64> {
-    let (lb, rb) = (bra.left, bra.right);
-    let (lk, rk) = (ket.left, ket.right);
-    debug_assert_eq!(x.len(), batch * rb * rk);
-    if batch == 0 || lb == 0 || rb == 0 || lk == 0 || rk == 0 {
-        return vec![ZERO; batch * lb * lk];
-    }
-
-    // Step 1: Y[(j, β'), (α, p')] = Σ_β X[(j, β'), β] * A^T[β, (α, p')]
-    // Wait: ket as_left_matrix is (lk * 2) × rk, so ket.as_left_matrix().transpose() is rk × (lk * 2).
-    let x_mat = MatRef::from_row_major_slice(x, batch * rb, rk);
-    let mut y = vec![ZERO; batch * rb * lk * 2];
-    faer_matmul(
-        MatMut::from_row_major_slice_mut(&mut y, batch * rb, lk * 2),
-        Accum::Replace,
-        x_mat,
-        ket.as_left_matrix().transpose(),
-        ONE,
-        par_for(batch * rb * rk * lk),
-    );
-
-    // Step 2: Apply O[p, p'] and permute to Z[(p, β'), (j, α)]
-    // Shape: (2 * rb) × (batch * lk)
-    let cols = batch * lk;
-    let mut z = vec![ZERO; 2 * rb * cols];
-    let op_rows = [op_entry(op, 0), op_entry(op, 1)];
-    for (p_out, entry) in op_rows.iter().enumerate() {
-        let Some((p_in, f)) = *entry else { continue };
-        for j in 0..batch {
-            for bp in 0..rb {
-                let y_row = &y[(j * rb + bp) * lk * 2..][..lk * 2];
-                let dst = &mut z[(p_out * rb + bp) * cols + j * lk..][..lk];
-                if f == ONE {
-                    for al in 0..lk {
-                        dst[al] = y_row[al * 2 + p_in];
-                    }
-                } else {
-                    for al in 0..lk {
-                        dst[al] = f * y_row[al * 2 + p_in];
-                    }
-                }
-            }
-        }
-    }
-
-    // Step 3: W[α', (j, α)] = Σ_{p, β'} bra*[α', (p, β')] * Z[(p, β'), (j, α)]
-    // bra.as_right_matrix().conjugate() has shape lb × (2 * rb).
-    let mut w = vec![ZERO; lb * cols];
-    faer_matmul(
-        MatMut::from_row_major_slice_mut(&mut w, lb, cols),
-        Accum::Replace,
-        bra.as_right_matrix().conjugate(),
-        MatRef::from_row_major_slice(&z, 2 * rb, cols),
-        ONE,
-        par_for(lb * rb * cols),
-    );
-
-    // Transpose (α', j, α) -> (j, α', α).
-    let mut out = vec![ZERO; batch * lb * lk];
-    for ap in 0..lb {
-        for j in 0..batch {
-            let src = &w[ap * cols + j * lk..][..lk];
-            let dst = &mut out[(j * lb + ap) * lk..][..lk];
-            dst.copy_from_slice(src);
-        }
-    }
+    let mut out = Vec::new();
+    batch_transfer_left_into(x, batch, bra, ket, op, &mut out);
     out
 }
 
@@ -434,9 +525,11 @@ pub(super) fn exact_ring_inner(bra: &[Tensor], ket: &[Tensor]) -> C64 {
     for i in 0..batch {
         state[i * batch + i] = ONE;
     }
+    let mut next = Vec::new();
     for step in 0..n {
         let q = (start + step) % n;
-        state = batch_transfer_right(&state, batch, &bra[q], &ket[q], Local::I);
+        batch_transfer_right_into(&state, batch, &bra[q], &ket[q], Local::I, &mut next);
+        std::mem::swap(&mut state, &mut next);
     }
     let mut trace = ZERO;
     for i in 0..batch {
@@ -725,8 +818,10 @@ pub(super) fn compress_string_transfer(
 
     let apply = |v: &[C64], batch: usize| -> Vec<C64> {
         let mut cur = v.to_vec();
+        let mut next = Vec::new();
         for (&site, &op) in opp_sites.iter().zip(ops).rev() {
-            cur = batch_transfer_left(&cur, batch, &tensors[site], &tensors[site], op);
+            batch_transfer_left_into(&cur, batch, &tensors[site], &tensors[site], op, &mut next);
+            std::mem::swap(&mut cur, &mut next);
         }
         if scale != ONE {
             cur.iter_mut().for_each(|z| *z *= scale);
@@ -734,14 +829,13 @@ pub(super) fn compress_string_transfer(
         cur
     };
     let apply_adj = |y: &[C64], batch: usize| -> Vec<C64> {
-        let mut cur = y.to_vec();
-        if scale != ONE {
-            let sc = scale.conj();
-            cur.iter_mut().for_each(|z| *z *= sc);
-        }
+        let mut cur: Vec<C64> = y.iter().map(|z| (z * scale.conj()).conj()).collect();
+        let mut next = Vec::new();
         for (&site, &op) in opp_sites.iter().zip(ops) {
-            cur = batch_transfer_left_adjoint(&cur, batch, &tensors[site], &tensors[site], op);
+            batch_transfer_right_into(&cur, batch, &tensors[site], &tensors[site], op, &mut next);
+            std::mem::swap(&mut cur, &mut next);
         }
+        cur.iter_mut().for_each(|z| *z = z.conj());
         cur
     };
 

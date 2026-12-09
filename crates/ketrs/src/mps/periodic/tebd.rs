@@ -11,7 +11,7 @@
 //! around the complement of the bond (zero PWE truncation error!).
 
 use super::PeriodicMps;
-use super::transfer::batch_transfer_left;
+use super::transfer::batch_transfer_left_into;
 use crate::circuit::{Circuit, Operation, decompose_pauli_rotation};
 use crate::error::Error;
 use crate::fusion::local_matrix;
@@ -20,7 +20,8 @@ use crate::mps::linalg::{hermitian_evd, matmul, thin_svd};
 use crate::mps::mpo::Local;
 use crate::mps::{MpsOptions, ONE, Tensor, ZERO, keep_count, swap_matrix};
 use crate::observable::PauliSum;
-use faer::{Mat, MatRef};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 
 /// One elementary step on a periodic ring: a 1-qubit gate or a 2-qubit gate
@@ -183,8 +184,16 @@ impl PeriodicMps {
             next[b] = layer + 1;
         }
 
+        // Track the unique non-left-orthonormal site on the ring (if known) so
+        // cyclic sweeps move the centre incrementally in O(1) QR steps per gate
+        // instead of O(n) QR steps per gate, and track whether bonds have
+        // saturated so we skip speculative unweighted SVDs once truncating.
+        let mut canon_center: Option<usize> = None;
+        let mut saturated = false;
+
         for layer in &layers {
-            // Apply all 1-qubit gates in this layer directly.
+            // Apply all 1-qubit gates in this layer directly (unitaries preserve
+            // left-orthonormality of every site).
             let mut bond_gates: Vec<(usize, &[[C64; 4]; 4])> = Vec::new();
             for &step in layer {
                 match step {
@@ -195,58 +204,88 @@ impl PeriodicMps {
             if bond_gates.is_empty() {
                 continue;
             }
+            // Disjoint bond gates commute: sweep them in clockwise cyclic order
+            // from the current canonical centre so moving between consecutive
+            // gates costs O(1) QR steps (O(n χ³) total per layer).
+            let start = canon_center.unwrap_or(0);
+            bond_gates.sort_by_key(|&(i, _)| (i + n - start) % n);
             for &(i, m) in &bond_gates {
-                self.apply_bond_step(i, m);
+                self.apply_bond_step(i, m, &mut canon_center, &mut saturated);
             }
         }
     }
 
     /// Apply a 2-qubit gate `m` on cyclic bond `(i, (i + 1) % n)`.
-    /// Uses exact unweighted SVD whenever the bond's numerical rank stays
-    /// `≤ max_bond` (zero gauge-conditioning overhead, machine-precision exact),
-    /// and automatically upgrades to exact `O(n χ³)` periodic metric-weighted
-    /// SVD whenever `max_bond` truncation is actually needed.
-    fn apply_bond_step(&mut self, i: usize, m: &[[C64; 4]; 4]) {
+    /// Uses exact unweighted SVD while bonds are unsaturated and the numerical
+    /// rank stays `≤ max_bond`, and upgrades to exact metric-weighted SVD once
+    /// truncation is needed (skipping speculative unweighted SVDs once bonds
+    /// are saturated).
+    fn apply_bond_step(
+        &mut self,
+        i: usize,
+        m: &[[C64; 4]; 4],
+        canon_center: &mut Option<usize>,
+        saturated: &mut bool,
+    ) {
         let n = self.n_qubits();
         let j = (i + 1) % n;
         let (left, right) = (self.tensors[i].left, self.tensors[j].right);
-        let theta = matmul(
-            self.tensors[i].as_left_matrix(),
-            self.tensors[j].as_right_matrix(),
-        );
-        let gated = apply_bond_matrix(&theta, m, right);
-        let (u, s, v) = thin_svd(gated.as_ref());
-        let total: f64 = s.iter().map(|x| x * x).sum();
-        let no_cap = MpsOptions {
-            max_bond: usize::MAX,
-            cutoff: self.options.cutoff.max(1e-28),
-        };
-        let rank_needed = keep_count(&s, total, &no_cap);
-        if rank_needed <= self.options.max_bond {
-            let keep = rank_needed;
-            let kept: f64 = s[..keep].iter().map(|x| x * x).sum();
-            if total > 0.0 {
-                self.truncation_error += ((total - kept) / total).max(0.0);
+        let skip_speculative =
+            *saturated || (left * 2 > self.options.max_bond && right * 2 > self.options.max_bond);
+        if !skip_speculative {
+            let theta = matmul(
+                self.tensors[i].as_left_matrix(),
+                self.tensors[j].as_right_matrix(),
+            );
+            let gated = apply_bond_matrix(&theta, m, right);
+            let (u, s, v) = thin_svd(gated.as_ref());
+            let total: f64 = s.iter().map(|x| x * x).sum();
+            let no_cap = MpsOptions {
+                max_bond: usize::MAX,
+                cutoff: self.options.cutoff.max(1e-28),
+            };
+            let rank_needed = keep_count(&s, total, &no_cap);
+            if rank_needed <= self.options.max_bond {
+                let keep = rank_needed;
+                let kept: f64 = s[..keep].iter().map(|x| x * x).sum();
+                if total > 0.0 {
+                    self.truncation_error += ((total - kept) / total).max(0.0);
+                }
+                let u_k = u.as_ref().subcols(0, keep);
+                let mut right_data = Vec::with_capacity(keep * 2 * right);
+                for r in 0..keep {
+                    let sr = C64::new(s[r], 0.0);
+                    for c in 0..v.nrows() {
+                        right_data.push(sr * v[(c, r)].conj());
+                    }
+                }
+                self.tensors[i] = Tensor::from_matrix(u_k, left, keep);
+                self.tensors[j] = Tensor {
+                    left: keep,
+                    right,
+                    data: right_data,
+                };
+                if *canon_center == Some(i) {
+                    *canon_center = Some(j);
+                } else {
+                    *canon_center = None;
+                }
+                return;
             }
-            let u_k = u.as_ref().subcols(0, keep);
-            let right_mat = Mat::<C64>::from_fn(keep, v.nrows(), |r, c| {
-                C64::new(s[r], 0.0) * v[(c, r)].conj()
-            });
-            self.tensors[i] = Tensor::from_matrix(u_k, left, keep);
-            self.tensors[j] = Tensor::from_matrix(right_mat.as_ref(), keep, right);
-            return;
+            *saturated = true;
         }
-        // True bond truncation needed: use exact `O(n χ³)` periodic environment
+        // True bond truncation needed: use exact periodic environment
         // metrics `(L̄, R̄)` so truncation is optimal in the ring Hilbert norm.
-        self.apply_bond_metric_weighted(i, m);
+        self.apply_bond_metric_weighted(i, m, canon_center);
     }
 
-    /// Exact `O(n χ³)` metric-weighted 2-qubit bond update on `(i, (i + 1) % n)`
+    /// Exact metric-weighted 2-qubit bond update on `(i, (i + 1) % n)`
     /// with **zero** metric inversion (exact to machine precision even when the
     /// ring environment metric `R̄` is singular or ill-conditioned).
     ///
-    /// 1. Left-canonicalises the complement `(j + 1) .. (i - 1) mod n` into
-    ///    site `i`, making the left partial-trace metric identically `L̄ = I`.
+    /// 1. Left-canonicalises into site `i` (moving incrementally from
+    ///    `canon_center` when known, costing only O(1) QR steps in a cyclic
+    ///    sweep), making the left partial-trace metric identically `L̄ = I`.
     /// 2. Computes the exact right partial-trace metric `R̄ = R_sqrt† R_sqrt`
     ///    in `O(n χ³)` (`batch = 1` transfer around the complement).
     /// 3. Takes the thin SVD of `M = Θ (I_2 ⊗ R_sqrt^T) = U S V†` and sets
@@ -255,14 +294,22 @@ impl PeriodicMps {
     /// By Eckart–Young, `‖(Θ - U_k U_k† Θ)(I_2 ⊗ R_sqrt^T)‖_F^2 = Σ_{j > k} s_j^2`
     /// is the exact global optimum in the full periodic ring norm without ever
     /// forming `R̄^{-1/2}`!
-    fn apply_bond_metric_weighted(&mut self, i: usize, m: &[[C64; 4]; 4]) {
+    fn apply_bond_metric_weighted(
+        &mut self,
+        i: usize,
+        m: &[[C64; 4]; 4],
+        canon_center: &mut Option<usize>,
+    ) {
         let n = self.n_qubits();
         let j = (i + 1) % n;
 
         // Left-canonicalise complement `(j + 1) .. (i - 1) mod n` into site `i`
         // so every complement tensor is strictly left-orthonormal (`L̄ == I`).
         if n > 2 {
-            let mut cur = (j + 1) % n;
+            let mut cur = match *canon_center {
+                Some(c) => c,
+                None => (j + 1) % n,
+            };
             while cur != i {
                 let next = (cur + 1) % n;
                 self.qr_move_right_bond(cur, next);
@@ -288,13 +335,15 @@ impl PeriodicMps {
             }
         }
         let mid_mat = MatRef::from_row_major_slice(&gated_flat, l_full * 4, r_full);
-        let prod_r = matmul(mid_mat, r_sqrt.transpose());
-        let mut m_flat = Vec::with_capacity(l_full * 4 * r_full);
-        for r in 0..l_full * 4 {
-            for c in 0..r_full {
-                m_flat.push(prod_r[(r, c)]);
-            }
-        }
+        let mut m_flat = vec![ZERO; l_full * 4 * r_full];
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut m_flat, l_full * 4, r_full),
+            Accum::Replace,
+            mid_mat,
+            r_sqrt.transpose(),
+            ONE,
+            Par::Seq,
+        );
         let m_mat = MatRef::from_row_major_slice(&m_flat, l_full * 2, 2 * r_full);
 
         let (u, s, _v) = thin_svd(m_mat);
@@ -306,9 +355,22 @@ impl PeriodicMps {
         }
 
         let u_k = u.as_ref().subcols(0, keep);
-        let b_final = matmul(u_k.adjoint(), gated.as_ref());
+        let mut b_data = vec![ZERO; keep * 2 * r_full];
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut b_data, keep, 2 * r_full),
+            Accum::Replace,
+            u_k.adjoint(),
+            gated.as_ref(),
+            ONE,
+            Par::Seq,
+        );
         self.tensors[i] = Tensor::from_matrix(u_k, l_full, keep);
-        self.tensors[j] = Tensor::from_matrix(b_final.as_ref(), keep, r_full);
+        self.tensors[j] = Tensor {
+            left: keep,
+            right: r_full,
+            data: b_data,
+        };
+        *canon_center = Some(j);
     }
 }
 
@@ -326,9 +388,11 @@ fn exact_right_bond_metric(tensors: &[Tensor], q1: usize, q2: usize) -> Mat<C64>
     for a in 0..d_l {
         r_vec[a * d_l + a] = ONE;
     }
+    let mut next = Vec::new();
     let mut cur = (q1 + n - 1) % n;
     while cur != q2 {
-        r_vec = batch_transfer_left(&r_vec, 1, &tensors[cur], &tensors[cur], Local::I);
+        batch_transfer_left_into(&r_vec, 1, &tensors[cur], &tensors[cur], Local::I, &mut next);
+        std::mem::swap(&mut r_vec, &mut next);
         cur = (cur + n - 1) % n;
     }
     Mat::<C64>::from_fn(d_r, d_r, |a, b| r_vec[a * d_r + b])

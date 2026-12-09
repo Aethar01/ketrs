@@ -27,7 +27,8 @@ use crate::mps::{Absorb, MpsOptions, Tensor, keep_count};
 use crate::observable::PauliSum;
 use crate::statevector::eigen::EigenOptions;
 use crate::statevector::krylov::LinearOperator;
-use faer::{Mat, MatRef};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 
 /// Relative eigenvalue cutoff for single-bond gauge preconditioning `G_L, G_R`.
@@ -367,27 +368,32 @@ impl PeriodicMps {
         let q = envs.win_sites[pos];
         let prob = envs.one_site_problem(pos, &self.tensors, self.symmetry.as_ref(), GAUGE_TOL);
         let v0 = prob.to_solver_vec(&self.tensors[q].data);
-        let h_op = prob.ham_linear_op();
-        let n_op = prob.norm_linear_op();
-        let mut hv = vec![crate::mps::ZERO; v0.len()];
-        let mut nv = vec![crate::mps::ZERO; v0.len()];
-        h_op.apply(&v0, &mut hv);
-        n_op.apply(&v0, &mut nv);
-        let n0 = crate::statevector::krylov::dot(&v0, &nv).re;
-        let e0 = if n0 > 1e-14 {
-            crate::statevector::krylov::dot(&v0, &hv).re / n0
-        } else {
-            f64::INFINITY
-        };
-
-        let ritz = prob.solve_lowest(&v0, lanczos, null_tol, false)?;
-        h_op.apply(&ritz.vector, &mut hv);
-        n_op.apply(&ritz.vector, &mut nv);
-        let na = crate::statevector::krylov::dot(&ritz.vector, &nv).re;
-        let ea = if na > 1e-14 {
-            crate::statevector::krylov::dot(&ritz.vector, &hv).re / na
-        } else {
-            f64::INFINITY
+        let (ritz, exact_e0) = prob.solve_lowest(&v0, lanczos, null_tol, false)?;
+        let (e0, ea) = match exact_e0 {
+            Some(e0) => (e0, ritz.value),
+            None => {
+                let h_op = prob.ham_linear_op();
+                let n_op = prob.norm_linear_op();
+                let mut hv = vec![crate::mps::ZERO; v0.len()];
+                let mut nv = vec![crate::mps::ZERO; v0.len()];
+                h_op.apply(&v0, &mut hv);
+                n_op.apply(&v0, &mut nv);
+                let n0 = crate::statevector::krylov::dot(&v0, &nv).re;
+                let e0 = if n0 > 1e-14 {
+                    crate::statevector::krylov::dot(&v0, &hv).re / n0
+                } else {
+                    f64::INFINITY
+                };
+                h_op.apply(&ritz.vector, &mut hv);
+                n_op.apply(&ritz.vector, &mut nv);
+                let na = crate::statevector::krylov::dot(&ritz.vector, &nv).re;
+                let ea = if na > 1e-14 {
+                    crate::statevector::krylov::dot(&ritz.vector, &hv).re / na
+                } else {
+                    f64::INFINITY
+                };
+                (e0, ea)
+            }
         };
         let out_e = if ea.is_finite() && (!e0.is_finite() || ea <= e0 + 1e-9 * (e0.abs() + 1.0)) {
             let gauge_vec = prob.unpack_gauge(&ritz.vector);
@@ -426,7 +432,7 @@ impl PeriodicMps {
         let theta_cur = two_site_dense(&self.tensors[q1], &self.tensors[q2]);
         let v0 = prob.to_solver_vec(&theta_cur);
 
-        let ritz = prob.solve_lowest(&v0, lanczos, null_tol, true)?;
+        let (ritz, _) = prob.solve_lowest(&v0, lanczos, null_tol, true)?;
         let theta_tilde_vec = prob.unpack_gauge(&ritz.vector);
         let theta_tilde =
             MatRef::from_row_major_slice(&theta_tilde_vec, prob.l_eff * 2, 2 * prob.r_eff);
@@ -1035,12 +1041,21 @@ fn dmrg_windows(hamiltonian: &PauliSum, n: usize) -> Vec<(Vec<usize>, Vec<usize>
 
 /// Dense two-site tensor `theta[(l, p, q), r]` from `a` and `b`.
 pub(super) fn two_site_dense(a: &Tensor, b: &Tensor) -> Vec<C64> {
-    let theta = matmul(a.as_left_matrix(), b.as_right_matrix());
-    let mut out = Vec::with_capacity(theta.nrows() * theta.ncols());
-    for r in 0..theta.nrows() {
-        for c in 0..theta.ncols() {
-            out.push(theta[(r, c)]);
-        }
-    }
+    let (rows, cols) = (a.left * 2, 2 * b.right);
+    let mut out = vec![crate::mps::ZERO; rows * cols];
+    let flops = rows * a.right * cols;
+    let par_mode = if flops >= 1 << 26 {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    };
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut out, rows, cols),
+        Accum::Replace,
+        a.as_left_matrix(),
+        b.as_right_matrix(),
+        crate::mps::ONE,
+        par_mode,
+    );
     out
 }
