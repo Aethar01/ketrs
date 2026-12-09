@@ -22,7 +22,7 @@ use crate::gpu::{Buffer, GpuContext, Memory};
 use crate::mps::gpu::{
     ApplyScratch, COMPLEX, DeviceOp, Gemm, LANCZOS_BYTES, MIN_SPLIT_K, Mix, Operand, Scratch,
     TARGET_GROUPS, TILE, Table, apply_on_device, bytes_of, compute_barrier, ensure, evolve, gemm,
-    lowest_within, mix,
+    lowest_within, mix, usage,
 };
 use crate::statevector::eigen::{EigenOptions, Ritz};
 use crate::statevector::krylov::LinearOperator;
@@ -59,9 +59,32 @@ pub(super) struct GpuPeriodicScratch {
     /// Reusable host-visible staging buffer for packing operator tables/stacks.
     op_staging: Option<Buffer>,
     /// Persistent packed device buffer for `H̃`.
-    ham_data: Option<Buffer>,
+    ham_data: Option<Arc<Buffer>>,
     /// Persistent packed device buffer for `Ñ`.
-    norm_data: Option<Buffer>,
+    norm_data: Option<Arc<Buffer>>,
+}
+
+/// Reuse `slot`'s cached device buffer if no live [`GpuLocalOp`] holds it and
+/// it is large enough; otherwise allocate a fresh `Arc<Buffer>` so existing
+/// live operators never have their backing VRAM freed or overwritten.
+fn acquire_slot_buffer(
+    ctx: &Arc<GpuContext>,
+    slot: &mut Option<Arc<Buffer>>,
+    bytes: u64,
+) -> Result<Arc<Buffer>, Error> {
+    if let Some(buf) = slot.as_ref()
+        && Arc::strong_count(buf) == 1
+    {
+        if buf.size >= bytes {
+            return Ok(Arc::clone(buf));
+        }
+        *slot = None;
+    }
+    // Some headroom, matching `ensure`, as bonds grow during a sweep.
+    let size = (bytes + bytes / 4).max(4096);
+    let fresh = Arc::new(Buffer::new(ctx, size, usage(), Memory::Device)?);
+    *slot = Some(Arc::clone(&fresh));
+    Ok(fresh)
 }
 
 /// CPU-side specification of one 3-stage stacked operator term to pack onto GPU.
@@ -97,7 +120,9 @@ pub(super) struct GpuLocalOp {
     ctx: Arc<GpuContext>,
     recurrence: Arc<Mutex<Scratch>>,
     scratch: Arc<Mutex<GpuPeriodicScratch>>,
-    slot: OpSlot,
+    /// Backing device buffer keeping the packed `L` / `R^T` / `Mix` tables
+    /// alive for the full lifetime of this operator without aliasing.
+    data: Arc<Buffer>,
     l: usize,
     r: usize,
     phys: usize,
@@ -105,8 +130,8 @@ pub(super) struct GpuLocalOp {
     max_n_l: usize,
     max_n_r: usize,
     flops: usize,
-    /// Packed bytes waiting to be copied into `ham_data`/`norm_data` on the
-    /// first submission (fusing upload with the first matvec or Krylov batch).
+    /// Packed bytes waiting to be copied into `data` on the first submission
+    /// (fusing upload with the first matvec or Krylov batch).
     pending_upload: Mutex<Option<Vec<u8>>>,
     error: Mutex<Option<Error>>,
 }
@@ -189,16 +214,17 @@ impl GpuLocalOp {
         }
 
         let total_bytes = packed.len() as u64;
-        let (recurrence, base) = {
+        let (recurrence, data) = {
             let mut guard = scratch.lock().expect("GPU periodic scratch lock");
             let rec = guard.recurrence.clone();
             let slot_buf = match slot {
                 OpSlot::Ham => &mut guard.ham_data,
                 OpSlot::Norm => &mut guard.norm_data,
             };
-            let base = ensure(ctx, slot_buf, total_bytes, Memory::Device)?.device_address();
-            (rec, base)
+            let data = acquire_slot_buffer(ctx, slot_buf, total_bytes)?;
+            (rec, data)
         };
+        let base = data.device_address();
 
         let terms = meta
             .into_iter()
@@ -218,7 +244,7 @@ impl GpuLocalOp {
             ctx: ctx.clone(),
             recurrence,
             scratch: scratch.clone(),
-            slot,
+            data,
             l,
             r,
             phys,
@@ -278,24 +304,6 @@ impl DeviceOp for GpuLocalOp {
 
     fn prepare(&self, s: &mut Scratch) -> Result<ApplyScratch, Error> {
         let ctx = &self.ctx;
-        let preamble = {
-            let mut pending = self.pending_upload.lock().expect("GPU periodic upload lock");
-            if let Some(packed) = pending.take() {
-                let bytes = packed.len() as u64;
-                let mut guard = self.scratch.lock().expect("GPU periodic scratch lock");
-                let staging = ensure(ctx, &mut guard.op_staging, bytes, Memory::Upload)?;
-                staging.write(&packed);
-                let staging_buf = staging.buffer;
-                let device_buf = match self.slot {
-                    OpSlot::Ham => guard.ham_data.as_ref().expect("ham_data allocated").buffer,
-                    OpSlot::Norm => guard.norm_data.as_ref().expect("norm_data allocated").buffer,
-                };
-                Some((staging_buf, device_buf, bytes))
-            } else {
-                None
-            }
-        };
-
         let (l, r, phys) = (self.l, self.r, self.phys);
         let pr = phys * r;
         let bytes = self.len() as u64 * COMPLEX;
@@ -309,10 +317,23 @@ impl DeviceOp for GpuLocalOp {
             .max(1);
         let parts_bytes = bytes * max_splits as u64;
 
+        let mut pending = self.pending_upload.lock().expect("GPU periodic upload lock");
+        let preamble = if let Some(packed) = pending.as_ref() {
+            let upload_bytes = packed.len() as u64;
+            let mut guard = self.scratch.lock().expect("GPU periodic scratch lock");
+            let staging = ensure(ctx, &mut guard.op_staging, upload_bytes, Memory::Upload)?;
+            staging.write(packed);
+            Some((staging.buffer, self.data.buffer, upload_bytes))
+        } else {
+            None
+        };
+
         let y = ensure(ctx, &mut s.y, y_bytes, Memory::Device)?.device_address();
         let z_buffer = ensure(ctx, &mut s.z, z_bytes, Memory::Device)?;
         let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
         let parts = ensure(ctx, &mut s.parts, parts_bytes, Memory::Device)?.device_address();
+        *pending = None;
+
         Ok(ApplyScratch {
             y,
             z,
@@ -658,5 +679,136 @@ mod tests {
             got_r.value,
             want_r.value
         );
+    }
+
+    #[test]
+    fn concurrent_same_slot_ops_do_not_alias_and_reclaim_on_drop() {
+        let Some(ctx) = gpu() else { return };
+        let scratch = Arc::new(Mutex::new(GpuPeriodicScratch::default()));
+        let (l, r, phys) = (8usize, 6usize, 2usize);
+        let len = l * phys * r;
+        let mut seed = 777u64;
+
+        let l_small = rand_hermitian(l, &mut seed);
+        let r_small = rand_hermitian(r, &mut seed);
+        let rows_small: Vec<Vec<(usize, usize, C64)>> = (0..phys)
+            .map(|p| vec![(0, p, C64::new(1.0 + 0.5 * p as f64, 0.0))])
+            .collect();
+
+        // Make `op2` significantly larger than `op1` so a naive shared slot
+        // would reallocate and destroy `op1`'s backing buffer.
+        let n_big = 20;
+        let mut l_big = Vec::new();
+        let mut r_big = Vec::new();
+        for _ in 0..n_big {
+            l_big.extend_from_slice(&rand_hermitian(l, &mut seed));
+            r_big.extend_from_slice(&rand_hermitian(r, &mut seed));
+        }
+        let mut rows_big = vec![Vec::new(); n_big * phys];
+        for m in 0..n_big {
+            for p in 0..phys {
+                rows_big[m * phys + p].push((m, p, C64::new(0.25, 0.0)));
+            }
+        }
+
+        let spec_small = [GpuTermSpec {
+            n_l: 1,
+            l_stack: Cow::Borrowed(&l_small),
+            n_r: 1,
+            r_stack: Cow::Borrowed(&r_small),
+            rows: rows_small.clone(),
+        }];
+        let spec_big = [GpuTermSpec {
+            n_l: n_big,
+            l_stack: Cow::Borrowed(&l_big),
+            n_r: n_big,
+            r_stack: Cow::Borrowed(&r_big),
+            rows: rows_big.clone(),
+        }];
+
+        // Create two live operators in the SAME slot before applying either.
+        let op1 = GpuLocalOp::new(&ctx, &scratch, OpSlot::Ham, l, r, phys, &spec_small)
+            .unwrap()
+            .unwrap();
+        let op2 = GpuLocalOp::new(&ctx, &scratch, OpSlot::Ham, l, r, phys, &spec_big)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&op1.data, &op2.data),
+            "concurrent same-slot ops must not alias backing VRAM"
+        );
+
+        let cpu1 = CpuRefOp {
+            l,
+            r,
+            phys,
+            terms: vec![CpuRefTerm {
+                n_l: 1,
+                l_stack: l_small.clone(),
+                n_r: 1,
+                r_stack: r_small.clone(),
+                rows: rows_small,
+            }],
+        };
+        let cpu2 = CpuRefOp {
+            l,
+            r,
+            phys,
+            terms: vec![CpuRefTerm {
+                n_l: n_big,
+                l_stack: l_big,
+                n_r: n_big,
+                r_stack: r_big,
+                rows: rows_big,
+            }],
+        };
+
+        let x: Vec<C64> = (0..len)
+            .map(|k| C64::new(((k * 7) % 13) as f64 - 6.0, ((k * 11) % 17) as f64 - 8.0))
+            .collect();
+
+        // Apply op2 first, then op1: both must match their own CPU reference.
+        let (mut want2, mut got2) = (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
+        cpu2.apply(&x, &mut want2);
+        assert!(op2.try_apply(&x, &mut got2));
+        let diff2 = want2
+            .iter()
+            .zip(&got2)
+            .map(|(a, b)| (a - b).norm())
+            .fold(0.0, f64::max);
+        assert!(diff2 < 1e-11, "op2 diff {diff2}");
+
+        let (mut want1, mut got1) = (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
+        cpu1.apply(&x, &mut want1);
+        assert!(op1.try_apply(&x, &mut got1));
+        let diff1 = want1
+            .iter()
+            .zip(&got1)
+            .map(|(a, b)| (a - b).norm())
+            .fold(0.0, f64::max);
+        assert!(diff1 < 1e-11, "op1 diff {diff1}");
+
+        // Once both are dropped, the cached slot buffer (strong_count == 1)
+        // is reused without reallocating.
+        let op2_ptr = Arc::as_ptr(&op2.data);
+        drop(op1);
+        drop(op2);
+
+        let op3 = GpuLocalOp::new(&ctx, &scratch, OpSlot::Ham, l, r, phys, &spec_small)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Arc::as_ptr(&op3.data),
+            op2_ptr,
+            "unshared slot buffer should be reused once prior op is dropped"
+        );
+        let mut got3 = vec![C64::new(0.0, 0.0); len];
+        assert!(op3.try_apply(&x, &mut got3));
+        let diff3 = want1
+            .iter()
+            .zip(&got3)
+            .map(|(a, b)| (a - b).norm())
+            .fold(0.0, f64::max);
+        assert!(diff3 < 1e-11, "op3 diff {diff3}");
     }
 }
