@@ -1,12 +1,16 @@
 //! Python bindings for GPU statevectors.
 
-use super::{Observable, PyCircuit, PyStatevector, State, clbit_counts, rng_from_seed, to_py_err};
+use super::{
+    Observable, PyCircuit, PyStatevector, State, clbit_counts, is_writeable, rng_from_seed,
+    to_py_err,
+};
 use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rand::rngs::StdRng;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 /// One GPU context per process, created on first use.
@@ -82,7 +86,7 @@ impl PyGpuStatevector {
         seed: Option<u64>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
-        let ctx = context()?;
+        let ctx = py.detach(context)?;
         let precision = precision(&ctx, dtype)?;
         let circ: &Circuit = &circuit.inner;
         let inner = py
@@ -108,11 +112,18 @@ impl PyGpuStatevector {
         seed: Option<u64>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
-        let amps = amplitudes.as_slice()?;
+        let amps: Cow<'_, [C64]> = {
+            let slice = amplitudes.as_slice()?;
+            if is_writeable(&amplitudes) {
+                Cow::Owned(slice.to_vec())
+            } else {
+                Cow::Borrowed(slice)
+            }
+        };
         let ctx = py.detach(context)?;
         let precision = precision(&ctx, dtype)?;
         let inner = py
-            .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, amps, precision))
+            .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, precision))
             .map_err(to_py_err)?;
         Ok(PyGpuStatevector {
             inner,

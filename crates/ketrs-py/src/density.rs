@@ -1,12 +1,13 @@
 //! Python bindings for density matrices and noise.
 
-use super::{Observable, PyCircuit, PyStatevector, State, rng_from_seed, to_py_err};
+use super::{Observable, PyCircuit, PyStatevector, State, is_writeable, rng_from_seed, to_py_err};
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rand::rngs::StdRng;
+use std::borrow::Cow;
 
 /// A quantum channel given by Kraus operators, applied to chosen qubits of
 /// a `DensityMatrix` (or after gates, through a `NoiseModel`).
@@ -210,15 +211,20 @@ impl PyDensityMatrix {
             ));
         }
         let n_qubits = dim.trailing_zeros() as usize;
-        let inner = if matrix.is_c_contiguous()
+        let rho: Cow<'_, [C64]> = if matrix.is_c_contiguous()
             && let Ok(slice) = matrix.as_slice()
         {
-            py.detach(|| DensityMatrix::from_matrix(n_qubits, slice))
+            if is_writeable(&matrix) {
+                Cow::Owned(slice.to_vec())
+            } else {
+                Cow::Borrowed(slice)
+            }
         } else {
-            let rho: Vec<C64> = matrix.as_array().iter().copied().collect();
-            py.detach(|| DensityMatrix::from_matrix(n_qubits, &rho))
-        }
-        .map_err(to_py_err)?;
+            Cow::Owned(matrix.as_array().iter().copied().collect())
+        };
+        let inner = py
+            .detach(|| DensityMatrix::from_matrix(n_qubits, &rho))
+            .map_err(to_py_err)?;
         Ok(PyDensityMatrix {
             inner,
             rng: rng_from_seed(seed),

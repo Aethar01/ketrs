@@ -1,7 +1,7 @@
 //! Python bindings for continuous-variable (qumode) circuits, Gaussian states,
 //! and hafnian / torontonian kernels.
 
-use super::{PyParameter, rng_from_seed, to_py_err};
+use super::{PyParameter, is_writeable, rng_from_seed, to_py_err};
 use ketrs::Complex64 as C64;
 use ketrs::cv::{
     Arg, BosonSampleOptions, BosonSampler, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel,
@@ -159,7 +159,12 @@ impl Matrix2C<'_> {
                 if arr.is_c_contiguous()
                     && let Ok(slice) = arr.as_slice()
                 {
-                    return Ok((Cow::Borrowed(slice), shape[0]));
+                    let cow = if is_writeable(arr) {
+                        Cow::Owned(slice.to_vec())
+                    } else {
+                        Cow::Borrowed(slice)
+                    };
+                    return Ok((cow, shape[0]));
                 }
                 let a = arr.as_array();
                 let mut out = Vec::with_capacity(shape[0] * shape[1]);
@@ -221,10 +226,19 @@ enum Vec1C<'py> {
 impl Vec1C<'_> {
     fn as_slice(&self) -> Cow<'_, [C64]> {
         match self {
-            Vec1C::Complex(a) => match a.as_slice() {
-                Ok(s) => Cow::Borrowed(s),
-                Err(_) => Cow::Owned(a.as_array().to_vec()),
-            },
+            Vec1C::Complex(a) => {
+                if a.is_c_contiguous()
+                    && let Ok(s) = a.as_slice()
+                {
+                    if is_writeable(a) {
+                        Cow::Owned(s.to_vec())
+                    } else {
+                        Cow::Borrowed(s)
+                    }
+                } else {
+                    Cow::Owned(a.as_array().to_vec())
+                }
+            }
             Vec1C::Real(a) => {
                 let v = if let Ok(s) = a.as_slice() {
                     s.iter().map(|&x| C64::new(x, 0.0)).collect()
@@ -263,7 +277,12 @@ impl Matrix2F<'_> {
                 if arr.is_c_contiguous()
                     && let Ok(slice) = arr.as_slice()
                 {
-                    return Ok((Cow::Borrowed(slice), shape[0]));
+                    let cow = if is_writeable(arr) {
+                        Cow::Owned(slice.to_vec())
+                    } else {
+                        Cow::Borrowed(slice)
+                    };
+                    return Ok((cow, shape[0]));
                 }
                 let a = arr.as_array();
                 let mut out = Vec::with_capacity(shape[0] * shape[1]);

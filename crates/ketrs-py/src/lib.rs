@@ -97,7 +97,7 @@ use ketrs::{
     PauliSum, RealStatevector, RealStatevector32, Scalar, SparseOperator, Statevector,
     Statevector32,
 };
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -109,6 +109,23 @@ use std::sync::Arc;
 
 fn to_py_err(e: Error) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+/// Returns whether a NumPy array has the `NPY_ARRAY_WRITEABLE` flag set.
+///
+/// Only arrays without this flag may be borrowed across `py.detach`; writable
+/// arrays must be copied while holding the GIL to avoid concurrent mutation
+/// from another Python thread.
+pub(crate) fn is_writeable<T: numpy::Element, D: numpy::ndarray::Dimension>(
+    arr: &numpy::PyReadonlyArray<'_, T, D>,
+) -> bool {
+    // SAFETY: `arr` holds a valid, GIL-bound `PyArrayObject` pointer; reading
+    // its `flags` field matches `numpy::PyUntypedArrayMethods::is_c_contiguous`.
+    unsafe {
+        (*numpy::npyffi::_PyArray_GET_ITEM_DATA(arr.as_array_ptr().cast_const())).flags
+            & numpy::npyffi::NPY_ARRAY_WRITEABLE
+            != 0
+    }
 }
 
 /// A circuit parameter, or a linear form `scale·θ + offset` of one, as made
@@ -1282,7 +1299,8 @@ impl PyStatevector {
         macro_rules! build_state {
             ($arr:expr, $state_ty:ty, $variant:ident) => {{
                 let vec = match $arr.as_slice() {
-                    Ok(s) => py.detach(|| s.to_vec()),
+                    Ok(s) if !is_writeable(&$arr) => py.detach(|| s.to_vec()),
+                    Ok(s) => s.to_vec(),
                     Err(_) => $arr.as_array().to_vec(),
                 };
                 State::$variant(
