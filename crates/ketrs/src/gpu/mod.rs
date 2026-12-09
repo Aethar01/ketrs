@@ -38,6 +38,7 @@ use context::{Kernel, MAX_CHUNKS, Push};
 use num_complex::Complex64 as C64;
 use rand::Rng;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -745,21 +746,17 @@ impl GpuStatevector {
                 circuit.n_parameters()
             )));
         }
-        let mut ops: Vec<GpuOp> = GpuOp::plan(&fuse(circuit, self.precision));
+        let relabeled = relabel_swaps(circuit);
+        let mut ops: Vec<GpuOp> = GpuOp::plan(&fuse(&relabeled, self.precision));
         if circuit.global_phase() != 0.0 {
-            let phase = C64::cis(circuit.global_phase());
-            ops.push(GpuOp::Phase {
-                z: 0,
-                plus: phase,
-                minus: phase,
-            });
+            fold_global_phase(&mut ops, circuit.global_phase());
         }
         self.run_ops(&ops)
     }
 
     /// Plan and run `ops`.
     fn run_ops(&mut self, ops: &[GpuOp]) -> Result<(), Error> {
-        let plan = Plan::new(ops, self.n_qubits, self.ctx.tile_bits());
+        let plan = Plan::new(ops, self.n_qubits, self.ctx.tile_bits(), self.precision);
         if plan.dispatches.is_empty() {
             return Ok(());
         }
@@ -910,6 +907,92 @@ impl Drop for GpuStatevector {
     }
 }
 
+/// `circuit` with each swap made by relabelling the qubits of everything
+/// after it, followed by the swaps that put the qubits back: at most one
+/// per qubit, never more than the circuit had, and they join tiles of other
+/// gates wherever they fit. The global phase is left out.
+fn relabel_swaps(circuit: &Circuit) -> Cow<'_, Circuit> {
+    if !circuit
+        .ops()
+        .iter()
+        .any(|op| matches!(op, Operation::Swap(..)))
+    {
+        return Cow::Borrowed(circuit);
+    }
+    let n = circuit.n_qubits();
+    let mut at: Vec<usize> = (0..n).collect();
+    let mut holder = at.clone();
+    let mut out = Circuit::new(n);
+    let push = |out: &mut Circuit, op: Operation| {
+        out.push(op).expect("a permutation of valid qubits");
+    };
+    for op in circuit.ops() {
+        match *op {
+            Operation::Swap(a, b) => {
+                at.swap(a, b);
+                (holder[at[a]], holder[at[b]]) = (a, b);
+            }
+            _ => push(&mut out, op.remapped(&at)),
+        }
+    }
+    for p in 0..n {
+        let q = holder[p];
+        if q != p {
+            let from = at[p];
+            push(&mut out, Operation::Swap(p, from));
+            (at[q], holder[from]) = (from, q);
+            (at[p], holder[p]) = (p, p);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Fold a circuit's global phase into an existing uncontrolled operation when
+/// doing so does not degrade a specialised real/antidiagonal/swap gate,
+/// falling back to appending a global `Phase` op (which tiles absorb for free).
+fn fold_global_phase(ops: &mut Vec<GpuOp>, angle: f64) {
+    let phase = C64::cis(angle);
+    let zero = C64::new(0.0, 0.0);
+    // Prefer an existing general complex or diagonal uncontrolled Pair, or a Phase.
+    for op in ops.iter_mut() {
+        match op {
+            GpuOp::Pair { control: 0, m, .. } => {
+                let is_diag = m[1] == zero && m[2] == zero;
+                let is_anti = m[0] == zero && m[3] == zero;
+                let is_real = m.iter().all(|z| z.im == 0.0);
+                if is_diag || (!is_anti && !is_real) {
+                    for e in m.iter_mut() {
+                        *e *= phase;
+                    }
+                    return;
+                }
+            }
+            GpuOp::Phase { plus, minus, .. } => {
+                *plus *= phase;
+                *minus *= phase;
+                return;
+            }
+            _ => {}
+        }
+    }
+    // Otherwise fold into a general (non-SWAP) Quad if one exists.
+    for op in ops.iter_mut() {
+        if let GpuOp::Quad { m, .. } = op
+            && *m != SWAP
+        {
+            for e in m.iter_mut() {
+                *e *= phase;
+            }
+            return;
+        }
+    }
+    ops.push(GpuOp::Phase {
+        z: 0,
+        plus: phase,
+        minus: phase,
+    });
+}
+
 /// `circuit` with gates merged as suits the GPU at `precision`. Consumer GPUs
 /// run doubles at a small fraction of their float speed, so in double
 /// precision tiles are limited by arithmetic: only runs of one-qubit gates
@@ -956,20 +1039,84 @@ enum GpuOp {
 }
 
 impl GpuOp {
-    /// Every operation of `circuit` as GPU operations.
+    /// Every operation of `circuit` as GPU operations. Diagonal 2-qubit
+    /// unitaries are decomposed into diagonal `Pair` ops so they have zero
+    /// active qubits and merge with adjacent diagonal gates inside tiles.
     fn plan(circuit: &Circuit) -> Vec<GpuOp> {
         let mut out = Vec::with_capacity(circuit.ops().len());
+        let mut push_op = |op: GpuOp| {
+            if let GpuOp::Quad { q0, q1, m } = &op
+                && Self::is_diagonal_quad(m)
+            {
+                let (zero, one) = (C64::new(0.0, 0.0), C64::new(1.0, 0.0));
+                let (d00, d01, d10, d11) = (m[0], m[5], m[10], m[15]);
+                if d00 != one || d01 != one {
+                    out.push(GpuOp::Pair {
+                        target: *q0,
+                        control: 0,
+                        m: [d00, zero, zero, d01],
+                    });
+                }
+                let r10 = d10 / d00;
+                if r10 != one {
+                    out.push(GpuOp::Pair {
+                        target: *q1,
+                        control: 0,
+                        m: [one, zero, zero, r10],
+                    });
+                }
+                let r11 = (d11 * d00) / (d01 * d10);
+                if r11 != one {
+                    out.push(GpuOp::Pair {
+                        target: *q1,
+                        control: 1 << q0,
+                        m: [one, zero, zero, r11],
+                    });
+                }
+                return;
+            }
+            out.push(op);
+        };
         for op in circuit.ops() {
             match op {
-                Operation::ControlledSwap { controls, a, b } => out.extend(
-                    Operation::controlled_swap_parts(controls, *a, *b)
-                        .iter()
-                        .map(GpuOp::new),
-                ),
-                _ => out.push(GpuOp::new(op)),
+                Operation::ControlledSwap { controls, a, b } => {
+                    for part in Operation::controlled_swap_parts(controls, *a, *b) {
+                        push_op(GpuOp::new(&part));
+                    }
+                }
+                _ => push_op(GpuOp::new(op)),
             }
         }
         out
+    }
+
+    fn is_diagonal_pair(m: &[C64; 4]) -> bool {
+        let zero = C64::new(0.0, 0.0);
+        m[1] == zero && m[2] == zero && m[0].norm_sqr() > 1e-12
+    }
+
+    fn is_diagonal_quad(m: &[C64; 16]) -> bool {
+        let zero = C64::new(0.0, 0.0);
+        for r in 0..4 {
+            for c in 0..4 {
+                if r != c && m[4 * r + c] != zero {
+                    return false;
+                }
+            }
+        }
+        m[0].norm_sqr() > 0.5
+            && m[5].norm_sqr() > 0.5
+            && m[10].norm_sqr() > 0.5
+            && m[15].norm_sqr() > 0.5
+    }
+
+    /// Whether this operation acts diagonally in the computational basis.
+    fn is_diagonal(&self) -> bool {
+        match self {
+            GpuOp::Pair { m, .. } => Self::is_diagonal_pair(m),
+            GpuOp::Phase { .. } => true,
+            GpuOp::Quad { .. } | GpuOp::Pauli { .. } => false,
+        }
     }
 
     fn new(op: &Operation) -> GpuOp {
@@ -1028,35 +1175,21 @@ impl GpuOp {
         }
     }
 
-    /// The same operation with every qubit `q` moved to `map(q)`.
-    fn remap(&self, map: impl Fn(u32) -> u32) -> GpuOp {
-        let mask = |m: u32| {
-            (0..32)
-                .filter(|q| m >> q & 1 == 1)
-                .fold(0, |acc, q| acc | 1 << map(q))
-        };
-        match self.clone() {
-            GpuOp::Pair { target, control, m } => GpuOp::Pair {
-                target: map(target),
-                control: mask(control),
-                m,
-            },
-            GpuOp::Quad { q0, q1, m } => GpuOp::Quad {
-                q0: map(q0),
-                q1: map(q1),
-                m,
-            },
-            GpuOp::Pauli { x, z, cos, factor } => GpuOp::Pauli {
-                x: mask(x),
-                z: mask(z),
-                cos,
-                factor,
-            },
-            GpuOp::Phase { z, plus, minus } => GpuOp::Phase {
-                z: mask(z),
-                plus,
-                minus,
-            },
+    /// Qubits on which the operation does not commute with `Z`; a tile must
+    /// include every one of these, while controls and diagonal qubits may live
+    /// outside the tile.
+    fn active_bits(&self) -> u32 {
+        match self {
+            GpuOp::Pair { target, m, .. } => {
+                if Self::is_diagonal_pair(m) {
+                    0
+                } else {
+                    1 << target
+                }
+            }
+            GpuOp::Quad { q0, q1, .. } => (1 << q0) | (1 << q1),
+            GpuOp::Pauli { x, .. } => *x,
+            GpuOp::Phase { .. } => 0,
         }
     }
 
@@ -1108,53 +1241,158 @@ impl GpuOp {
         }
     }
 
-    /// Append to a tile kernel's gate list (see `shaders/tile.comp`), in
-    /// the cheapest form the gate's matrix allows.
-    fn tile_entry(&self, params: &mut Vec<f64>) {
+    /// Append a non-diagonal operation to a tile kernel's gate list (see
+    /// `shaders/tile.comp`), mapping tile qubits in `inside` to their tile
+    /// ranks and carrying outside control/Z masks explicitly.
+    fn non_diagonal_tile_entry(&self, inside: u32, params: &mut Vec<f64>) {
         let zero = C64::new(0.0, 0.0);
         let one = C64::new(1.0, 0.0);
+        let rank = |q: u32| (inside & ((1u32 << q) - 1)).count_ones();
+        let remap_mask = |m: u32| -> u32 {
+            let mut rem = m & inside;
+            let mut out = 0u32;
+            while rem != 0 {
+                let q = rem.trailing_zeros();
+                out |= 1u32 << rank(q);
+                rem &= rem - 1;
+            }
+            out
+        };
         match self {
             &GpuOp::Pair { target, control, m } => {
+                let target_in = rank(target);
+                let ctrl_in = remap_mask(control);
+                let ctrl_out = control & !inside;
                 let [m00, m01, m10, m11] = m;
-                if m01 == zero && m10 == zero {
-                    // With m00 = 1, only the amplitudes with the target set
-                    // change: treat the target as one more control.
-                    let control = if m00 == one {
-                        control | 1 << target
-                    } else {
-                        control
-                    };
-                    params.extend([4.0, target as f64, control as f64]);
-                    push_complex(params, &[m00, m11]);
-                } else if m00 == zero && m11 == zero {
+                if m00 == zero && m11 == zero {
                     let plain = m01 == one && m10 == one;
-                    params.extend([5.0, target as f64, control as f64, plain as u8 as f64]);
+                    params.extend([
+                        5.0,
+                        target_in as f64,
+                        ctrl_in as f64,
+                        ctrl_out as f64,
+                        plain as u8 as f64,
+                    ]);
                     push_complex(params, &[m01, m10]);
                 } else if m.iter().all(|z| z.im == 0.0) {
-                    params.extend([6.0, target as f64, control as f64]);
+                    params.extend([6.0, target_in as f64, ctrl_in as f64, ctrl_out as f64]);
                     params.extend(m.map(|z| z.re));
                 } else {
-                    params.extend([0.0, target as f64, control as f64]);
+                    params.extend([0.0, target_in as f64, ctrl_in as f64, ctrl_out as f64]);
                     push_complex(params, &m);
                 }
             }
-            GpuOp::Quad { q0, q1, m } if *m == SWAP => {
-                params.extend([7.0, *q0 as f64, *q1 as f64, (*q0).min(*q1) as f64]);
-            }
             GpuOp::Quad { q0, q1, m } => {
-                params.extend([1.0, *q0 as f64, *q1 as f64, (*q0).min(*q1) as f64]);
-                push_complex(params, m);
+                let (q0_in, q1_in) = (rank(*q0), rank(*q1));
+                if *m == SWAP {
+                    params.extend([7.0, q0_in as f64, q1_in as f64, q0_in.min(q1_in) as f64]);
+                } else {
+                    params.extend([1.0, q0_in as f64, q1_in as f64, q0_in.min(q1_in) as f64]);
+                    push_complex(params, m);
+                }
             }
             GpuOp::Pauli { x, z, cos, factor } => {
-                params.extend([2.0, *x as f64, *z as f64, highest_bit(*x) as f64]);
-                params.extend([*cos, factor.re, factor.im]);
+                let x_in = remap_mask(*x);
+                let z_in = remap_mask(*z);
+                let z_out = *z & !inside;
+                params.extend([
+                    2.0,
+                    x_in as f64,
+                    z_in as f64,
+                    z_out as f64,
+                    highest_bit(x_in) as f64,
+                    *cos,
+                    factor.re,
+                    factor.im,
+                ]);
             }
-            GpuOp::Phase { z, plus, minus } => {
-                params.extend([3.0, *z as f64]);
-                push_complex(params, &[*plus, *minus]);
-            }
+            GpuOp::Phase { .. } => unreachable!("diagonal ops flushed separately"),
         }
     }
+}
+
+/// Emit a maximal contiguous run of diagonal ops inside a tile: combine phase
+/// terms with identical `(ctrl_in, ctrl_out)`, group by `ctrl_in` into opcode 4
+/// entries, and emit multi-qubit or zero-amplitude `Phase` ops as opcode 3.
+/// Returns the number of tile entries appended to `params`.
+fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut Vec<f64>) -> u32 {
+    if diags.is_empty() {
+        return 0;
+    }
+    let one = C64::new(1.0, 0.0);
+    let rank = |q: u32| (inside & ((1u32 << q) - 1)).count_ones();
+    let remap_mask = |m: u32| -> u32 {
+        let mut rem = m & inside;
+        let mut out = 0u32;
+        while rem != 0 {
+            let q = rem.trailing_zeros();
+            out |= 1u32 << rank(q);
+            rem &= rem - 1;
+        }
+        out
+    };
+
+    // Map (ctrl_in, ctrl_out) -> accumulated phase factor.
+    let mut phase_terms: BTreeMap<(u32, u32), C64> = BTreeMap::new();
+    let mut push_term = |mask: u32, factor: C64| {
+        if factor == one {
+            return;
+        }
+        let key = (remap_mask(mask), mask & !inside);
+        phase_terms
+            .entry(key)
+            .and_modify(|f| *f *= factor)
+            .or_insert(factor);
+    };
+
+    let mut entries = 0u32;
+    let mut extra_phases: Vec<(u32, u32, C64, C64)> = Vec::new();
+    for op in diags {
+        match **op {
+            GpuOp::Pair { target, control, m } => {
+                let (d0, d1) = (m[0], m[3]);
+                if d0 != one {
+                    push_term(control, d0);
+                }
+                let ratio = d1 / d0;
+                if ratio != one {
+                    push_term(control | (1 << target), ratio);
+                }
+            }
+            GpuOp::Phase { z, plus, minus } => {
+                if z == 0 {
+                    push_term(0, plus);
+                } else if z.count_ones() == 1 && plus.norm_sqr() > 1e-12 {
+                    push_term(0, plus);
+                    push_term(z, minus / plus);
+                } else {
+                    extra_phases.push((remap_mask(z), z & !inside, plus, minus));
+                }
+            }
+            _ => unreachable!("only diagonal ops in diagonal run"),
+        }
+    }
+
+    // Group phase terms by `ctrl_in` into opcode 4 batches.
+    let mut by_in: BTreeMap<u32, Vec<(u32, C64)>> = BTreeMap::new();
+    for ((ctrl_in, ctrl_out), factor) in phase_terms {
+        if (factor - one).norm_sqr() > 0.0 {
+            by_in.entry(ctrl_in).or_default().push((ctrl_out, factor));
+        }
+    }
+    for (ctrl_in, terms) in by_in {
+        params.extend([4.0, ctrl_in as f64, terms.len() as f64]);
+        for (ctrl_out, factor) in terms {
+            params.extend([ctrl_out as f64, factor.re, factor.im]);
+        }
+        entries += 1;
+    }
+    for (z_in, z_out, plus, minus) in extra_phases {
+        params.extend([3.0, z_in as f64, z_out as f64]);
+        push_complex(params, &[plus, minus]);
+        entries += 1;
+    }
+    entries
 }
 
 /// A swap as a [`GpuOp::Quad`] matrix, row-major.
@@ -1173,13 +1411,19 @@ fn highest_bit(x: u32) -> u32 {
     u32::BITS - 1 - x.leading_zeros()
 }
 
-/// The lowest qubits every tile includes, so neighbouring threads load
-/// neighbouring amplitudes. A tile of only high qubits scatters each warp's
-/// loads across the whole state: at 28 qubits in double precision (4 GiB)
-/// such passes ran about 15× slower on an RTX 4090, making whole circuits
-/// 6–10× slower. Two qubits cost little at smaller sizes on that card and on
-/// an RX 9060 XT, where more cost more passes than they save.
-const MIN_LOW_QUBITS: u32 = 2;
+/// Minimum low qubits reserved in every tile so loads/stores coalesce into
+/// full 128-byte cache lines: 3 qubits (8 × 16 B) in double precision and
+/// 4 qubits (16 × 8 B) in single precision.
+fn min_low_qubits(precision: GpuPrecision) -> u32 {
+    match precision {
+        GpuPrecision::Double => 3,
+        GpuPrecision::Single => 4,
+    }
+}
+
+/// Cap on skipped operations scanned while growing one tile, preventing
+/// `O(M^2)` scheduling when some qubits are never touched.
+const LOOKAHEAD_CAP: usize = 1024;
 
 /// The dispatches and parameters for one circuit.
 struct Plan {
@@ -1190,12 +1434,11 @@ struct Plan {
 }
 
 impl Plan {
-    /// Runs of operations that together touch at most `tile_bits` qubits
-    /// become one tile dispatch, applied in shared memory; anything else is
-    /// its own dispatch. A run takes operations out of order where that is
-    /// safe: past ones that don't fit, if it shares no qubit with any of
-    /// them. Layered circuits then need about half the passes.
-    fn new(ops: &[GpuOp], n_qubits: usize, tile_bits: u32) -> Self {
+    /// Runs of operations whose active (non-diagonal) qubits fit within
+    /// `tile_bits` become one tile dispatch, applied in shared memory; controls
+    /// and diagonal qubits may live outside the tile. Operations may move ahead
+    /// of earlier ones when every shared qubit is acted on diagonally by both.
+    fn new(ops: &[GpuOp], n_qubits: usize, tile_bits: u32, precision: GpuPrecision) -> Self {
         let amps = 1u32 << n_qubits;
         let all = if n_qubits >= 32 {
             u32::MAX
@@ -1208,33 +1451,41 @@ impl Plan {
             costs: Vec::new(),
         };
         let tiling = n_qubits as u32 >= tile_bits;
-        let low = if tiling {
-            (1u32 << MIN_LOW_QUBITS) - 1
-        } else {
-            0
-        };
+        let min_low = min_low_qubits(precision).min(tile_bits);
+        let default_low = if tiling { (1u32 << min_low) - 1 } else { 0 };
         let mut done = vec![false; ops.len()];
         let mut start = 0;
         let mut run = Vec::new();
+        let mut diag_buf: Vec<&GpuOp> = Vec::new();
         while start < ops.len() {
-            // Grow the run while its qubits still fit in one tile, until
-            // the operations passed over cover every qubit.
-            let mut inside = low;
-            let mut passed = 0u32;
+            // Reserve low qubits for coalescing unless the starting op alone
+            // needs more free slots than that leaves.
+            let first_active = ops[start].active_bits();
+            let mut inside = if tiling && (default_low | first_active).count_ones() <= tile_bits {
+                default_low
+            } else {
+                0
+            };
+            let (mut passed_active, mut passed_touched) = (0u32, 0u32);
+            let mut skipped = 0usize;
             run.clear();
             for (i, op) in ops.iter().enumerate().skip(start) {
                 if done[i] {
                     continue;
                 }
-                let bits = op.bits();
-                let union = inside | bits;
-                if tiling && bits & passed == 0 && union.count_ones() <= tile_bits {
+                let active = op.active_bits();
+                let touched = op.bits();
+                let commutes = active & passed_touched == 0 && touched & passed_active == 0;
+                let union = inside | active;
+                if tiling && commutes && union.count_ones() <= tile_bits {
                     inside = union;
                     run.push(i);
                     continue;
                 }
-                passed |= bits;
-                if !tiling || run.is_empty() || passed == all {
+                passed_active |= active;
+                passed_touched |= touched;
+                skipped += 1;
+                if !tiling || run.is_empty() || passed_active == all || skipped >= LOOKAHEAD_CAP {
                     break;
                 }
             }
@@ -1256,27 +1507,38 @@ impl Plan {
                 }
                 inside |= 1 << q;
             }
-            // A qubit's position in the tile is its rank among the tile's
-            // qubits.
-            let rank = |q: u32| (inside & ((1 << q) - 1)).count_ones();
             let offset = plan.params.len() as u32;
+            let mut n_entries = 0u32;
+            diag_buf.clear();
             for &i in &run {
-                ops[i].remap(rank).tile_entry(&mut plan.params);
+                let op = &ops[i];
+                if op.is_diagonal() {
+                    diag_buf.push(op);
+                } else {
+                    n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params);
+                    diag_buf.clear();
+                    op.non_diagonal_tile_entry(inside, &mut plan.params);
+                    n_entries += 1;
+                }
                 done[i] = true;
             }
-            plan.dispatches.push((
-                Kernel::Tile,
-                Push {
-                    a: run.len() as u32,
-                    b: inside,
-                    c: n_qubits as u32,
-                    units: amps >> tile_bits,
-                    offset,
-                    chunk_bits: 0,
-                },
-            ));
-            // One pass over memory plus the gates' shared-memory work.
-            plan.costs.push(amps as u64 * (1 + run.len() as u64 / 8));
+            n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params);
+            diag_buf.clear();
+            if n_entries > 0 {
+                plan.dispatches.push((
+                    Kernel::Tile,
+                    Push {
+                        a: n_entries,
+                        b: inside,
+                        c: n_qubits as u32,
+                        units: amps >> tile_bits,
+                        offset,
+                        chunk_bits: 0,
+                    },
+                ));
+                // One pass over memory plus the gates' shared-memory work.
+                plan.costs.push(amps as u64 * (1 + n_entries as u64 / 8));
+            }
             while start < ops.len() && done[start] {
                 start += 1;
             }
@@ -1374,4 +1636,89 @@ fn bytes_of(values: &[C64]) -> &[u8] {
 fn bytes_of_f64(values: &[f64]) -> &[u8] {
     // SAFETY: f64 has no padding.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_scheduler_pass_counts_qft_and_layered_ansatz() {
+        let n = 20;
+        let qft = crate::library::qft(n);
+        let qft_relabeled = relabel_swaps(&qft);
+        let qft_ops_f64 = GpuOp::plan(&fuse(&qft_relabeled, GpuPrecision::Double));
+        let qft_plan_f64 = Plan::new(&qft_ops_f64, n, 10, GpuPrecision::Double);
+        // With active_mask + diagonal commutation + relabel_swaps, 20-qubit QFT
+        // needs only 3 tile passes (10 + 7 + 3 qubits) instead of ~15+.
+        assert!(
+            qft_plan_f64.dispatches.len() <= 4,
+            "QFT(20) FP64 passes: {}",
+            qft_plan_f64.dispatches.len()
+        );
+
+        let qft_ops_f32 = GpuOp::plan(&fuse(&qft_relabeled, GpuPrecision::Single));
+        let qft_plan_f32 = Plan::new(&qft_ops_f32, n, 11, GpuPrecision::Single);
+        assert!(
+            qft_plan_f32.dispatches.len() <= 5,
+            "QFT(20) FP32 (tile=11) passes: {}",
+            qft_plan_f32.dispatches.len()
+        );
+
+        // Layered ansatz: 4 layers of Ry + linear CX chain.
+        let mut ansatz = Circuit::new(n);
+        for layer in 0..4 {
+            for q in 0..n {
+                ansatz.ry(0.1 * (layer * n + q) as f64, q);
+            }
+            for q in 0..n - 1 {
+                ansatz.cx(q, q + 1);
+            }
+        }
+        let ans_ops_f64 = GpuOp::plan(&fuse(&ansatz, GpuPrecision::Double));
+        let ans_plan_f64 = Plan::new(&ans_ops_f64, n, 10, GpuPrecision::Double);
+        let ans_ops_f32 = GpuOp::plan(&fuse(&ansatz, GpuPrecision::Single));
+        let ans_plan_f32 = Plan::new(&ans_ops_f32, n, 11, GpuPrecision::Single);
+        assert!(
+            ans_plan_f64.dispatches.len() <= 16,
+            "Ansatz(20, 4) FP64 passes: {}",
+            ans_plan_f64.dispatches.len()
+        );
+        assert!(
+            ans_plan_f32.dispatches.len() <= 16,
+            "Ansatz(20, 4) FP32 passes: {}",
+            ans_plan_f32.dispatches.len()
+        );
+    }
+
+    #[test]
+    fn qft_gpu_matches_cpu() {
+        let Ok(ctx) = GpuContext::new() else { return };
+        let n = 13;
+        let mut circ = Circuit::new(n);
+        for q in 0..n {
+            circ.ry(0.2 + 0.1 * q as f64, q);
+        }
+        circ.extend(&crate::library::qft(n)).unwrap();
+        let cpu = Statevector::from_circuit(&circ);
+        for precision in [GpuPrecision::Double, GpuPrecision::Single] {
+            if precision == GpuPrecision::Double && !ctx.supports_f64() {
+                continue;
+            }
+            let mut gpu = GpuStatevector::zero_with_precision(&ctx, n, precision).unwrap();
+            gpu.run(&circ).unwrap();
+            let got = gpu.amplitudes().unwrap();
+            let tol = if precision == GpuPrecision::Double {
+                1e-10
+            } else {
+                2e-5
+            };
+            for (i, (g, w)) in got.iter().zip(cpu.amplitudes()).enumerate() {
+                assert!(
+                    (g - w).norm() < tol,
+                    "{precision:?} amp {i}: GPU {g} vs CPU {w}"
+                );
+            }
+        }
+    }
 }

@@ -12,26 +12,49 @@
 // state, one workgroup each. a = number of gates. Gates use positions within
 // the tile: tile bit j is the j-th lowest qubit in b.
 //
-// The gate list starts at `offset` in the parameter buffer. Each gate is an
+// The gate list starts at `offset` in the parameter buffer. Each entry is an
 // opcode followed by its integers (as doubles) and its numbers:
-//   0 pair:  target, control mask, then m00 m01 m10 m11 (complex)
+//   0 pair:  target, ctrl_in, ctrl_out, then m00 m01 m10 m11 (complex)
 //   1 quad:  q0, q1, min(q0, q1), then 16 complex entries, row-major
-//   2 pauli: x mask, z mask, highest bit of x, then cos, factor (complex)
-//   3 phase: z mask, then plus, minus (complex)
-//   4 diagonal pair: target, control mask, then d0 d1 (complex)
-//   5 antidiagonal pair: target, control mask, 1 if a plain swap (X), then
+//   2 pauli: x mask, z_in, z_out, highest bit of x, then cos, factor (complex)
+//   3 phase: z_in, z_out, then plus, minus (complex)
+//   4 diagonal batch: ctrl_in, n_terms, then n_terms * (ctrl_out, d (complex))
+//   5 antidiagonal pair: target, ctrl_in, ctrl_out, 1 if plain X, then
 //     m01 m10 (complex)
-//   6 real pair: target, control mask, then m00 m01 m10 m11 (real)
+//   6 real pair: target, ctrl_in, ctrl_out, then m00 m01 m10 m11 (real)
 //   7 swap:  q0, q1, min(q0, q1)
 //
-// Controlled gates loop over only the amplitudes with every control set,
-// so no lane idles on an unmet control: GPUs without fast 64-bit floats are
-// limited by this arithmetic, not by memory. The diagonal, antidiagonal,
-// real and swap forms skip the multiplies a general matrix would need.
+// Controlled gates carry `ctrl_out` for controls outside the tile and skip the
+// entire tile uniformly when unmet. Consecutive diagonal entries (opcodes 3, 4)
+// operate on fixed thread-owned indices and need no barrier between them; same
+// `ctrl_in` phases are combined into one multiply per tile. Shared memory uses
+// a zero-overhead XOR swizzle to avoid LDS bank conflicts.
 #include "common.glsl"
 
 const uint TILE = 1u << TILE_BITS;
 shared cplx tile[TILE];
+
+// Bijective XOR swizzle on [0, TILE) that eliminates LDS bank conflicts for
+// contiguous loads/stores, uncontrolled 1-qubit gates on any qubit, and high-
+// control gates. Preserves bits >= 8 so swizzle(lane + s*256) == swizzle(lane) + s*256.
+#if SINGLE
+uint swizzle(uint i) {
+    uint h = i >> 4u;
+    uint x = ((h & 1u) * 15u)
+           ^ (((h >> 1u) & 1u) * 7u)
+           ^ (((h >> 2u) & 1u) * 11u)
+           ^ (((h >> 3u) & 1u) * 13u);
+    return i ^ x;
+}
+#else
+uint swizzle(uint i) {
+    uint h = i >> 3u;
+    uint x = ((h & 1u) * 7u)
+           ^ (((h >> 1u) & 1u) * 3u)
+           ^ (((h >> 2u) & 1u) * 5u);
+    return i ^ x;
+}
+#endif
 
 // k with a zero bit inserted at each set bit of `mask`, lowest first.
 uint insert_zero_bits(uint k, uint mask) {
@@ -62,119 +85,219 @@ uint deposit(uint src, uint mask) {
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
+    uint swiz_lane = swizzle(lane);
     uint inside = pc.b;
     uint outside = (pc.c >= 32u ? 0xffffffffu : (1u << pc.c) - 1u) & ~inside;
+
+    // Precompute deposit(i, inside) once per thread outside the grid-stride loop.
+    uint offsets[TILE / 256u];
+    uint low_mask = TILE - 1u;
+    if (inside == low_mask) {
+        for (uint s = 0u; s < TILE / 256u; s++) {
+            offsets[s] = lane + s * 256u;
+        }
+    } else {
+        for (uint s = 0u; s < TILE / 256u; s++) {
+            offsets[s] = deposit(lane + s * 256u, inside);
+        }
+    }
+
     for (uint t = gl_WorkGroupID.x; t < pc.units; t += gl_NumWorkGroups.x) {
         uint base = deposit(t, outside);
-        for (uint i = lane; i < TILE; i += 256u) {
-            tile[i] = load_amp(base | deposit(i, inside));
+        for (uint s = 0u; s < TILE / 256u; s++) {
+            tile[swiz_lane + s * 256u] = load_amp(base | offsets[s]);
         }
-        barrier();
+        // Delay the barrier until the first non-diagonal gate: diagonal entries
+        // only access the indices owned by `lane`.
+        bool dirty = true;
 
         uint p = pc.offset;
         for (uint g = 0u; g < pc.a; g++) {
             uint kind = param_uint(p);
-            if (kind == 0u || kind == 5u || kind == 6u) {
-                uint target = param_uint(p + 1u), control = param_uint(p + 2u);
-                uint set_bits = control | (1u << target);
-                uint pairs = TILE >> uint(bitCount(set_bits));
-                if (kind == 0u) {
-                    cplx m00 = cat(p + 3u), m01 = cat(p + 5u), m10 = cat(p + 7u), m11 = cat(p + 9u);
-                    for (uint k = lane; k < pairs; k += 256u) {
-                        uint i0 = insert_zero_bits(k, set_bits) | control;
-                        uint i1 = i0 | (1u << target);
-                        cplx x = tile[i0], y = tile[i1];
-                        tile[i0] = cmul(m00, x) + cmul(m01, y);
-                        tile[i1] = cmul(m10, x) + cmul(m11, y);
+            if (kind == 4u) {
+                uint ctrl_in = param_uint(p + 1u);
+                uint n_terms = param_uint(p + 2u);
+                p += 3u;
+                cplx acc_d = cplx(1.0, 0.0);
+                bool matched = false;
+                for (uint m = 0u; m < n_terms; m++) {
+                    uint ctrl_out = param_uint(p);
+                    if ((base & ctrl_out) == ctrl_out) {
+                        cplx d = cat(p + 1u);
+                        acc_d = matched ? cmul(acc_d, d) : d;
+                        matched = true;
                     }
-                    p += 11u;
-                } else if (kind == 5u) {
-                    bool plain = param_uint(p + 3u) == 1u;
-                    cplx m01 = cat(p + 4u), m10 = cat(p + 6u);
-                    for (uint k = lane; k < pairs; k += 256u) {
-                        uint i0 = insert_zero_bits(k, set_bits) | control;
-                        uint i1 = i0 | (1u << target);
-                        cplx x = tile[i0], y = tile[i1];
-                        tile[i0] = plain ? y : cmul(m01, y);
-                        tile[i1] = plain ? x : cmul(m10, x);
-                    }
-                    p += 8u;
-                } else {
-                    real m00 = param(p + 3u), m01 = param(p + 4u), m10 = param(p + 5u), m11 = param(p + 6u);
-                    for (uint k = lane; k < pairs; k += 256u) {
-                        uint i0 = insert_zero_bits(k, set_bits) | control;
-                        uint i1 = i0 | (1u << target);
-                        cplx x = tile[i0], y = tile[i1];
-                        tile[i0] = m00 * x + m01 * y;
-                        tile[i1] = m10 * x + m11 * y;
-                    }
-                    p += 7u;
+                    p += 3u;
                 }
-            } else if (kind == 4u) {
-                uint target = param_uint(p + 1u), control = param_uint(p + 2u);
-                cplx d0 = cat(p + 3u), d1 = cat(p + 5u);
-                uint count = TILE >> uint(bitCount(control));
-                for (uint k = lane; k < count; k += 256u) {
-                    uint i = insert_zero_bits(k, control) | control;
-                    tile[i] = cmul((i >> target & 1u) == 1u ? d1 : d0, tile[i]);
+                if (matched) {
+                    if (ctrl_in == 0u) {
+                        for (uint s = 0u; s < TILE / 256u; s++) {
+                            uint si = swiz_lane + s * 256u;
+                            tile[si] = cmul(acc_d, tile[si]);
+                        }
+                    } else {
+                        for (uint s = 0u; s < TILE / 256u; s++) {
+                            uint i = lane + s * 256u;
+                            if ((i & ctrl_in) == ctrl_in) {
+                                uint si = swiz_lane + s * 256u;
+                                tile[si] = cmul(acc_d, tile[si]);
+                            }
+                        }
+                    }
+                    dirty = true;
                 }
+                continue;
+            }
+            if (kind == 3u) {
+                uint z_in = param_uint(p + 1u), z_out = param_uint(p + 2u);
+                cplx plus = cat(p + 3u), minus = cat(p + 5u);
                 p += 7u;
-            } else if (kind == 7u) {
+                bool flip = parity(base & z_out) == 1u;
+                cplx p0 = flip ? minus : plus;
+                cplx p1 = flip ? plus : minus;
+                if (z_in == 0u) {
+                    for (uint s = 0u; s < TILE / 256u; s++) {
+                        uint si = swiz_lane + s * 256u;
+                        tile[si] = cmul(p0, tile[si]);
+                    }
+                } else {
+                    for (uint s = 0u; s < TILE / 256u; s++) {
+                        uint i = lane + s * 256u;
+                        uint si = swiz_lane + s * 256u;
+                        tile[si] = cmul(parity(i & z_in) == 1u ? p1 : p0, tile[si]);
+                    }
+                }
+                dirty = true;
+                continue;
+            }
+            if (kind == 0u || kind == 5u || kind == 6u) {
+                uint target = param_uint(p + 1u);
+                uint ctrl_in = param_uint(p + 2u);
+                uint ctrl_out = param_uint(p + 3u);
+                uint step = kind == 0u ? 12u : (kind == 5u ? 9u : 8u);
+                if ((base & ctrl_out) != ctrl_out) {
+                    p += step;
+                    continue;
+                }
+                if (dirty) {
+                    barrier();
+                    dirty = false;
+                }
+                uint set_bits = ctrl_in | (1u << target);
+                uint pairs = TILE >> uint(bitCount(set_bits));
+                uint mode = ctrl_in == 0u ? 0u : ((ctrl_in & (ctrl_in - 1u)) == 0u ? 1u : 2u);
+                uint cbit = uint(findLSB(ctrl_in));
+                uint lo = min(target, cbit), hi = max(target, cbit);
+                if (kind == 0u) {
+                    cplx m00 = cat(p + 4u), m01 = cat(p + 6u), m10 = cat(p + 8u), m11 = cat(p + 10u);
+                    for (uint k = lane; k < pairs; k += 256u) {
+                        uint i0 = mode == 0u ? insert_zero_bit(k, target)
+                            : mode == 1u ? (insert_zero_bit(insert_zero_bit(k, lo), hi) | ctrl_in)
+                            : (insert_zero_bits(k, set_bits) | ctrl_in);
+                        uint si0 = swizzle(i0);
+                        uint si1 = swizzle(i0 | (1u << target));
+                        cplx x = tile[si0], y = tile[si1];
+                        tile[si0] = cmul(m00, x) + cmul(m01, y);
+                        tile[si1] = cmul(m10, x) + cmul(m11, y);
+                    }
+                } else if (kind == 5u) {
+                    bool plain = param_uint(p + 4u) == 1u;
+                    cplx m01 = cat(p + 5u), m10 = cat(p + 7u);
+                    for (uint k = lane; k < pairs; k += 256u) {
+                        uint i0 = mode == 0u ? insert_zero_bit(k, target)
+                            : mode == 1u ? (insert_zero_bit(insert_zero_bit(k, lo), hi) | ctrl_in)
+                            : (insert_zero_bits(k, set_bits) | ctrl_in);
+                        uint si0 = swizzle(i0);
+                        uint si1 = swizzle(i0 | (1u << target));
+                        cplx x = tile[si0], y = tile[si1];
+                        tile[si0] = plain ? y : cmul(m01, y);
+                        tile[si1] = plain ? x : cmul(m10, x);
+                    }
+                } else {
+                    real m00 = param(p + 4u), m01 = param(p + 5u), m10 = param(p + 6u), m11 = param(p + 7u);
+                    for (uint k = lane; k < pairs; k += 256u) {
+                        uint i0 = mode == 0u ? insert_zero_bit(k, target)
+                            : mode == 1u ? (insert_zero_bit(insert_zero_bit(k, lo), hi) | ctrl_in)
+                            : (insert_zero_bits(k, set_bits) | ctrl_in);
+                        uint si0 = swizzle(i0);
+                        uint si1 = swizzle(i0 | (1u << target));
+                        cplx x = tile[si0], y = tile[si1];
+                        tile[si0] = m00 * x + m01 * y;
+                        tile[si1] = m10 * x + m11 * y;
+                    }
+                }
+                p += step;
+                barrier();
+                continue;
+            }
+            if (dirty) {
+                barrier();
+                dirty = false;
+            }
+            if (kind == 7u) {
                 uint q0 = param_uint(p + 1u), q1 = param_uint(p + 2u), low = param_uint(p + 3u);
                 uint high = q0 + q1 - low;
                 for (uint k = lane; k < TILE / 4u; k += 256u) {
                     uint b = insert_zero_bit(insert_zero_bit(k, low), high);
-                    uint i01 = b | (1u << q0), i10 = b | (1u << q1);
-                    cplx x = tile[i01];
-                    tile[i01] = tile[i10];
-                    tile[i10] = x;
+                    uint si01 = swizzle(b | (1u << q0)), si10 = swizzle(b | (1u << q1));
+                    cplx x = tile[si01];
+                    tile[si01] = tile[si10];
+                    tile[si10] = x;
                 }
                 p += 4u;
             } else if (kind == 1u) {
                 uint q0 = param_uint(p + 1u), q1 = param_uint(p + 2u), low = param_uint(p + 3u);
                 uint high = q0 + q1 - low;
                 uint m = p + 4u;
+                cplx mat[16];
+                for (uint j = 0u; j < 16u; j++) {
+                    mat[j] = cat(m + 2u * j);
+                }
                 for (uint k = lane; k < TILE / 4u; k += 256u) {
                     uint b = insert_zero_bit(insert_zero_bit(k, low), high);
-                    uint idx[4] = uint[4](b, b | (1u << q0), b | (1u << q1), b | (1u << q0) | (1u << q1));
+                    uint idx[4] = uint[4](
+                        swizzle(b),
+                        swizzle(b | (1u << q0)),
+                        swizzle(b | (1u << q1)),
+                        swizzle(b | (1u << q0) | (1u << q1))
+                    );
                     cplx v[4] = cplx[4](tile[idx[0]], tile[idx[1]], tile[idx[2]], tile[idx[3]]);
                     for (uint r = 0u; r < 4u; r++) {
-                        cplx acc = cplx(0.0);
-                        for (uint c = 0u; c < 4u; c++) {
-                            acc += cmul(cat(m + 8u * r + 2u * c), v[c]);
-                        }
-                        tile[idx[r]] = acc;
+                        tile[idx[r]] = cmul(mat[4u * r], v[0])
+                                     + cmul(mat[4u * r + 1u], v[1])
+                                     + cmul(mat[4u * r + 2u], v[2])
+                                     + cmul(mat[4u * r + 3u], v[3]);
                     }
                 }
                 p += 36u;
-            } else if (kind == 2u) {
-                uint x = param_uint(p + 1u), z = param_uint(p + 2u), high = param_uint(p + 3u);
-                real cs = param(p + 4u);
-                cplx f = cat(p + 5u);
+            } else {
+                uint x = param_uint(p + 1u), z_in = param_uint(p + 2u), z_out = param_uint(p + 3u);
+                uint high = param_uint(p + 4u);
+                real cs = param(p + 5u);
+                cplx f = cat(p + 6u);
+                if (parity(base & z_out) == 1u) {
+                    f = -f;
+                }
                 for (uint k = lane; k < TILE / 2u; k += 256u) {
                     uint j = insert_zero_bit(k, high);
                     uint jp = j ^ x;
-                    cplx a = tile[j], b = tile[jp];
-                    cplx fj = parity(jp & z) == 1u ? -f : f;
-                    cplx fjp = parity(j & z) == 1u ? -f : f;
-                    tile[j] = cs * a + cmul(fj, b);
-                    tile[jp] = cs * b + cmul(fjp, a);
+                    uint sj = swizzle(j), sjp = swizzle(jp);
+                    cplx a = tile[sj], b = tile[sjp];
+                    cplx fj = parity(jp & z_in) == 1u ? -f : f;
+                    cplx fjp = parity(j & z_in) == 1u ? -f : f;
+                    tile[sj] = cs * a + cmul(fj, b);
+                    tile[sjp] = cs * b + cmul(fjp, a);
                 }
-                p += 7u;
-            } else {
-                uint z = param_uint(p + 1u);
-                cplx plus = cat(p + 2u), minus = cat(p + 4u);
-                for (uint i = lane; i < TILE; i += 256u) {
-                    tile[i] = cmul(parity(i & z) == 1u ? minus : plus, tile[i]);
-                }
-                p += 6u;
+                p += 8u;
             }
             barrier();
         }
 
-        for (uint i = lane; i < TILE; i += 256u) {
-            store_amp(base | deposit(i, inside), tile[i]);
+        for (uint s = 0u; s < TILE / 256u; s++) {
+            store_amp(base | offsets[s], tile[swiz_lane + s * 256u]);
         }
-        barrier();
+        if (t + gl_NumWorkGroups.x < pc.units) {
+            barrier();
+        }
     }
 }

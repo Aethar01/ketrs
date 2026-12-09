@@ -185,7 +185,7 @@ fn push_segment(
     precision: GpuPrecision,
 ) {
     let gpu_ops: Vec<GpuOp> = GpuOp::plan(&fuse(ops, precision));
-    let plan = Plan::new(&gpu_ops, ops.n_qubits(), tile_bits);
+    let plan = Plan::new(&gpu_ops, ops.n_qubits(), tile_bits, precision);
     let base = params.len() as u32;
     params.extend(&plan.params);
     for on in [On::Psi, On::Lambda] {
