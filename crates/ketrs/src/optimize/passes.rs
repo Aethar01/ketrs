@@ -121,6 +121,11 @@ impl Segment {
                     {
                         out_of_basis += 1;
                     }
+                    Operation::MultiControlled { .. } | Operation::ControlledSwap { .. }
+                        if n.binding.is_none() =>
+                    {
+                        out_of_basis += 1;
+                    }
                     _ => {}
                 }
             }
