@@ -11,6 +11,7 @@
 
 use super::hamiltonian::{CompiledPauliSum, Imaginary, chunked_sum};
 use super::kernels::{CACHE_BLOCK_QUBITS, Local, Prepared, Tile};
+use super::krylov::dot;
 use super::{DenseState, fuses};
 use crate::circuit::{Circuit, Operation};
 use crate::error::Error;
@@ -93,6 +94,101 @@ impl Generator {
     #[inline]
     fn partial_sum<T: Scalar>(&self, lambda: &[T], psi: &[T], range: Range<usize>) -> T {
         let m = self.masks;
+        let start = range.start;
+        let end = range.end;
+        let len = end - start;
+        let aligned = len.is_power_of_two() && start.is_multiple_of(len);
+
+        if aligned {
+            // Identity inside the range (e.g. a Z or Phase generator localised
+            // to a tile that does not contain its qubit).
+            if self.controls == 0 && m.x == 0 && m.z == 0 {
+                return slice_dot(&lambda[start..end], &psi[start..end]);
+            }
+            // Uncontrolled 1-qubit X generator: controls == 0, x == 2^q, z == 0.
+            if self.controls == 0 && m.z == 0 && m.x.is_power_of_two() {
+                let stride = m.x;
+                if stride < len {
+                    let mut acc = T::ZERO;
+                    for (lc, pc) in lambda[start..end]
+                        .chunks_exact(2 * stride)
+                        .zip(psi[start..end].chunks_exact(2 * stride))
+                    {
+                        let (llo, lhi) = lc.split_at(stride);
+                        let (plo, phi) = pc.split_at(stride);
+                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
+                            acc += la.conj() * pb + lb.conj() * pa;
+                        }
+                    }
+                    return acc;
+                }
+                let other = start ^ stride;
+                return slice_dot(&lambda[start..end], &psi[other..other + len]);
+            }
+            // Uncontrolled 1-qubit Y generator: controls == 0, x == z == 2^q.
+            if self.controls == 0 && m.x == m.z && m.x.is_power_of_two() {
+                let stride = m.x;
+                if stride < len {
+                    let mut acc = T::ZERO;
+                    for (lc, pc) in lambda[start..end]
+                        .chunks_exact(2 * stride)
+                        .zip(psi[start..end].chunks_exact(2 * stride))
+                    {
+                        let (llo, lhi) = lc.split_at(stride);
+                        let (plo, phi) = pc.split_at(stride);
+                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
+                            acc += lb.conj() * pa - la.conj() * pb;
+                        }
+                    }
+                    return acc;
+                }
+                let other = start ^ stride;
+                let s = slice_dot(&lambda[start..end], &psi[other..other + len]);
+                return if (start & stride) == 0 { -s } else { s };
+            }
+            // Uncontrolled 1-qubit Z generator: controls == 0, x == 0, z == 2^q.
+            if self.controls == 0 && m.x == 0 && m.z.is_power_of_two() {
+                let stride = m.z;
+                if stride < len {
+                    let mut acc = T::ZERO;
+                    for (lc, pc) in lambda[start..end]
+                        .chunks_exact(2 * stride)
+                        .zip(psi[start..end].chunks_exact(2 * stride))
+                    {
+                        let (llo, lhi) = lc.split_at(stride);
+                        let (plo, phi) = pc.split_at(stride);
+                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
+                            acc += la.conj() * pa - lb.conj() * pb;
+                        }
+                    }
+                    return acc;
+                }
+                let s = slice_dot(&lambda[start..end], &psi[start..end]);
+                return if (start & stride) != 0 { -s } else { s };
+            }
+            // Uncontrolled 1-qubit Phase generator: x == 0, z == 0, controls == 2^q.
+            if m.x == 0 && m.z == 0 && self.controls.is_power_of_two() {
+                let stride = self.controls;
+                if stride < len {
+                    let mut acc = T::ZERO;
+                    for (lc, pc) in lambda[start..end]
+                        .chunks_exact(2 * stride)
+                        .zip(psi[start..end].chunks_exact(2 * stride))
+                    {
+                        let (_, lhi) = lc.split_at(stride);
+                        let (_, phi) = pc.split_at(stride);
+                        acc += slice_dot(lhi, phi);
+                    }
+                    return acc;
+                }
+                return if (start & stride) == 0 {
+                    T::ZERO
+                } else {
+                    slice_dot(&lambda[start..end], &psi[start..end])
+                };
+            }
+        }
+
         range
             .filter(|j| j & self.controls == self.controls)
             .map(|j| {
@@ -193,7 +289,7 @@ fn backward_steps<T: Scalar>(circuit: &Circuit, bound: &Circuit) -> Result<Vec<S
             terms.push((b.parameter, b.scale));
         }
         if !terms.is_empty() {
-            let ops = if fuses(n) {
+            let ops = if fuses(n) && segment.len() >= 2 {
                 segment.fused_where(|op| op.max_qubit() >= CACHE_BLOCK_QUBITS)
             } else {
                 segment
@@ -253,7 +349,12 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
                     sums
                 },
                 || vec![C64::ZERO; n_overlaps],
-                |a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect(),
+                |mut a, b| {
+                    for (ai, bi) in a.iter_mut().zip(b) {
+                        *ai += bi;
+                    }
+                    a
+                },
             );
             let overlaps = batch.iter().filter_map(|step| match step {
                 Step::Overlap(_, terms) => Some(terms),
@@ -274,6 +375,32 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
             rest = &rest[1..];
         }
     }
+}
+
+/// `Σ a[k]* · b[k]` over two equal-length contiguous slices.
+#[inline]
+fn slice_dot<T: Scalar>(a: &[T], b: &[T]) -> T {
+    let mut acc = T::ZERO;
+    for (&x, &y) in a.iter().zip(b) {
+        acc += x.conj() * y;
+    }
+    acc
+}
+
+/// Adjoint backward sweep directly mutating `psi` and `lambda` in place,
+/// given the unbound `circuit` and its already-bound form `bound`.
+fn adjoint_gradient_in_place<T: Scalar>(
+    circuit: &Circuit,
+    bound: &Circuit,
+    n_parameters: usize,
+    psi: &mut [T],
+    lambda: &mut [T],
+) -> Result<Vec<f64>, Error> {
+    // Global phases cancel between ψ and λ, so need no handling.
+    let steps = backward_steps::<T>(circuit, bound)?;
+    let mut gradient = vec![0.0; n_parameters];
+    sweep(&steps, psi, lambda, &mut gradient);
+    Ok(gradient)
 }
 
 impl<T: Scalar> DenseState<T> {
@@ -299,13 +426,9 @@ impl<T: Scalar> DenseState<T> {
                 });
             }
         }
-        // Global phases cancel between ψ and λ, so need no handling.
-        let steps = backward_steps::<T>(circuit, &bound)?;
         let mut psi = final_state.amps.clone();
         let mut lambda = cotangent.amps.clone();
-        let mut gradient = vec![0.0; parameters.len()];
-        sweep(&steps, &mut psi, &mut lambda, &mut gradient);
-        Ok(gradient)
+        adjoint_gradient_in_place(circuit, &bound, parameters.len(), &mut psi, &mut lambda)
     }
 
     /// `⟨ψ(θ)|H|ψ(θ)⟩` and its gradient, where `ψ(θ)` is `circuit` bound to
@@ -316,19 +439,22 @@ impl<T: Scalar> DenseState<T> {
         parameters: &[f64],
         observable: &PauliSum,
     ) -> Result<(f64, Vec<f64>), Error> {
+        let bound = circuit.bind(parameters)?;
         let mut final_state = self.clone();
-        final_state.run(&circuit.bind(parameters)?)?;
+        final_state.run(&bound)?;
         // On a real state, terms with an odd number of Ys vanish identically,
         // so dropping them changes neither the value nor the gradient.
         let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
         let mut h_psi = vec![T::ZERO; self.amps.len()];
         op.apply(&final_state.amps, &mut h_psi);
-        let cotangent = DenseState {
-            n_qubits: self.n_qubits,
-            amps: h_psi,
-        };
-        let value = final_state.inner(&cotangent)?.to_complex().re;
-        let gradient = Self::adjoint_gradient(circuit, parameters, &final_state, &cotangent)?;
+        let value = dot(&final_state.amps, &h_psi).to_complex().re;
+        let gradient = adjoint_gradient_in_place(
+            circuit,
+            &bound,
+            parameters.len(),
+            &mut final_state.amps,
+            &mut h_psi,
+        )?;
         Ok((value, gradient))
     }
 }
