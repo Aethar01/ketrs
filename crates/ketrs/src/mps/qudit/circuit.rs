@@ -598,13 +598,13 @@ impl Circuit {
                         ));
                     }
                     let matrix = qudit_rotation_matrix(*kind, self.dims(), sites, *theta)?;
-                    let phase = match sites.as_slice() {
-                        &[target] => {
+                    let phase = match *sites.as_slice() {
+                        [target] => {
                             let d = self.dims()[target];
                             let phys: Vec<usize> = (0..d).map(|j| encoding.encode(j)).collect();
                             lower_subspace_unitary(&mut out, &layout[target], &phys, &matrix)?
                         }
-                        &[a, b] => {
+                        [a, b] => {
                             let da = self.dims()[a];
                             let db = self.dims()[b];
                             let kb = layout[b].len();
@@ -952,9 +952,9 @@ pub(crate) fn dispatch_operation<E: QuditExecutor>(
         }
         Operation::QuditRotation { kind, sites, theta } => {
             let matrix = qudit_rotation_matrix(*kind, dims, sites, *theta)?;
-            match sites.as_slice() {
-                &[target] => exec.exec_one_site(target, &matrix),
-                &[a, b] => exec.exec_two_site(a, b, &matrix),
+            match *sites.as_slice() {
+                [target] => exec.exec_one_site(target, &matrix),
+                [a, b] => exec.exec_two_site(a, b, &matrix),
                 _ => unreachable!("validated on insertion"),
             }
         }

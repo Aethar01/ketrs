@@ -1,10 +1,10 @@
 //! Python bindings for mixed-dimension `QuditMps` and `QuditMpo`.
 
-use super::{PyCircuit, to_py_err};
+use super::{PyCircuit, PyPauliSum, PySparseOperator, to_py_err};
 use ketrs::{
-    Complex64 as C64, LocalChain, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite, QuditMpoRealSite,
-    QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions,
-    QuditTdvpStepOptions,
+    Complex64 as C64, Encoding, LocalChain, Operator, QuditDmrgOptions, QuditMpo,
+    QuditMpoDenseSite, QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite,
+    QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
 };
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
@@ -13,6 +13,35 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+
+/// Parse `"binary"` or `"gray"` encoding name.
+pub(crate) fn parse_encoding(name: &str) -> PyResult<Encoding> {
+    match name.to_ascii_lowercase().as_str() {
+        "binary" => Ok(Encoding::Binary),
+        "gray" => Ok(Encoding::Gray),
+        _ => Err(PyValueError::new_err(format!(
+            "encoding must be 'binary' or 'gray', got {name:?}"
+        ))),
+    }
+}
+
+/// Anything that compiles to a [`QuditMpo`]: a `QuditMpo` or an `Operator`.
+#[derive(FromPyObject)]
+pub(crate) enum MpoOrOp {
+    Mpo(PyQuditMpo),
+    Op(PyOperator),
+}
+
+impl MpoOrOp {
+    pub(crate) fn into_mpo(self) -> PyResult<QuditMpo> {
+        match self {
+            MpoOrOp::Mpo(m) => Ok(m.inner),
+            MpoOrOp::Op(o) => o.inner.mpo().cloned().map_err(to_py_err),
+        }
+    }
+}
 
 /// Scalar coefficient accepted from Python (`int`, `float`, or `complex`).
 #[derive(FromPyObject)]
@@ -283,7 +312,7 @@ fn extract_mps_site(obj: &Bound<'_, PyAny>) -> PyResult<RawMpsSite> {
     }))
 }
 
-fn build_mps_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditMps> {
+pub(crate) fn build_mps_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditMps> {
     let n = tensors.len()?;
     let mut raw = Vec::with_capacity(n);
     let mut all_real = true;
@@ -494,12 +523,163 @@ fn parse_local_chain(item: &Bound<'_, PyAny>, dims: &[usize]) -> PyResult<LocalC
     })
 }
 
+/// General physics-agnostic linear operator over discrete registers of qubits
+/// (`d = 2`) or mixed-dimension qudits (`dims = [d_0, d_1, ...]`).
+///
+/// Compiles lazily to whatever representation an engine needs:
+/// - norm-balanced sparse `QuditMpo` for `MPS` (`dmrg`, `tdvp`, `expectation`),
+/// - matrix-free application for `Statevector`,
+/// - binary- or Gray-encoded `PauliSum` for Trotterization and hardware export.
+#[pyclass(name = "Operator", module = "ketrs", frozen, from_py_object)]
+#[derive(Clone)]
+pub(crate) struct PyOperator {
+    pub(crate) inner: Operator,
+}
+
+#[pymethods]
+impl PyOperator {
+    /// Construct an `Operator` from local 1-site matrices and multi-site chains
+    /// on a register with local dimensions `dims`.
+    #[staticmethod]
+    #[pyo3(signature = (dims, one_site_ops=None, local_chains=None))]
+    fn from_terms(
+        dims: Vec<usize>,
+        one_site_ops: Option<&Bound<'_, PyAny>>,
+        local_chains: Option<&Bound<'_, PySequence>>,
+    ) -> PyResult<Self> {
+        let h1 = match one_site_ops {
+            Some(obj) => parse_one_site_ops(obj, &dims)?,
+            None => Vec::new(),
+        };
+        let chains = match local_chains {
+            Some(seq) => {
+                let len = seq.len()?;
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(parse_local_chain(&seq.get_item(i)?, &dims)?);
+                }
+                out
+            }
+            None => Vec::new(),
+        };
+        Ok(PyOperator {
+            inner: Operator::from_terms(dims, h1, chains).map_err(to_py_err)?,
+        })
+    }
+
+    /// Wrap a qubit `PauliSum` as an `Operator` on `n_qubits` sites (defaults to
+    /// `pauli_sum.n_qubits`).
+    #[staticmethod]
+    #[pyo3(signature = (pauli_sum, n_qubits=None))]
+    fn from_pauli_sum(pauli_sum: PyRef<'_, PyPauliSum>, n_qubits: Option<usize>) -> PyResult<Self> {
+        let n = n_qubits.unwrap_or_else(|| pauli_sum.inner.min_qubits().max(1));
+        Ok(PyOperator {
+            inner: Operator::from_pauli_sum(pauli_sum.inner.clone(), n).map_err(to_py_err)?,
+        })
+    }
+
+    /// Wrap a pre-built `QuditMpo` as an `Operator`.
+    #[staticmethod]
+    fn from_mpo(mpo: PyRef<'_, PyQuditMpo>) -> Self {
+        PyOperator {
+            inner: Operator::from_mpo(mpo.inner.clone()),
+        }
+    }
+
+    /// Wrap a qubit `SparseOperator` as an `Operator`.
+    #[staticmethod]
+    fn from_sparse(sparse: PyRef<'_, PySparseOperator>) -> Self {
+        PyOperator {
+            inner: Operator::from_sparse((*sparse.inner).clone()),
+        }
+    }
+
+    #[getter]
+    fn dims(&self) -> Vec<usize> {
+        self.inner.dims()
+    }
+
+    #[getter]
+    fn n_sites(&self) -> usize {
+        self.inner.n_sites()
+    }
+
+    #[getter]
+    fn is_qubit(&self) -> bool {
+        self.inner.is_qubit()
+    }
+
+    #[getter]
+    fn is_real(&self) -> bool {
+        self.inner.is_real()
+    }
+
+    /// Qubit layout assigned to each site when compiling to a qubit `PauliSum`.
+    fn qubit_layout(&self) -> Vec<Vec<usize>> {
+        self.inner.qubit_layout()
+    }
+
+    /// Compile this operator to a norm-balanced, sparse `QuditMpo`.
+    #[pyo3(signature = (compress_tol=1e-12, max_bond=None))]
+    fn to_mpo(
+        &self,
+        py: Python<'_>,
+        compress_tol: f64,
+        max_bond: Option<usize>,
+    ) -> PyResult<PyQuditMpo> {
+        let op = &self.inner;
+        let mpo = py
+            .detach(|| op.to_mpo(compress_tol, max_bond))
+            .map_err(to_py_err)?;
+        Ok(PyQuditMpo { inner: mpo })
+    }
+
+    /// Compile this Hermitian operator to a qubit `PauliSum` via exact
+    /// factorized fast Walsh-Hadamard decomposition (`encoding="binary"` or `"gray"`).
+    #[pyo3(signature = (encoding="binary", tol=1e-12))]
+    fn to_pauli_sum(&self, py: Python<'_>, encoding: &str, tol: f64) -> PyResult<PyPauliSum> {
+        let enc = parse_encoding(encoding)?;
+        let op = &self.inner;
+        let sum = py
+            .detach(|| op.to_pauli_sum_with_tol(enc, tol))
+            .map_err(to_py_err)?;
+        Ok(PyPauliSum { inner: sum })
+    }
+
+    /// Build a Trotterized pure-qubit `Circuit` approximating `exp(-i H time)`
+    /// via `to_pauli_sum(encoding)` + `pauli_evolution`.
+    #[pyo3(signature = (time, steps=1, order=2, encoding="binary"))]
+    fn trotter_qubit_circuit(
+        &self,
+        py: Python<'_>,
+        time: f64,
+        steps: usize,
+        order: usize,
+        encoding: &str,
+    ) -> PyResult<PyCircuit> {
+        let enc = parse_encoding(encoding)?;
+        let op = &self.inner;
+        let circ = py
+            .detach(|| op.trotter_qubit_circuit(time, steps, order, enc))
+            .map_err(to_py_err)?;
+        Ok(PyCircuit { inner: circ })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Operator(dims={:?}, is_real={})",
+            self.inner.dims(),
+            self.inner.is_real()
+        )
+    }
+}
+
 /// An open-boundary mixed-dimension Matrix Product Operator (MPO).
 ///
 /// Each site `i` acts on a local Hilbert space of dimension `d_i` (which may
 /// vary arbitrarily across sites). Nonzero entries are stored sparsely so
 /// effective Hamiltonian contractions skip zero MPO blocks.
-#[pyclass(name = "QuditMpo", module = "ketrs", frozen)]
+#[pyclass(name = "QuditMpo", module = "ketrs", frozen, from_py_object)]
 #[derive(Clone)]
 pub(crate) struct PyQuditMpo {
     pub(crate) inner: QuditMpo,
@@ -631,11 +811,21 @@ impl PyQuditMpo {
         Ok(list)
     }
 
-    /// Expand the MPO into a dense `(D, D)` NumPy matrix (site 0 most
-    /// significant, for small chains and exact diagonalisation checks).
-    fn to_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    /// Expand the MPO into a dense `(D, D)` NumPy matrix (`order="lsb"` default,
+    /// matching `Statevector` and Qiskit; pass `order="msb"` for forward
+    /// `np.kron(O_0, O_1, ...)` order).
+    #[pyo3(signature = (order="lsb"))]
+    fn to_matrix<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyAny>> {
         let mpo = &self.inner;
-        let (dim, data) = py.detach(|| mpo.to_dense_matrix()).map_err(to_py_err)?;
+        let (dim, data) = match order.to_ascii_lowercase().as_str() {
+            "lsb" => py.detach(|| mpo.to_dense_matrix()).map_err(to_py_err)?,
+            "msb" => py.detach(|| mpo.to_dense_matrix_msb()).map_err(to_py_err)?,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "order must be 'lsb' or 'msb', got {order:?}"
+                )));
+            }
+        };
         if self.inner.is_real() {
             let real_data: Vec<f64> = data.into_iter().map(|c| c.re).collect();
             let arr = PyArray1::from_vec(py, real_data).reshape([dim, dim])?;
@@ -1241,16 +1431,97 @@ impl PyQuditStatevector {
         PyArray1::from_vec(py, flat).reshape([n_shots, n_sites])
     }
 
-    /// Real part of `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`.
-    fn expectation(&self, py: Python<'_>, mpo: PyRef<'_, PyQuditMpo>) -> PyResult<f64> {
-        let (sv, h) = (&self.inner, &mpo.inner);
-        py.detach(|| sv.expectation(h)).map_err(to_py_err)
+    /// Real part of `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩` (accepts `QuditMpo` or `Operator`).
+    fn expectation(&self, py: Python<'_>, mpo: MpoOrOp) -> PyResult<f64> {
+        let h = mpo.into_mpo()?;
+        let sv = &self.inner;
+        py.detach(|| sv.expectation(&h)).map_err(to_py_err)
     }
 
-    /// Complex expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`.
-    fn expectation_complex(&self, py: Python<'_>, mpo: PyRef<'_, PyQuditMpo>) -> PyResult<C64> {
-        let (sv, h) = (&self.inner, &mpo.inner);
-        py.detach(|| sv.expectation_complex(h)).map_err(to_py_err)
+    /// Complex expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩` (accepts `QuditMpo` or `Operator`).
+    fn expectation_complex(&self, py: Python<'_>, mpo: MpoOrOp) -> PyResult<C64> {
+        let h = mpo.into_mpo()?;
+        let sv = &self.inner;
+        py.detach(|| sv.expectation_complex(&h)).map_err(to_py_err)
+    }
+
+    /// Exact expectation value and adjoint gradient `(⟨ψ(θ)|H|ψ(θ)⟩, ∇_θ E)`
+    /// for a parametric `Circuit` and `QuditMpo` or `Operator`.
+    fn expectation_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters: Vec<f64>,
+        observable: MpoOrOp,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let h = observable.into_mpo()?;
+        let circ = &circuit.inner;
+        let sv = &self.inner;
+        let (val, grad) = py
+            .detach(|| sv.expectation_gradient(circ, &parameters, &h))
+            .map_err(to_py_err)?;
+        Ok((val, PyArray1::from_vec(py, grad)))
+    }
+
+    /// Projectively measure `site`, collapsing the state, and return the outcome `0..d-1`.
+    #[pyo3(signature = (site, seed=None))]
+    fn measure(&mut self, site: usize, seed: Option<u64>) -> PyResult<usize> {
+        let mut rng = match seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_os_rng(),
+        };
+        self.inner.measure_site(site, &mut rng).map_err(to_py_err)
+    }
+
+    /// Measure `site` and reset it to `|0⟩`, returning the measured outcome.
+    #[pyo3(signature = (site, seed=None))]
+    fn reset(&mut self, site: usize, seed: Option<u64>) -> PyResult<usize> {
+        let mut rng = match seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_os_rng(),
+        };
+        self.inner.reset_site(site, &mut rng).map_err(to_py_err)
+    }
+
+    /// Apply one stochastic jump from a single-site `d × d` Kraus channel.
+    #[pyo3(signature = (site, kraus, seed=None))]
+    fn apply_kraus(
+        &mut self,
+        site: usize,
+        kraus: &Bound<'_, PySequence>,
+        seed: Option<u64>,
+    ) -> PyResult<usize> {
+        let d = *self
+            .inner
+            .dims()
+            .get(site)
+            .ok_or_else(|| PyValueError::new_err(format!("site {site} out of range")))?;
+        let mats = extract_kraus_list(kraus, d)?;
+        let mut rng = match seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::from_os_rng(),
+        };
+        self.inner
+            .apply_kraus(site, &mats, &mut rng)
+            .map_err(to_py_err)
+    }
+
+    /// Sample `shots` dynamic trajectories of `circuit`, returning counts keyed
+    /// by classical outcome tuple.
+    #[pyo3(signature = (circuit, shots, seed=0))]
+    fn sample_circuit<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        shots: usize,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let circ = &circuit.inner;
+        let sv = &self.inner;
+        let rows = py
+            .detach(|| sv.sample_circuit(circ, shots, seed))
+            .map_err(to_py_err)?;
+        qudit_clval_counts(py, rows)
     }
 
     fn norm(&self) -> f64 {
@@ -1290,7 +1561,91 @@ impl PyQuditStatevector {
     }
 }
 
+pub(crate) fn extract_kraus_list(
+    kraus: &Bound<'_, PySequence>,
+    d: usize,
+) -> PyResult<Vec<Vec<C64>>> {
+    let len = kraus.len()?;
+    let mut mats = Vec::with_capacity(len);
+    for i in 0..len {
+        mats.push(extract_2d_c64(&kraus.get_item(i)?, d)?);
+    }
+    Ok(mats)
+}
+
+pub(crate) fn qudit_clval_counts<'py>(
+    py: Python<'py>,
+    rows: Vec<Vec<u64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut counts: std::collections::BTreeMap<Vec<u64>, usize> = std::collections::BTreeMap::new();
+    for row in rows {
+        *counts.entry(row).or_insert(0) += 1;
+    }
+    let dict = PyDict::new(py);
+    for (vals, count) in counts {
+        let key = PyTuple::new(py, vals)?;
+        dict.set_item(key, count)?;
+    }
+    Ok(dict)
+}
+
+pub(crate) fn extract_qudit_sv_from_amplitudes(
+    dims: &[usize],
+    amplitudes: &Bound<'_, PyAny>,
+) -> PyResult<QuditStatevector> {
+    if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f64>>() {
+        let data = arr.as_array().iter().copied().collect();
+        return QuditStatevector::from_real_amplitudes(dims, data).map_err(to_py_err);
+    }
+    if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C64>>() {
+        let data = arr.as_array().iter().copied().collect();
+        return QuditStatevector::from_amplitudes(dims, data).map_err(to_py_err);
+    }
+    let py = amplitudes.py();
+    let np = py.import("numpy")?;
+    let c128 = np.getattr("complex128")?;
+    let converted = np.call_method1("asarray", (amplitudes, c128))?;
+    let arr: PyReadonlyArray1<'_, C64> = converted.extract()?;
+    let data = arr.as_array().iter().copied().collect();
+    QuditStatevector::from_amplitudes(dims, data).map_err(to_py_err)
+}
+
+pub(crate) fn qudit_samples_to_array<'py>(
+    py: Python<'py>,
+    shots: Vec<Vec<usize>>,
+    n_sites: usize,
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let n_shots = shots.len();
+    let mut flat = Vec::with_capacity(n_shots * n_sites);
+    for row in shots {
+        for val in row {
+            flat.push(val as i64);
+        }
+    }
+    PyArray1::from_vec(py, flat).reshape([n_shots, n_sites])
+}
+
+pub(crate) fn qudit_mps_to_py_tensors<'py>(
+    py: Python<'py>,
+    mps: &QuditMps,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    if mps.is_real() {
+        for s in mps.to_real_tensors() {
+            let arr = PyArray1::from_vec(py, s.data).reshape([s.left, s.phys, s.right])?;
+            list.append(arr)?;
+        }
+    } else {
+        for s in mps.to_tensors() {
+            let arr = PyArray1::from_vec(py, s.data).reshape([s.left, s.phys, s.right])?;
+            list.append(arr)?;
+        }
+    }
+    Ok(list)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyOperator>()?;
     m.add_class::<PyQuditMpo>()?;
     m.add_class::<PyQuditMps>()?;
     m.add_class::<PyQuditStatevector>()

@@ -836,9 +836,9 @@ fn apply_deriv_generator(
         }
         Operation::QuditRotation { kind, sites, .. } => {
             let mat = qudit_rotation_deriv_generator(*kind, dims, sites);
-            match sites.as_slice() {
-                &[t] => state.apply_one_site(t, &mat),
-                &[a, b] => state.apply_two_site(a, b, &mat),
+            match *sites.as_slice() {
+                [t] => state.apply_one_site(t, &mat),
+                [a, b] => state.apply_two_site(a, b, &mat),
                 _ => unreachable!("validated on insertion"),
             }
         }
