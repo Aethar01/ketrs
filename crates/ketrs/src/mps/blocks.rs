@@ -27,16 +27,28 @@
 
 use super::Tensor;
 use super::charges::{Charges, Label, Sectors};
-use super::linalg::matmul;
+use super::effective::axpy_fast;
 use super::mpo::{MpoSite, Rows, left_keyed, pair_keyed, right_keyed};
 use crate::statevector::krylov::LinearOperator;
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
+use std::cell::RefCell;
 
 const ZERO: C64 = C64::new(0.0, 0.0);
 const ONE: C64 = C64::new(1.0, 0.0);
+
+/// Rows per chunk in Step 1 (`Y_s = L_s Θ_s`) when a left stack is tall.
+const LEFT_CHUNK_ROWS: usize = 64;
+
+/// Output rows per chunk in Steps 2–3 when a sector is large.
+const BLOCK_ROWS: usize = 16;
+
+thread_local! {
+    static BLOCK_Y_SCRATCH: RefCell<Vec<C64>> = const { RefCell::new(Vec::new()) };
+    static BLOCK_Z_SCRATCH: RefCell<Vec<C64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Which side of the sites an environment covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,16 +89,17 @@ impl EnvLayout {
     pub(super) fn new(side: Side, bond: &Sectors, deltas: &[Label], charges: &Charges) -> Self {
         let mut stacks = Vec::with_capacity(bond.len());
         let mut offset = 0;
+        let mut label_buf = vec![0i64; charges.len()];
         for j in 0..bond.len() {
             let mut rows = 0;
             let channels = deltas
                 .iter()
                 .map(|d| {
-                    let label = match side {
-                        Side::Left => charges.sub(bond.label(j), d),
-                        Side::Right => charges.add(bond.label(j), d),
-                    };
-                    bond.find(&label).map(|k| {
+                    match side {
+                        Side::Left => charges.sub_into(bond.label(j), d, &mut label_buf),
+                        Side::Right => charges.add_into(bond.label(j), d, &mut label_buf),
+                    }
+                    bond.find(&label_buf).map(|k| {
                         let at = rows;
                         rows += bond.size(k);
                         (at, k)
@@ -232,11 +245,18 @@ impl<'a> SiteBlocks<'a> {
         q: usize,
     ) -> Self {
         debug_assert_eq!((left.dim(), right.dim()), (a.left, a.right));
+        let mut label_buf = vec![0i64; charges.len()];
         let right_of = (0..left.len() * 2)
-            .map(|k| right.find(&charges.add(left.label(k / 2), charges.site(q, k % 2))))
+            .map(|k| {
+                charges.add_into(left.label(k / 2), charges.site(q, k % 2), &mut label_buf);
+                right.find(&label_buf)
+            })
             .collect();
         let left_of = (0..right.len() * 2)
-            .map(|k| left.find(&charges.sub(right.label(k / 2), charges.site(q, k % 2))))
+            .map(|k| {
+                charges.sub_into(right.label(k / 2), charges.site(q, k % 2), &mut label_buf);
+                left.find(&label_buf)
+            })
             .collect();
         SiteBlocks {
             a,
@@ -287,12 +307,25 @@ pub(super) fn update_left(
 ) -> BlockEnv {
     debug_assert_eq!(env.side, Side::Left);
     let blocks = SiteBlocks::new(a, &env.bond, right, charges, q);
-    // x[s · 2 + p] = L_s A_(s, p): every channel's rows at once.
-    let x: Vec<Option<Mat<C64>>> = (0..env.bond.len() * 2)
+    // x[s · 2 + p] = L_s A_(s, p), stored row-major: every channel's rows at once.
+    let x: Vec<Option<(usize, Vec<C64>)>> = (0..env.bond.len() * 2)
         .into_par_iter()
         .map(|k| {
             let (_, b) = blocks.block(k / 2, k % 2)?;
-            Some(matmul(env.stack(k / 2), b))
+            let stack = env.stack(k / 2);
+            let cols = b.ncols();
+            let mut buf = vec![ZERO; stack.nrows() * cols];
+            if stack.nrows() > 0 && cols > 0 {
+                faer_matmul(
+                    MatMut::from_row_major_slice_mut(&mut buf, stack.nrows(), cols),
+                    Accum::Replace,
+                    stack,
+                    b,
+                    ONE,
+                    Par::Seq,
+                );
+            }
+            Some((cols, buf))
         })
         .collect();
     let rows = right_keyed(w);
@@ -302,39 +335,83 @@ pub(super) fn update_left(
         .enumerate()
         .for_each(|(t_in, (stack, data))| {
             let cols = stack.cols;
-            for (b, entry) in stack.channels.iter().enumerate() {
-                let Some((row0, t_out)) = *entry else {
-                    continue;
-                };
-                let mut acc = Mat::<C64>::zeros(right.size(t_out), cols);
-                for p_out in 0..2 {
-                    let Some(s_out) = blocks.left_of[t_out * 2 + p_out] else {
+            if cols == 0 {
+                return;
+            }
+            BLOCK_Z_SCRATCH.with_borrow_mut(|y_buf| {
+                for (b, entry) in stack.channels.iter().enumerate() {
+                    let Some((row0, t_out)) = *entry else {
                         continue;
                     };
-                    let (_, bra) = blocks.block(s_out, p_out).expect("the block reaches t_out");
-                    // y = Σ f · (rows of channel a in x[s_in, p_in]).
-                    let mut y = Mat::<C64>::zeros(env.bond.size(s_out), cols);
-                    let mut any = false;
-                    for &(ch, p_in, f) in &rows[b * 2 + p_out] {
-                        let Some(s_in) = blocks.left_of[t_in * 2 + p_in] else {
+                    let n_out = right.size(t_out);
+                    for p_out in 0..2 {
+                        let Some(s_out) = blocks.left_of[t_out * 2 + p_out] else {
                             continue;
                         };
-                        let (Some(xb), Some((r, k))) =
-                            (&x[s_in * 2 + p_in], env.stacks[s_in].channels[ch])
-                        else {
-                            continue;
-                        };
-                        debug_assert_eq!(k, s_out);
-                        let part = xb.as_ref().subrows(r, y.nrows());
-                        y += faer::Scale(f) * part;
-                        any = true;
-                    }
-                    if any {
-                        acc += matmul(bra.adjoint(), y.as_ref());
+                        let (_, bra) = blocks.block(s_out, p_out).expect("the block reaches t_out");
+                        let n_y = env.bond.size(s_out);
+                        let y_len = n_y * cols;
+                        let mut first: Option<(&[C64], C64)> = None;
+                        let mut used_buf = false;
+                        for &(ch, p_in, f) in &rows[b * 2 + p_out] {
+                            let Some(s_in) = blocks.left_of[t_in * 2 + p_in] else {
+                                continue;
+                            };
+                            let (Some((x_cols, xb)), Some((r, k))) =
+                                (&x[s_in * 2 + p_in], env.stacks[s_in].channels[ch])
+                            else {
+                                continue;
+                            };
+                            debug_assert_eq!(k, s_out);
+                            debug_assert_eq!(*x_cols, cols);
+                            let part = &xb[r * cols..(r + n_y) * cols];
+                            if !used_buf {
+                                if let Some((first_part, first_f)) = first {
+                                    if y_buf.len() < y_len {
+                                        y_buf.resize(y_len, ZERO);
+                                    }
+                                    let y_slice = &mut y_buf[..y_len];
+                                    y_slice.fill(ZERO);
+                                    axpy_fast(y_slice, first_part, first_f);
+                                    axpy_fast(y_slice, part, f);
+                                    used_buf = true;
+                                } else {
+                                    first = Some((part, f));
+                                }
+                            } else {
+                                axpy_fast(&mut y_buf[..y_len], part, f);
+                            }
+                        }
+                        if used_buf {
+                            faer_matmul(
+                                MatMut::from_row_major_slice_mut(
+                                    &mut data[row0 * cols..(row0 + n_out) * cols],
+                                    n_out,
+                                    cols,
+                                ),
+                                Accum::Add,
+                                bra.adjoint(),
+                                MatRef::from_row_major_slice(&y_buf[..y_len], n_y, cols),
+                                ONE,
+                                Par::Seq,
+                            );
+                        } else if let Some((part, f)) = first {
+                            faer_matmul(
+                                MatMut::from_row_major_slice_mut(
+                                    &mut data[row0 * cols..(row0 + n_out) * cols],
+                                    n_out,
+                                    cols,
+                                ),
+                                Accum::Add,
+                                bra.adjoint(),
+                                MatRef::from_row_major_slice(part, n_y, cols),
+                                f,
+                                Par::Seq,
+                            );
+                        }
                     }
                 }
-                write_rows(data, cols, row0, acc.as_ref());
-            }
+            });
         });
     out
 }
@@ -353,12 +430,25 @@ pub(super) fn update_right(
 ) -> BlockEnv {
     debug_assert_eq!(env.side, Side::Right);
     let blocks = SiteBlocks::new(a, left, &env.bond, charges, q);
-    // x[s · 2 + p] = R_t A_(s, p)†, t = s + c(p): every channel's rows.
-    let x: Vec<Option<Mat<C64>>> = (0..left.len() * 2)
+    // x[s · 2 + p] = R_t A_(s, p)†, t = s + c(p), stored row-major.
+    let x: Vec<Option<(usize, Vec<C64>)>> = (0..left.len() * 2)
         .into_par_iter()
         .map(|k| {
             let (t, b) = blocks.block(k / 2, k % 2)?;
-            Some(matmul(env.stack(t), b.adjoint()))
+            let stack = env.stack(t);
+            let cols = b.nrows();
+            let mut buf = vec![ZERO; stack.nrows() * cols];
+            if stack.nrows() > 0 && cols > 0 {
+                faer_matmul(
+                    MatMut::from_row_major_slice_mut(&mut buf, stack.nrows(), cols),
+                    Accum::Replace,
+                    stack,
+                    b.adjoint(),
+                    ONE,
+                    Par::Seq,
+                );
+            }
+            Some((cols, buf))
         })
         .collect();
     let rows = left_keyed(w);
@@ -368,53 +458,88 @@ pub(super) fn update_right(
         .enumerate()
         .for_each(|(s_out, (stack, data))| {
             let cols = stack.cols;
-            for (a_ch, entry) in stack.channels.iter().enumerate() {
-                let Some((row0, s_in)) = *entry else {
-                    continue;
-                };
-                let mut acc = Mat::<C64>::zeros(left.size(s_in), cols);
-                for p_in in 0..2 {
-                    let Some((t_in, ket)) = blocks.block(s_in, p_in) else {
+            if cols == 0 {
+                return;
+            }
+            BLOCK_Z_SCRATCH.with_borrow_mut(|y_buf| {
+                for (a_ch, entry) in stack.channels.iter().enumerate() {
+                    let Some((row0, s_in)) = *entry else {
                         continue;
                     };
-                    // y = Σ f · (rows of channel c in x[s_out, p_out]).
-                    let mut y = Mat::<C64>::zeros(env.bond.size(t_in), cols);
-                    let mut any = false;
-                    for p_out in 0..2 {
-                        let Some(xb) = &x[s_out * 2 + p_out] else {
+                    let n_in = left.size(s_in);
+                    for p_in in 0..2 {
+                        let Some((t_in, ket)) = blocks.block(s_in, p_in) else {
                             continue;
                         };
-                        let t_out = blocks.right_of[s_out * 2 + p_out].unwrap();
-                        for &(c, p, f) in &rows[a_ch * 2 + p_out] {
-                            if p != p_in {
-                                continue;
-                            }
-                            let Some((r, k)) = env.stacks[t_out].channels[c] else {
+                        let n_y = env.bond.size(t_in);
+                        let y_len = n_y * cols;
+                        let mut first: Option<(&[C64], C64)> = None;
+                        let mut used_buf = false;
+                        for p_out in 0..2 {
+                            let Some((x_cols, xb)) = &x[s_out * 2 + p_out] else {
                                 continue;
                             };
-                            debug_assert_eq!(k, t_in);
-                            y += faer::Scale(f) * xb.as_ref().subrows(r, y.nrows());
-                            any = true;
+                            debug_assert_eq!(*x_cols, cols);
+                            let t_out = blocks.right_of[s_out * 2 + p_out].unwrap();
+                            for &(c, p, f) in &rows[a_ch * 2 + p_out] {
+                                if p != p_in {
+                                    continue;
+                                }
+                                let Some((r, k)) = env.stacks[t_out].channels[c] else {
+                                    continue;
+                                };
+                                debug_assert_eq!(k, t_in);
+                                let part = &xb[r * cols..(r + n_y) * cols];
+                                if !used_buf {
+                                    if let Some((first_part, first_f)) = first {
+                                        if y_buf.len() < y_len {
+                                            y_buf.resize(y_len, ZERO);
+                                        }
+                                        let y_slice = &mut y_buf[..y_len];
+                                        y_slice.fill(ZERO);
+                                        axpy_fast(y_slice, first_part, first_f);
+                                        axpy_fast(y_slice, part, f);
+                                        used_buf = true;
+                                    } else {
+                                        first = Some((part, f));
+                                    }
+                                } else {
+                                    axpy_fast(&mut y_buf[..y_len], part, f);
+                                }
+                            }
+                        }
+                        if used_buf {
+                            faer_matmul(
+                                MatMut::from_row_major_slice_mut(
+                                    &mut data[row0 * cols..(row0 + n_in) * cols],
+                                    n_in,
+                                    cols,
+                                ),
+                                Accum::Add,
+                                ket,
+                                MatRef::from_row_major_slice(&y_buf[..y_len], n_y, cols),
+                                ONE,
+                                Par::Seq,
+                            );
+                        } else if let Some((part, f)) = first {
+                            faer_matmul(
+                                MatMut::from_row_major_slice_mut(
+                                    &mut data[row0 * cols..(row0 + n_in) * cols],
+                                    n_in,
+                                    cols,
+                                ),
+                                Accum::Add,
+                                ket,
+                                MatRef::from_row_major_slice(part, n_y, cols),
+                                f,
+                                Par::Seq,
+                            );
                         }
                     }
-                    if any {
-                        acc += matmul(ket, y.as_ref());
-                    }
                 }
-                write_rows(data, cols, row0, acc.as_ref());
-            }
+            });
         });
     out
-}
-
-/// Copy `m` into rows `row0 ..` of a row-major matrix with `cols` columns.
-fn write_rows(data: &mut [C64], cols: usize, row0: usize, m: MatRef<'_, C64>) {
-    for r in 0..m.nrows() {
-        let dst = &mut data[(row0 + r) * cols..][..cols];
-        for (c, d) in dst.iter_mut().enumerate() {
-            *d = m[(r, c)];
-        }
-    }
 }
 
 /// Where the allowed blocks of a one- or two-site tensor sit in its
@@ -425,10 +550,10 @@ pub(super) struct Layout {
     pub(super) rows: Vec<(usize, usize, usize, usize)>,
     /// `cols[s · phys + P] = (row block, column, right sector)` for each
     /// allowed block.
-    cols: Vec<Option<(usize, usize, usize)>>,
-    phys: usize,
-    left: Sectors,
-    right: Sectors,
+    pub(super) cols: Vec<Option<(usize, usize, usize)>>,
+    pub(super) phys: usize,
+    pub(super) left: Sectors,
+    pub(super) right: Sectors,
     pub(super) len: usize,
 }
 
@@ -445,10 +570,12 @@ impl Layout {
         let mut rows = Vec::new();
         let mut cols = vec![None; left.len() * phys];
         let mut offset = 0;
+        let mut label_buf = vec![0i64; charges.len()];
         for s in 0..left.len() {
             let mut width = 0;
             for (p, c) in charge.iter().enumerate() {
-                if let Some(t) = right.find(&charges.add(left.label(s), c)) {
+                charges.add_into(left.label(s), c, &mut label_buf);
+                if let Some(t) = right.find(&label_buf) {
                     cols[s * phys + p] = Some((rows.len(), width, t));
                     width += right.size(t);
                 }
@@ -723,87 +850,162 @@ impl<'a> BlockOp<'a> {
     }
 }
 
-impl LinearOperator<C64> for BlockOp<'_> {
-    fn apply(&self, x: &[C64], out: &mut [C64]) {
+struct Step1Task<'a> {
+    s: usize,
+    d: usize,
+    offset: usize,
+    width: usize,
+    r0: usize,
+    part: &'a mut [C64],
+}
+
+struct Step23Task<'a> {
+    r0: usize,
+    m: usize,
+    width: usize,
+    blocks: &'a [Out],
+    part: &'a mut [C64],
+}
+
+impl BlockOp<'_> {
+    fn apply_with_y(&self, x: &[C64], out: &mut [C64], y: &mut [C64]) {
         let plan = &self.plan;
         let rows = &plan.layout.rows;
-        // Step 1: Y_s = L_s Θ_s, one product per left sector.
-        let mut y = vec![ZERO; plan.y_len];
-        let mut y_parts = Vec::with_capacity(rows.len());
-        let mut rest = y.as_mut_slice();
-        for (k, &(_, _, _, width)) in rows.iter().enumerate() {
-            let (head, tail) = rest.split_at_mut(plan.y[k].1 * width);
-            y_parts.push(head);
+        // Step 1: Y_s = L_s Θ_s, chunked over left-stack rows so few large
+        // sectors still expose full multi-core parallelism.
+        let mut step1_tasks: Vec<Step1Task<'_>> = Vec::with_capacity(rows.len());
+        let mut rest = &mut *y;
+        for (k, &(s, d, offset, width)) in rows.iter().enumerate() {
+            let height = plan.y[k].1;
+            let (mut head, tail) = rest.split_at_mut(height * width);
             rest = tail;
+            if height == 0 || width == 0 {
+                continue;
+            }
+            let mut r0 = 0;
+            while r0 < height {
+                let h = LEFT_CHUNK_ROWS.min(height - r0);
+                let (chunk, next) = head.split_at_mut(h * width);
+                step1_tasks.push(Step1Task {
+                    s,
+                    d,
+                    offset,
+                    width,
+                    r0,
+                    part: chunk,
+                });
+                head = next;
+                r0 += h;
+            }
         }
-        y_parts
-            .into_par_iter()
-            .zip(rows.par_iter())
-            .for_each(|(part, &(s, d, offset, width))| {
-                let theta = MatRef::from_row_major_slice(&x[offset..][..d * width], d, width);
-                let stack = self.left.stack(s);
-                faer_matmul(
-                    MatMut::from_row_major_slice_mut(part, stack.nrows(), width),
-                    Accum::Replace,
-                    stack,
-                    theta,
-                    ONE,
-                    Par::Seq,
-                );
-            });
+        step1_tasks.into_par_iter().for_each(|t| {
+            let h = t.part.len() / t.width;
+            let theta = MatRef::from_row_major_slice(
+                &x[t.offset..][..t.d * t.width],
+                t.d,
+                t.width,
+            );
+            let stack = self.left.stack(t.s).subrows(t.r0, h);
+            faer_matmul(
+                MatMut::from_row_major_slice_mut(t.part, h, t.width),
+                Accum::Replace,
+                stack,
+                theta,
+                ONE,
+                Par::Seq,
+            );
+        });
 
-        // Steps 2 and 3, one row block of the output per task.
-        let mut out_parts = Vec::with_capacity(rows.len());
+        let y: &[C64] = &*y;
+        // Steps 2 and 3, chunked into fixed-height strips of `BLOCK_ROWS` rows
+        // so large sectors parallelize across threads and keep `z` L1-resident.
+        let mut step23_tasks: Vec<Step23Task<'_>> = Vec::with_capacity(rows.len());
         let mut rest = out;
-        for &(_, d, _, width) in rows {
-            let (head, tail) = rest.split_at_mut(d * width);
-            out_parts.push(head);
+        for (&(_, d, _, width), blocks) in rows.iter().zip(&plan.out) {
+            let (mut head, tail) = rest.split_at_mut(d * width);
             rest = tail;
+            if d == 0 || width == 0 {
+                continue;
+            }
+            let mut r0 = 0;
+            while r0 < d {
+                let m = BLOCK_ROWS.min(d - r0);
+                let (chunk, next) = head.split_at_mut(m * width);
+                step23_tasks.push(Step23Task {
+                    r0,
+                    m,
+                    width,
+                    blocks: blocks.as_slice(),
+                    part: chunk,
+                });
+                head = next;
+                r0 += m;
+            }
         }
-        out_parts
-            .into_par_iter()
-            .zip(rows.par_iter().zip(&plan.out))
-            .for_each(|(part, (&(_, d, _, width), blocks))| {
+        step23_tasks.into_par_iter().for_each(|t| {
+            let (r0, m, width, blocks, part) = (t.r0, t.m, t.width, t.blocks, t.part);
                 part.fill(ZERO);
-                for block in blocks {
-                    let stack = self.right.stack(block.t);
-                    if block.copies.is_empty() || stack.nrows() == 0 {
-                        continue;
-                    }
-                    let k = stack.nrows();
-                    let mut z = vec![ZERO; d * k];
-                    for c in &block.copies {
-                        for r in 0..d {
-                            let src = &y[c.y + r * c.stride..][..c.cols];
-                            let dst = &mut z[r * k + c.z_col..][..c.cols];
-                            for (o, v) in dst.iter_mut().zip(src) {
-                                *o += c.f * v;
+                BLOCK_Z_SCRATCH.with_borrow_mut(|z_buf| {
+                    for block in blocks {
+                        let stack = self.right.stack(block.t);
+                        if block.copies.is_empty() || stack.nrows() == 0 {
+                            continue;
+                        }
+                        let k = stack.nrows();
+                        let z_len = m * k;
+                        if z_buf.len() < z_len {
+                            z_buf.resize(z_len, ZERO);
+                        }
+                        let z = &mut z_buf[..z_len];
+                        z.fill(ZERO);
+                        for c in &block.copies {
+                            for r in 0..m {
+                                let src = &y[c.y + (r0 + r) * c.stride..][..c.cols];
+                                let dst = &mut z[r * k + c.z_col..][..c.cols];
+                                axpy_fast(dst, src, c.f);
                             }
                         }
+                        let n = stack.ncols();
+                        let len = (m - 1) * width + n;
+                        // A strided row-major view, built as the transpose of a
+                        // column-major one: faer 0.24's
+                        // `from_row_major_slice_with_stride_mut` swaps the
+                        // strides.
+                        let dst = MatMut::from_column_major_slice_with_stride_mut(
+                            &mut part[block.column..][..len],
+                            n,
+                            m,
+                            width,
+                        )
+                        .transpose_mut();
+                        faer_matmul(
+                            dst,
+                            Accum::Replace,
+                            MatRef::from_row_major_slice(z, m, k),
+                            stack,
+                            ONE,
+                            Par::Seq,
+                        );
                     }
-                    let n = stack.ncols();
-                    let len = (d - 1) * width + n;
-                    // A strided row-major view, built as the transpose of a
-                    // column-major one: faer 0.24's
-                    // `from_row_major_slice_with_stride_mut` swaps the
-                    // strides.
-                    let dst = MatMut::from_column_major_slice_with_stride_mut(
-                        &mut part[block.column..][..len],
-                        n,
-                        d,
-                        width,
-                    )
-                    .transpose_mut();
-                    faer_matmul(
-                        dst,
-                        Accum::Replace,
-                        MatRef::from_row_major_slice(&z, d, k),
-                        stack,
-                        ONE,
-                        Par::Seq,
-                    );
-                }
+                });
             });
+    }
+}
+
+impl LinearOperator<C64> for BlockOp<'_> {
+    fn apply(&self, x: &[C64], out: &mut [C64]) {
+        let y_len = self.plan.y_len;
+        BLOCK_Y_SCRATCH.with(|cell| {
+            if let Ok(mut y_buf) = cell.try_borrow_mut() {
+                if y_buf.len() < y_len {
+                    y_buf.resize(y_len, ZERO);
+                }
+                self.apply_with_y(x, out, &mut y_buf[..y_len]);
+            } else {
+                let mut y_buf = vec![ZERO; y_len];
+                self.apply_with_y(x, out, &mut y_buf);
+            }
+        });
     }
 }
 

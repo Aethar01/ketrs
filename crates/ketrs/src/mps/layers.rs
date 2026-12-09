@@ -15,7 +15,8 @@ use super::linalg::{matmul, matmul_seq, right_svd, right_svd_seq};
 use super::{Mps, Tensor, ZERO, swap_matrix};
 use crate::circuit::{Operation, decompose_pauli_rotation};
 use crate::fusion::local_matrix;
-use faer::Mat;
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, Par};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 
@@ -219,18 +220,28 @@ impl Mps {
             1.0
         };
         let z = z.subcols(0, keep);
-        let new_left = if seq {
-            matmul_seq(g.as_ref(), z)
+        let mut left_data = vec![ZERO; left * 2 * keep];
+        let par_mode = if !seq && left * 2 * (2 * right) * keep >= 1 << 26 {
+            faer::get_global_parallelism()
         } else {
-            matmul(g.as_ref(), z)
+            Par::Seq
         };
-        let new_left =
-            Mat::<C64>::from_fn(new_left.nrows(), keep, |r, c| new_left[(r, c)] * rescale);
-        let new_right = z.adjoint().to_owned();
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut left_data, left * 2, keep),
+            Accum::Replace,
+            g.as_ref(),
+            z,
+            C64::new(rescale, 0.0),
+            par_mode,
+        );
         Updated {
             bond: i,
-            left: Tensor::from_matrix(new_left.as_ref(), left, keep),
-            right: Tensor::from_matrix(new_right.as_ref(), keep, right),
+            left: Tensor {
+                left,
+                right: keep,
+                data: left_data,
+            },
+            right: Tensor::from_adjoint_matrix(z, keep, right),
             lambda: s[..keep].iter().map(|x| x * rescale).collect(),
             discarded: if total > 0.0 {
                 (total - kept) / total

@@ -396,8 +396,8 @@ impl Mps {
     }
 
     /// [`expand_right_bases`](Mps::expand_right_bases) for a symmetric MPS,
-    /// with its mixed environment block-sparse.
-    pub(super) fn expand_right_symmetric(&mut self, mpo: &Mpo) {
+    /// with its mixed environment block-sparse. Returns total added directions.
+    pub(super) fn expand_right_symmetric(&mut self, mpo: &Mpo) -> usize {
         let n = self.n_qubits();
         self.move_center(0);
         let caps = self.sector_caps();
@@ -407,6 +407,7 @@ impl Mps {
         let mut placed: Option<Placement> = None;
         // ψ's own sectors of the bond right of the site.
         let mut ket_right = self.symmetry.as_ref().unwrap().bonds[n].clone();
+        let mut added_total = 0;
         for i in (1..n).rev() {
             let ket = self.tensors[i].clone();
             let padded = placed
@@ -422,7 +423,7 @@ impl Mps {
                 let label = charges.sub(bond.label(s), &deltas[i][a]);
                 (0..2)
                     .filter_map(|p_out| {
-                        let t_bra = bra_right.find(&charges.add(&label, charges.site(i, p_out)))?;
+                        let t_bra = bra_right.find_add(&charges, &label, charges.site(i, p_out))?;
                         let mut acc = Mat::<C64>::zeros(bond.size(s), bra_right.size(t_bra));
                         let mut any = false;
                         for &(c, p_in, f) in &rows[a * 2 + p_out] {
@@ -433,7 +434,7 @@ impl Mps {
                                 continue;
                             };
                             debug_assert_eq!(*tb, t_bra);
-                            acc += faer::Scale(f) * matmul(blk, r.transpose());
+                            acc += faer::Scale(f) * matmul_seq(blk, r.transpose());
                             any = true;
                         }
                         any.then_some(Piece {
@@ -457,21 +458,30 @@ impl Mps {
                 index,
                 pieces,
             );
-            self.tensors[i] = Tensor::from_matrix(grown.as_ref(), placement.dim, padded.right);
-            self.symmetry.as_mut().unwrap().bonds[i] = sectors;
+            let added_here = placement.dim.saturating_sub(ket.left);
+            added_total += added_here;
+            if added_here > 0 || placed.is_some() {
+                self.tensors[i] = Tensor::from_matrix(grown.as_ref(), placement.dim, padded.right);
+                self.symmetry.as_mut().unwrap().bonds[i] = sectors;
+            }
             chain = next;
             ket_right = bond;
-            placed = Some(placement);
+            placed = if added_here > 0 {
+                Some(placement)
+            } else {
+                None
+            };
         }
         if let Some(p) = placed {
             self.tensors[0] = p.right(&self.tensors[0]);
         }
         self.center = 0;
+        added_total
     }
 
     /// [`expand_left_bases`](Mps::expand_left_bases) for a symmetric MPS,
-    /// with its mixed environment block-sparse.
-    pub(super) fn expand_left_symmetric(&mut self, mpo: &Mpo) {
+    /// with its mixed environment block-sparse. Returns total added directions.
+    pub(super) fn expand_left_symmetric(&mut self, mpo: &Mpo) -> usize {
         let n = self.n_qubits();
         self.move_center(n - 1);
         let caps = self.sector_caps();
@@ -481,6 +491,7 @@ impl Mps {
         let mut placed: Option<Placement> = None;
         // ψ's own sectors of the bond left of the site.
         let mut ket_left = self.symmetry.as_ref().unwrap().bonds[0].clone();
+        let mut added_total = 0;
         for i in 0..n - 1 {
             let ket = self.tensors[i].clone();
             let padded = placed
@@ -495,7 +506,7 @@ impl Mps {
                 let label = charges.sub(bond.label(t), &deltas[i + 1][b]);
                 (0..2)
                     .filter_map(|p_out| {
-                        let s_bra = bra_left.find(&charges.sub(&label, charges.site(i, p_out)))?;
+                        let s_bra = bra_left.find_sub(&charges, &label, charges.site(i, p_out))?;
                         let mut acc = Mat::<C64>::zeros(bond.size(t), bra_left.size(s_bra));
                         let mut any = false;
                         for &(a, p_in, f) in &rows[b * 2 + p_out] {
@@ -507,7 +518,7 @@ impl Mps {
                                 continue;
                             };
                             debug_assert_eq!(*sb, s_bra);
-                            acc += faer::Scale(f) * matmul(blk.transpose(), l.transpose());
+                            acc += faer::Scale(f) * matmul_seq(blk.transpose(), l.transpose());
                             any = true;
                         }
                         any.then_some(Piece {
@@ -533,16 +544,25 @@ impl Mps {
                 index,
                 pieces,
             );
-            self.tensors[i] = Tensor::from_matrix(grown.transpose(), padded.left, placement.dim);
-            self.symmetry.as_mut().unwrap().bonds[i + 1] = sectors;
+            let added_here = placement.dim.saturating_sub(ket.right);
+            added_total += added_here;
+            if added_here > 0 || placed.is_some() {
+                self.tensors[i] = Tensor::from_matrix(grown.transpose(), padded.left, placement.dim);
+                self.symmetry.as_mut().unwrap().bonds[i + 1] = sectors;
+            }
             chain = next;
             ket_left = bond;
-            placed = Some(placement);
+            placed = if added_here > 0 {
+                Some(placement)
+            } else {
+                None
+            };
         }
         if let Some(p) = placed {
             self.tensors[n - 1] = p.left(&self.tensors[n - 1]);
         }
         self.center = n - 1;
+        added_total
     }
 
     /// [`split_perturbed`](Mps::split_perturbed) for a symmetric MPS: θ's

@@ -28,7 +28,8 @@ use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::statevector::eigen::EigenOptions;
 use crate::statevector::krylov::norm;
-use faer::{Mat, MatRef};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 
@@ -223,9 +224,10 @@ impl Mps {
         let found = op.lowest(&v0, lanczos);
         envs.check()?;
         let found = found?;
-        let (energy, x, solved) = (found.value, op.unpack(found.vector), found.converged);
-        let theta = MatRef::from_row_major_slice(&x, l * 2, 2 * r);
+        let (energy, solved) = (found.value, found.converged);
         if noise > 0.0 {
+            let x = op.unpack(found.vector);
+            let theta = MatRef::from_row_major_slice(&x, l * 2, 2 * r);
             let perturbation = match absorb {
                 Absorb::Right => left_perturbation(&*envs.left(i)?, &mpo.sites[i], &x, l, r),
                 Absorb::Left => {
@@ -233,7 +235,11 @@ impl Mps {
                 }
             };
             self.split_perturbed(i, theta, &perturbation, noise, absorb);
+        } else if let Some(layout) = op.layout() {
+            self.split_symmetric_compact(i, &found.vector, layout, absorb);
         } else {
+            let x = op.unpack(found.vector);
+            let theta = MatRef::from_row_major_slice(&x, l * 2, 2 * r);
             self.split(i, theta, absorb);
         }
         Ok((energy, solved))
@@ -457,11 +463,23 @@ fn right_perturbation(env: &Env, w: &MpoSite, theta: &[C64], l: usize, r: usize)
 /// Two neighbouring sites contracted, row-major `(l, p, q, r)` to match
 /// [`Effective`](super::effective::Effective).
 pub(super) fn two_site_vector(a: &Tensor, b: &Tensor) -> Vec<C64> {
-    let theta = matmul(a.as_left_matrix(), b.as_right_matrix());
-    (0..theta.nrows())
-        .flat_map(|row| (0..theta.ncols()).map(move |col| (row, col)))
-        .map(|(row, col)| theta[(row, col)])
-        .collect()
+    let (rows, cols) = (a.left * 2, 2 * b.right);
+    let mut out = vec![super::ZERO; rows * cols];
+    let flops = rows * a.right * cols;
+    let par_mode = if flops >= 1 << 26 {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    };
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut out, rows, cols),
+        Accum::Replace,
+        a.as_left_matrix(),
+        b.as_right_matrix(),
+        super::ONE,
+        par_mode,
+    );
+    out
 }
 
 /// The environment of sites `< i + 1` from that of sites `< i`, site `i`'s

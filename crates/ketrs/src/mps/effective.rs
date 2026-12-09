@@ -28,7 +28,7 @@ const ONE: C64 = C64::new(1.0, 0.0);
 
 /// Left-bond rows per chunk. Fixed, so results don't depend on the number
 /// of threads.
-const ROWS: usize = 4;
+const ROWS: usize = 16;
 
 /// The effective Hamiltonian of one site (`phys = 2`) or two (`phys = 4`).
 pub(super) struct Effective {
@@ -96,10 +96,14 @@ impl Effective {
         let m = out.len() / (phys * r);
         let (y, z) = (&mut scratch.y, &mut scratch.z);
 
-        y.resize(m * lb * phys * r, ZERO);
+        let y_len = m * lb * phys * r;
+        if y.len() < y_len {
+            y.resize(y_len, ZERO);
+        }
+        let y_slice = &mut y[..y_len];
         let left = &self.left[first * lb * self.l..(first + m) * lb * self.l];
         matmul(
-            MatMut::from_row_major_slice_mut(y, m * lb, phys * r),
+            MatMut::from_row_major_slice_mut(y_slice, m * lb, phys * r),
             Accum::Replace,
             MatRef::from_row_major_slice(left, m * lb, self.l),
             x,
@@ -107,17 +111,19 @@ impl Effective {
             Par::Seq,
         );
 
-        z.clear();
-        z.resize(m * phys * rb * r, ZERO);
+        let z_len = m * phys * rb * r;
+        if z.len() < z_len {
+            z.resize(z_len, ZERO);
+        }
+        let z_slice = &mut z[..z_len];
+        z_slice.fill(ZERO);
         for row in 0..m {
             for (key, terms) in self.rows.iter().enumerate() {
                 let (c, p) = (key / phys, key % phys);
-                let z_row = &mut z[((row * phys + p) * rb + c) * r..][..r];
+                let z_row = &mut z_slice[((row * phys + p) * rb + c) * r..][..r];
                 for &(a, p_in, f) in terms {
-                    let y_row = &y[(row * lb + a) * phys * r + p_in * r..][..r];
-                    for (zv, yv) in z_row.iter_mut().zip(y_row) {
-                        *zv += f * yv;
-                    }
+                    let y_row = &y_slice[(row * lb + a) * phys * r + p_in * r..][..r];
+                    axpy_fast(z_row, y_row, f);
                 }
             }
         }
@@ -125,11 +131,45 @@ impl Effective {
         matmul(
             MatMut::from_row_major_slice_mut(out, m * phys, r),
             Accum::Replace,
-            MatRef::from_row_major_slice(z, m * phys, rb * r),
+            MatRef::from_row_major_slice(z_slice, m * phys, rb * r),
             self.right.as_ref(),
             ONE,
             Par::Seq,
         );
+    }
+}
+
+/// `dst += f * src`, fast-pathing common Pauli/MPO factors `±1`, `±i`, and real `f`.
+#[inline]
+pub(super) fn axpy_fast(dst: &mut [C64], src: &[C64], f: C64) {
+    if f == ONE {
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            *zv += yv;
+        }
+    } else if f == C64::new(-1.0, 0.0) {
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            *zv -= yv;
+        }
+    } else if f == C64::new(0.0, 1.0) {
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            zv.re -= yv.im;
+            zv.im += yv.re;
+        }
+    } else if f == C64::new(0.0, -1.0) {
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            zv.re += yv.im;
+            zv.im -= yv.re;
+        }
+    } else if f.im == 0.0 {
+        let fr = f.re;
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            zv.re += fr * yv.re;
+            zv.im += fr * yv.im;
+        }
+    } else {
+        for (zv, &yv) in dst.iter_mut().zip(src) {
+            *zv += f * yv;
+        }
     }
 }
 

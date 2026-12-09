@@ -70,11 +70,23 @@ impl Mps {
                 .collect(),
         };
 
+        // Track bond dimensions when GSE last added 0 directions so stabilized
+        // states don't re-run GSE or rebuild environments on subsequent steps.
+        let mut gse_done_right: Option<Vec<usize>> = None;
+        let mut gse_done_left: Option<Vec<usize>> = None;
+
         for _ in 0..steps {
-            let growing = self.bond_dimensions().iter().zip(&caps).any(|(d, c)| d < c);
-            if growing {
-                self.expand_right_bases(&mpo, &envs)?;
-                stale = true;
+            let cur_bonds = self.bond_dimensions();
+            let growing_right = cur_bonds.iter().zip(&caps).any(|(d, c)| d < c);
+            if growing_right && gse_done_right.as_ref() != Some(&cur_bonds) {
+                let added = self.expand_right_bases(&mpo, &envs)?;
+                if added > 0 {
+                    stale = true;
+                    gse_done_right = None;
+                    gse_done_left = None;
+                } else {
+                    gse_done_right = Some(cur_bonds);
+                }
             }
             if stale {
                 for i in (0..n - 1).rev() {
@@ -93,10 +105,18 @@ impl Mps {
                 envs.release_right(i + 1);
             }
             // Sweep left: the centre starts at site n − 1.
-            if growing {
-                self.expand_left_bases(&mpo, &envs)?;
-                for i in 0..n - 1 {
-                    envs.update_left(i, self, &mpo)?;
+            let cur_bonds = self.bond_dimensions();
+            let growing_left = cur_bonds.iter().zip(&caps).any(|(d, c)| d < c);
+            if growing_left && gse_done_left.as_ref() != Some(&cur_bonds) {
+                let added = self.expand_left_bases(&mpo, &envs)?;
+                if added > 0 {
+                    for i in 0..n - 1 {
+                        envs.update_left(i, self, &mpo)?;
+                    }
+                    gse_done_left = None;
+                    gse_done_right = None;
+                } else {
+                    gse_done_left = Some(cur_bonds);
                 }
             }
             for i in (0..n - 1).rev() {
@@ -134,8 +154,12 @@ impl Mps {
         let evolved = op.evolve(&mut x, t);
         envs.check()?;
         evolved?;
-        let x = op.unpack(x);
-        self.split(i, MatRef::from_row_major_slice(&x, l * 2, 2 * r), absorb);
+        if let Some(layout) = op.layout() {
+            self.split_symmetric_compact(i, &x, layout, absorb);
+        } else {
+            let x = op.unpack(x);
+            self.split(i, MatRef::from_row_major_slice(&x, l * 2, 2 * r), absorb);
+        }
         Ok(())
     }
 

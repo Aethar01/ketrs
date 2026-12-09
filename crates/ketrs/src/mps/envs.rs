@@ -276,6 +276,16 @@ pub(super) enum Op<'a> {
 }
 
 impl Op<'_> {
+    /// The compact block layout for symmetric operators, or `None` for dense ones.
+    pub(super) fn layout(&self) -> Option<&blocks::Layout> {
+        match self {
+            Op::Blocks(op) => Some(op.layout()),
+            #[cfg(feature = "gpu")]
+            Op::GpuBlocks(op) => Some(op.layout()),
+            _ => None,
+        }
+    }
+
     /// The vector this operator acts on for a dense tensor, row-major
     /// `(l, P, r)`: the tensor itself, or for a block operator only its
     /// allowed blocks.

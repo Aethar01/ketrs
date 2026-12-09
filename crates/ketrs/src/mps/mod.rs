@@ -457,19 +457,34 @@ impl Mps {
             Absorb::Left => (true, false),
             Absorb::Right => (false, true),
         };
-        let left_tensor = Mat::<C64>::from_fn(left * 2, keep, |r, c| {
-            if s_left {
-                u[(r, c)] * weight(c)
-            } else {
-                u[(r, c)]
+        let mut left_data = Vec::with_capacity(left * 2 * keep);
+        for r in 0..left * 2 {
+            for c in 0..keep {
+                left_data.push(if s_left {
+                    u[(r, c)] * weight(c)
+                } else {
+                    u[(r, c)]
+                });
             }
-        });
-        let right_tensor = Mat::<C64>::from_fn(keep, 2 * right, |r, c| {
-            let vh = v[(c, r)].conj();
-            if s_right { weight(r) * vh } else { vh }
-        });
-        self.tensors[i] = Tensor::from_matrix(left_tensor.as_ref(), left, keep);
-        self.tensors[i + 1] = Tensor::from_matrix(right_tensor.as_ref(), keep, right);
+        }
+        let mut right_data = Vec::with_capacity(keep * 2 * right);
+        for r in 0..keep {
+            let w = if s_right { weight(r) } else { ONE };
+            for c in 0..2 * right {
+                let vh = v[(c, r)].conj();
+                right_data.push(if s_right { w * vh } else { vh });
+            }
+        }
+        self.tensors[i] = Tensor {
+            left,
+            right: keep,
+            data: left_data,
+        };
+        self.tensors[i + 1] = Tensor {
+            left: keep,
+            right,
+            data: right_data,
+        };
         self.center = if s_left { i } else { i + 1 };
     }
 

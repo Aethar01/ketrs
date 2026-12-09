@@ -126,8 +126,13 @@ impl<'a> PeriodicSiteBlocks<'a> {
     ) -> Self {
         debug_assert_eq!((left.dim(), right.dim()), (a.left, a.right));
         let shift = [sym.site_shift(q, 0), sym.site_shift(q, 1)];
+        let mut label_buf = vec![0i64; sym.charges.len()];
         let right_of: Vec<Option<usize>> = (0..left.len() * 2)
-            .map(|k| right.find(&sym.charges.add(left.label(k / 2), &shift[k % 2])))
+            .map(|k| {
+                sym.charges
+                    .add_into(left.label(k / 2), &shift[k % 2], &mut label_buf);
+                right.find(&label_buf)
+            })
             .collect();
         let mut left_of = vec![None; right.len() * 2];
         for (k, &t_opt) in right_of.iter().enumerate() {
@@ -241,10 +246,12 @@ impl PeriodicLayout {
         let mut rows = Vec::new();
         let mut cols = vec![None; left.len() * phys];
         let mut offset = 0;
+        let mut label_buf = vec![0i64; charges.len()];
         for s in 0..left.len() {
             let mut width = 0;
             for (p, sh) in shifts.iter().enumerate() {
-                if let Some(t) = right.find(&charges.add(left.label(s), sh)) {
+                charges.add_into(left.label(s), sh, &mut label_buf);
+                if let Some(t) = right.find(&label_buf) {
                     cols[s * phys + p] = Some((rows.len(), width, t));
                     width += right.size(t);
                 }

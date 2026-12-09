@@ -120,6 +120,10 @@ impl Charges {
         &self.charges
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.charges.len()
+    }
+
     /// The label of qubit `q` in state `p`.
     pub(super) fn site(&self, q: usize, p: usize) -> &[i64] {
         &self.site[q][p]
@@ -140,6 +144,22 @@ impl Charges {
 
     pub(super) fn sub(&self, a: &[i64], b: &[i64]) -> Label {
         self.combine(a, b, |x, y| x - y)
+    }
+
+    /// Write `a + b` (reduced per charge) into `out` without allocating.
+    pub(super) fn add_into(&self, a: &[i64], b: &[i64], out: &mut [i64]) {
+        debug_assert_eq!(out.len(), self.charges.len());
+        for (i, c) in self.charges.iter().enumerate() {
+            out[i] = c.reduce(a[i] + b[i]);
+        }
+    }
+
+    /// Write `a - b` (reduced per charge) into `out` without allocating.
+    pub(super) fn sub_into(&self, a: &[i64], b: &[i64], out: &mut [i64]) {
+        debug_assert_eq!(out.len(), self.charges.len());
+        for (i, c) in self.charges.iter().enumerate() {
+            out[i] = c.reduce(a[i] - b[i]);
+        }
     }
 
     fn combine(&self, a: &[i64], b: &[i64], f: impl Fn(i64, i64) -> i64) -> Label {
@@ -206,6 +226,38 @@ impl Sectors {
     /// The sector with `label`, if the bond has one.
     pub(super) fn find(&self, label: &[i64]) -> Option<usize> {
         self.labels.binary_search_by(|l| (**l).cmp(label)).ok()
+    }
+
+    /// The sector with `charges.add(a, b)`, avoiding heap allocation for up to
+    /// 32 charges.
+    pub(super) fn find_add(&self, charges: &Charges, a: &[i64], b: &[i64]) -> Option<usize> {
+        let k = charges.len();
+        if k <= 32 {
+            let mut buf = [0i64; 32];
+            let slice = &mut buf[..k];
+            charges.add_into(a, b, slice);
+            self.find(slice)
+        } else {
+            let mut buf = vec![0i64; k];
+            charges.add_into(a, b, &mut buf);
+            self.find(&buf)
+        }
+    }
+
+    /// The sector with `charges.sub(a, b)`, avoiding heap allocation for up to
+    /// 32 charges.
+    pub(super) fn find_sub(&self, charges: &Charges, a: &[i64], b: &[i64]) -> Option<usize> {
+        let k = charges.len();
+        if k <= 32 {
+            let mut buf = [0i64; 32];
+            let slice = &mut buf[..k];
+            charges.sub_into(a, b, slice);
+            self.find(slice)
+        } else {
+            let mut buf = vec![0i64; k];
+            charges.sub_into(a, b, &mut buf);
+            self.find(&buf)
+        }
     }
 }
 

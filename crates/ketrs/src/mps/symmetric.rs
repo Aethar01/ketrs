@@ -475,6 +475,177 @@ impl Mps {
         };
     }
 
+    /// [`split_symmetric`](Self::split_symmetric) directly from a compact
+    /// two-site vector and its [`Layout`](super::blocks::Layout), without
+    /// scattering to a dense `4 l r` matrix or copying through intermediate
+    /// dense factor matrices.
+    pub(super) fn split_symmetric_compact(
+        &mut self,
+        i: usize,
+        compact: &[C64],
+        layout: &super::blocks::Layout,
+        absorb: Absorb,
+    ) {
+        let sym = self.symmetry.as_ref().expect("a symmetric MPS");
+        let (left, right) = (&sym.bonds[i], &sym.bonds[i + 2]);
+        let (l_dim, r_dim) = (left.dim(), right.dim());
+        debug_assert_eq!(layout.phys, 4);
+        debug_assert_eq!(layout.left.dim(), l_dim);
+        debug_assert_eq!(layout.right.dim(), r_dim);
+
+        let mut row_groups: std::collections::BTreeMap<Label, Vec<(usize, usize)>> =
+            Default::default();
+        for s in 0..left.len() {
+            for p in 0..2 {
+                let label = sym.charges.add(left.label(s), sym.charges.site(i, p));
+                row_groups.entry(label).or_default().push((s, p));
+            }
+        }
+        let mut col_groups: std::collections::BTreeMap<Label, Vec<(usize, usize)>> =
+            Default::default();
+        for q2 in 0..2 {
+            for t in 0..right.len() {
+                let label = sym.charges.sub(right.label(t), sym.charges.site(i + 1, q2));
+                col_groups.entry(label).or_default().push((q2, t));
+            }
+        }
+
+        type PieceList = Vec<(usize, usize)>;
+        let mut matched: Vec<(Label, PieceList, PieceList)> = Vec::new();
+        let mut col_iter = col_groups.into_iter().peekable();
+        for (label, r_pieces) in row_groups {
+            while col_iter.next_if(|(l, _)| *l < label).is_some() {}
+            if let Some((_, c_pieces)) = col_iter.next_if(|(l, _)| *l == label) {
+                matched.push((label, r_pieces, c_pieces));
+            }
+        }
+
+        let factors: Vec<_> = matched
+            .par_iter()
+            .map(|(_, r_pieces, c_pieces)| {
+                let nrows: usize = r_pieces.iter().map(|&(s, _)| left.size(s)).sum();
+                let ncols: usize = c_pieces.iter().map(|&(_, t)| right.size(t)).sum();
+                let mut block = Mat::<C64>::zeros(nrows, ncols);
+                let mut r0 = 0;
+                for &(s, p) in r_pieces {
+                    let ds = left.size(s);
+                    let mut c0 = 0;
+                    for &(q2, t) in c_pieces {
+                        let dt = right.size(t);
+                        if let Some((rb, col_off, t_check)) = layout.cols[s * 4 + p * 2 + q2] {
+                            debug_assert_eq!(t_check, t);
+                            let (_, _, offset, width) = layout.rows[rb];
+                            for a in 0..ds {
+                                let src = &compact[offset + a * width + col_off..][..dt];
+                                for (b, &v) in src.iter().enumerate() {
+                                    block[(r0 + a, c0 + b)] = v;
+                                }
+                            }
+                        }
+                        c0 += dt;
+                    }
+                    r0 += ds;
+                }
+                thin_svd_seq(block.as_ref())
+            })
+            .collect();
+
+        let total: f64 = factors
+            .iter()
+            .flat_map(|(_, s, _)| s.iter())
+            .map(|x| x * x)
+            .sum();
+        let mut ranked: Vec<(f64, usize, usize)> = factors
+            .iter()
+            .enumerate()
+            .flat_map(|(b, (_, s, _))| s.iter().enumerate().map(move |(j, &x)| (x, b, j)))
+            .collect();
+        ranked.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+        let above = ranked.iter().take_while(|r| r.0 > 0.0).count().max(1);
+        ranked.truncate(above);
+        let values: Vec<f64> = ranked.iter().map(|r| r.0).collect();
+        let keep = keep_count(&values, total, &self.options).min(values.len());
+        let mut counts = vec![0usize; factors.len()];
+        for &(_, b, _) in &ranked[..keep] {
+            counts[b] += 1;
+        }
+        let kept: f64 = factors
+            .iter()
+            .zip(&counts)
+            .flat_map(|((_, s, _), &k)| &s[..k])
+            .map(|x| x * x)
+            .sum();
+        if total > 0.0 {
+            self.truncation_error += (total - kept) / total;
+        }
+        let rescale = if kept > 0.0 {
+            (total / kept).sqrt()
+        } else {
+            1.0
+        };
+        let (left_scale, right_scale) = match absorb {
+            Absorb::Left => (Some(rescale), None),
+            Absorb::Right => (None, Some(rescale)),
+        };
+
+        let bond: usize = counts.iter().sum();
+        let mut a_data = vec![ZERO; l_dim * 2 * bond];
+        let mut b_data = vec![ZERO; bond * 2 * r_dim];
+        let mut entries = Vec::with_capacity(matched.len());
+        let mut at = 0;
+        for (blk, ((label, r_pieces, c_pieces), (u, s, v))) in
+            matched.into_iter().zip(factors).enumerate()
+        {
+            let k = counts[blk];
+            if k == 0 {
+                continue;
+            }
+            let mut r0 = 0;
+            for (s_sec, p) in r_pieces {
+                let rs = left.range(s_sec);
+                let ds = rs.len();
+                for (a, l) in rs.enumerate() {
+                    let dst = &mut a_data[(l * 2 + p) * bond + at..][..k];
+                    for (j, d) in dst.iter_mut().enumerate() {
+                        let w = left_scale.map_or(1.0, |sc| sc * s[j]);
+                        *d = u[(r0 + a, j)] * w;
+                    }
+                }
+                r0 += ds;
+            }
+            let mut c0 = 0;
+            for (q2, t_sec) in c_pieces {
+                let rt = right.range(t_sec);
+                let dt = rt.len();
+                for j in 0..k {
+                    let w = right_scale.map_or(1.0, |sc| sc * s[j]);
+                    let dst = &mut b_data[(at + j) * (2 * r_dim) + q2 * r_dim + rt.start..][..dt];
+                    for (b, d) in dst.iter_mut().enumerate() {
+                        *d = v[(c0 + b, j)].conj() * w;
+                    }
+                }
+                c0 += dt;
+            }
+            entries.push((label, k));
+            at += k;
+        }
+        self.tensors[i] = Tensor {
+            left: l_dim,
+            right: bond,
+            data: a_data,
+        };
+        self.tensors[i + 1] = Tensor {
+            left: bond,
+            right: r_dim,
+            data: b_data,
+        };
+        self.symmetry.as_mut().unwrap().bonds[i + 1] = Sectors::new(entries);
+        self.center = match absorb {
+            Absorb::Left => i,
+            Absorb::Right => i + 1,
+        };
+    }
+
     /// Move the centre of a symmetric MPS one site right, keeping every
     /// direction: an exact change of basis within each sector.
     pub(super) fn shift_right(&mut self) {

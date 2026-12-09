@@ -33,12 +33,12 @@ pub(super) const EXPAND_TOLERANCE: f64 = 1e-10;
 impl Mps {
     /// Enlarge every bond's right basis with the directions of `H|ψ⟩`,
     /// leaving the state the same and right-canonical with the centre at
-    /// site 0. No bond grows past `max_bond`. With `envs` on a GPU, the
+    /// site 0. No bond grows past `max_bond`. Returns the total number of
+    /// directions added across all bonds. With `envs` on a GPU, the
     /// channels and their factorisation are computed there.
-    pub(super) fn expand_right_bases(&mut self, mpo: &Mpo, envs: &Envs) -> Result<(), Error> {
+    pub(super) fn expand_right_bases(&mut self, mpo: &Mpo, envs: &Envs) -> Result<usize, Error> {
         if self.symmetry.is_some() {
-            self.expand_right_symmetric(mpo);
-            return Ok(());
+            return Ok(self.expand_right_symmetric(mpo));
         }
         let n = self.n_qubits();
         self.move_center(0);
@@ -46,6 +46,7 @@ impl Mps {
         let mut chain = chain(envs)?;
         // Columns added to the right bond of the site to the left.
         let mut added = 0;
+        let mut added_total = 0;
         for i in (1..n).rev() {
             let ket = &self.tensors[i];
             let (l, r) = (ket.left, ket.right + added);
@@ -55,6 +56,11 @@ impl Mps {
             let room = useful(i, n, max_bond).min(2 * r).saturating_sub(l);
             let new_rows = chain.right(i, ket, mpo, padded.as_right_matrix(), room)?;
             let k = new_rows.nrows();
+            added_total += k;
+            if added == 0 && k == 0 {
+                chain.advance_right(ket)?;
+                continue;
+            }
             let mut data = padded.data;
             for row in 0..k {
                 for col in 0..2 * r {
@@ -70,29 +76,31 @@ impl Mps {
             self.tensors[i] = expanded;
             added = k;
         }
-        let first = &self.tensors[0];
-        self.tensors[0] = pad_right(first, first.right + added);
+        if added > 0 {
+            let first = &self.tensors[0];
+            self.tensors[0] = pad_right(first, first.right + added);
+        }
         self.center = 0;
-        Ok(())
+        Ok(added_total)
     }
 
     /// The mirror of [`expand_right_bases`](Mps::expand_right_bases):
     /// enlarge every bond's left basis with the directions of `H|ψ⟩`,
     /// leaving the state the same and left-canonical with the centre at the
-    /// last site.
+    /// last site. Returns the total number of directions added across all bonds.
     // The chain needs each site's index as well as its tensor, which is
     // replaced as the loop goes.
     #[allow(clippy::needless_range_loop)]
-    pub(super) fn expand_left_bases(&mut self, mpo: &Mpo, envs: &Envs) -> Result<(), Error> {
+    pub(super) fn expand_left_bases(&mut self, mpo: &Mpo, envs: &Envs) -> Result<usize, Error> {
         if self.symmetry.is_some() {
-            self.expand_left_symmetric(mpo);
-            return Ok(());
+            return Ok(self.expand_left_symmetric(mpo));
         }
         let n = self.n_qubits();
         self.move_center(n - 1);
         let max_bond = self.options.max_bond;
         let mut chain = chain(envs)?;
         let mut added = 0;
+        let mut added_total = 0;
         for i in 0..n - 1 {
             let ket = &self.tensors[i];
             let (l, r) = (ket.left + added, ket.right);
@@ -102,6 +110,11 @@ impl Mps {
             let room = useful(i + 1, n, max_bond).min(2 * l).saturating_sub(r);
             let new_cols = chain.left(i, ket, mpo, basis, room)?;
             let k = new_cols.nrows();
+            added_total += k;
+            if added == 0 && k == 0 {
+                chain.advance_left(ket)?;
+                continue;
+            }
             let expanded = Mat::<C64>::from_fn(2 * l, r + k, |row, col| {
                 if col < r {
                     padded.data[row * r + col]
@@ -114,10 +127,12 @@ impl Mps {
             self.tensors[i] = expanded;
             added = k;
         }
-        let last = &self.tensors[n - 1];
-        self.tensors[n - 1] = pad_left(last, last.left + added);
+        if added > 0 {
+            let last = &self.tensors[n - 1];
+            self.tensors[n - 1] = pad_left(last, last.left + added);
+        }
         self.center = n - 1;
-        Ok(())
+        Ok(added_total)
     }
 }
 
