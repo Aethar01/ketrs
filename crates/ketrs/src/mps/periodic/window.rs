@@ -900,36 +900,72 @@ impl<'a> WindowEnvs<'a> {
         #[cfg(feature = "gpu")]
         let (gpu_norm, gpu_ham) = match &self.gpu {
             Some((ctx, scratch)) => {
-                let norm_spec = norm_stacked.gpu_spec();
-                let gn = super::gpu::GpuLocalOp::new(
-                    ctx,
-                    scratch,
-                    l_eff,
-                    r_eff,
-                    phys,
-                    std::slice::from_ref(&norm_spec),
-                )
-                .ok()
-                .flatten();
+                let solver_dim = layout
+                    .as_ref()
+                    .map_or(l_eff * phys * r_eff, |lay| lay.len);
+                if solver_dim < super::gpu::GPU_MIN_DIM {
+                    (None, None)
+                } else {
+                    let gn = if n_is_identity || norm_stacked.k == 0 {
+                        None
+                    } else {
+                        let norm_spec = norm_stacked.gpu_spec();
+                        if super::gpu::specs_flops(
+                            l_eff,
+                            r_eff,
+                            phys,
+                            std::slice::from_ref(&norm_spec),
+                        ) >= super::gpu::GPU_MIN_FLOPS
+                        {
+                            super::gpu::GpuLocalOp::new(
+                                ctx,
+                                scratch,
+                                super::gpu::OpSlot::Norm,
+                                l_eff,
+                                r_eff,
+                                phys,
+                                std::slice::from_ref(&norm_spec),
+                            )
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        }
+                    };
 
-                let mut ham_specs: Vec<super::gpu::GpuTermSpec<'_>> = Vec::new();
-                for op in &mpo_ops {
-                    for ch in &op.chunks {
-                        ham_specs.push(op.chunk_gpu_spec(ch));
+                    let mut ham_specs: Vec<super::gpu::GpuTermSpec<'_>> = Vec::new();
+                    for op in &mpo_ops {
+                        if let Some(spec) = op.gpu_spec() {
+                            ham_specs.push(spec);
+                        }
                     }
-                }
-                if scalar_op.k > 0 {
-                    ham_specs.push(scalar_op.gpu_spec());
-                }
-                for op in &string_ops {
-                    if op.k > 0 {
-                        ham_specs.push(op.gpu_spec());
+                    if scalar_op.k > 0 {
+                        ham_specs.push(scalar_op.gpu_spec());
                     }
+                    for op in &string_ops {
+                        if op.k > 0 {
+                            ham_specs.push(op.gpu_spec());
+                        }
+                    }
+                    let gh = if super::gpu::specs_flops(l_eff, r_eff, phys, &ham_specs)
+                        >= super::gpu::GPU_MIN_FLOPS
+                    {
+                        super::gpu::GpuLocalOp::new(
+                            ctx,
+                            scratch,
+                            super::gpu::OpSlot::Ham,
+                            l_eff,
+                            r_eff,
+                            phys,
+                            &ham_specs,
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    (gn, gh)
                 }
-                let gh = super::gpu::GpuLocalOp::new(ctx, scratch, l_eff, r_eff, phys, &ham_specs)
-                    .ok()
-                    .flatten();
-                (gn, gh)
             }
             None => (None, None),
         };
@@ -1153,6 +1189,21 @@ impl LocalProblem {
     ) -> Result<(crate::statevector::eigen::Ritz<C64>, Option<f64>), Error> {
         if self.n_is_identity {
             let dim = v0.len();
+            #[cfg(feature = "gpu")]
+            if self.layout.is_none()
+                && let Some(gpu) = &self.ham_op.gpu
+            {
+                let nrm = crate::statevector::krylov::norm(v0);
+                let u0: Vec<C64> = if nrm > 0.0 {
+                    v0.iter().map(|&a| a / nrm).collect()
+                } else {
+                    let mut u = vec![ZERO; dim];
+                    u[0] = ONE;
+                    u
+                };
+                let ritz = gpu.lowest(&u0, options)?;
+                return Ok((ritz, Some(f64::INFINITY)));
+            }
             if self.short_ring || dim <= 16 {
                 let (ritz, init_e) = super::solver::solve_generalized_lowest(
                     &self.ham_linear_op(),
@@ -1245,6 +1296,13 @@ impl LocalProblem {
             return Ok(None);
         }
         if self.n_is_identity {
+            #[cfg(feature = "gpu")]
+            if self.layout.is_none()
+                && let Some(gpu) = &self.ham_op.gpu
+            {
+                gpu.evolve(x, dt)?;
+                return Ok(None);
+            }
             super::solver::evolve_generalized(
                 &self.ham_linear_op(),
                 &self.norm_linear_op(),
@@ -2830,9 +2888,9 @@ impl StackedPairOp {
         }
         super::gpu::GpuTermSpec {
             n_l: self.k,
-            l_stack: &self.l_stack,
+            l_stack: std::borrow::Cow::Borrowed(&self.l_stack),
             n_r: self.k,
-            r_stack: &self.r_stack,
+            r_stack: std::borrow::Cow::Borrowed(&self.r_stack),
             rows,
         }
     }
@@ -2851,12 +2909,6 @@ struct MpoModeChunk {
     n_r: usize,
     /// Pre-flattened non-zero mix instructions `(sl, p_in, sr, p_out, coeff)`.
     mix: Vec<(usize, usize, usize, usize, C64)>,
-    #[cfg(feature = "gpu")]
-    ck: usize,
-    #[cfg(feature = "gpu")]
-    l_slot: Vec<Option<usize>>,
-    #[cfg(feature = "gpu")]
-    r_slot: Vec<Option<usize>>,
 }
 
 const MPO_MODE_TILE: usize = 8;
@@ -2870,11 +2922,7 @@ struct BatchedMpoOp {
     phys: usize,
     k: usize,
     lb: usize,
-    #[cfg(feature = "gpu")]
-    rb: usize,
     chunks: Vec<MpoModeChunk>,
-    #[cfg(feature = "gpu")]
-    rows: Rows,
 }
 
 fn mat_is_nonzero(m: &Mat<C64>) -> bool {
@@ -2957,12 +3005,6 @@ impl BatchedMpoOp {
                         r_stack,
                         n_r,
                         mix,
-                        #[cfg(feature = "gpu")]
-                        ck,
-                        #[cfg(feature = "gpu")]
-                        l_slot,
-                        #[cfg(feature = "gpu")]
-                        r_slot,
                     });
                 }
             }
@@ -2973,11 +3015,7 @@ impl BatchedMpoOp {
             phys,
             k,
             lb,
-            #[cfg(feature = "gpu")]
-            rb,
             chunks,
-            #[cfg(feature = "gpu")]
-            rows,
         }
     }
 
@@ -3075,36 +3113,56 @@ impl BatchedMpoOp {
         }
     }
 
+    /// Merge all CPU cache-tiled mode chunks into one GPU operator term so the
+    /// GPU executes 3 large passes instead of `3 * chunks` sequential ones.
     #[cfg(feature = "gpu")]
-    fn chunk_gpu_spec<'a>(&self, ch: &'a MpoModeChunk) -> super::gpu::GpuTermSpec<'a> {
-        let mut rows: Vec<Vec<(usize, usize, C64)>> = vec![Vec::new(); ch.n_r * self.phys];
-        for mr in 0..ch.ck {
-            let l_base = mr * self.lb;
-            let r_base = mr * self.rb;
-            for (key, terms) in self.rows.iter().enumerate() {
-                if terms.is_empty() {
-                    continue;
-                }
-                let (c, p_out) = (key / self.phys, key % self.phys);
-                let Some(sr) = ch.r_slot[r_base + c] else {
-                    continue;
-                };
-                let dst = &mut rows[sr * self.phys + p_out];
-                for &(a, p_in, f) in terms {
-                    let Some(sl) = ch.l_slot[l_base + a] else {
-                        continue;
-                    };
-                    dst.push((sl, p_in, f));
-                }
+    fn gpu_spec(&self) -> Option<super::gpu::GpuTermSpec<'_>> {
+        if self.chunks.is_empty() {
+            return None;
+        }
+        if self.chunks.len() == 1 {
+            let ch = &self.chunks[0];
+            if ch.n_l == 0 || ch.n_r == 0 {
+                return None;
             }
+            let mut rows: Vec<Vec<(usize, usize, C64)>> = vec![Vec::new(); ch.n_r * self.phys];
+            for &(sl, p_in, sr, p_out, f) in &ch.mix {
+                rows[sr * self.phys + p_out].push((sl, p_in, f));
+            }
+            return Some(super::gpu::GpuTermSpec {
+                n_l: ch.n_l,
+                l_stack: std::borrow::Cow::Borrowed(&ch.l_stack),
+                n_r: ch.n_r,
+                r_stack: std::borrow::Cow::Borrowed(&ch.r_stack),
+                rows,
+            });
         }
-        super::gpu::GpuTermSpec {
-            n_l: ch.n_l,
-            l_stack: &ch.l_stack,
-            n_r: ch.n_r,
-            r_stack: &ch.r_stack,
+        let total_n_l: usize = self.chunks.iter().map(|ch| ch.n_l).sum();
+        let total_n_r: usize = self.chunks.iter().map(|ch| ch.n_r).sum();
+        if total_n_l == 0 || total_n_r == 0 {
+            return None;
+        }
+        let mut l_stack = Vec::with_capacity(total_n_l * self.l * self.l);
+        let mut r_stack = Vec::with_capacity(total_n_r * self.r * self.r);
+        let mut rows: Vec<Vec<(usize, usize, C64)>> = vec![Vec::new(); total_n_r * self.phys];
+        let mut l_off = 0usize;
+        let mut r_off = 0usize;
+        for ch in &self.chunks {
+            l_stack.extend_from_slice(&ch.l_stack);
+            r_stack.extend_from_slice(&ch.r_stack);
+            for &(sl, p_in, sr, p_out, f) in &ch.mix {
+                rows[(r_off + sr) * self.phys + p_out].push((l_off + sl, p_in, f));
+            }
+            l_off += ch.n_l;
+            r_off += ch.n_r;
+        }
+        Some(super::gpu::GpuTermSpec {
+            n_l: total_n_l,
+            l_stack: std::borrow::Cow::Owned(l_stack),
+            n_r: total_n_r,
+            r_stack: std::borrow::Cow::Owned(r_stack),
             rows,
-        }
+        })
     }
 }
 
@@ -3119,7 +3177,7 @@ impl LinearOperator<C64> for LocalNormOp {
     fn apply(&self, x: &[C64], out: &mut [C64]) {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu
-            && gpu.apply(x, out)
+            && gpu.try_apply(x, out)
         {
             return;
         }
@@ -3265,9 +3323,9 @@ impl StackedStringOp {
         }
         super::gpu::GpuTermSpec {
             n_l: self.k,
-            l_stack: &self.l_stack,
+            l_stack: std::borrow::Cow::Borrowed(&self.l_stack),
             n_r: self.k,
-            r_stack: &self.r_stack,
+            r_stack: std::borrow::Cow::Borrowed(&self.r_stack),
             rows,
         }
     }
@@ -3292,7 +3350,7 @@ impl LinearOperator<C64> for LocalHamOp {
         }
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu
-            && gpu.apply(x, out)
+            && gpu.try_apply(x, out)
         {
             return;
         }
