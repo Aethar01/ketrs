@@ -3,7 +3,7 @@
 use crate::error::Error;
 use ash::vk;
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 fn gpu_err(what: &str) -> impl Fn(vk::Result) -> Error + '_ {
     move |e| Error::Gpu(format!("{what}: {e}"))
@@ -273,6 +273,81 @@ impl Drop for InstanceGuard {
     }
 }
 
+/// Maximum size of a cached host-visible staging buffer (64 MiB). Larger
+/// transfers stream in chunks of this size rather than pinning multi-GiB
+/// staging allocations on the context.
+const STAGING_CAP: u64 = 64 * 1024 * 1024;
+
+/// A Vulkan buffer and its backing memory, without an `Arc<GpuContext>` so
+/// the context itself can cache staging buffers without a reference cycle.
+struct RawBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    mapped: Option<*mut u8>,
+    coherent: bool,
+}
+
+// SAFETY: accessed only under a `Mutex` while no GPU work using it is in flight.
+unsafe impl Send for RawBuffer {}
+
+impl RawBuffer {
+    /// Destroy the Vulkan buffer and free its memory.
+    ///
+    /// # Safety
+    /// No GPU work may still reference this buffer.
+    unsafe fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            if self.mapped.take().is_some() {
+                device.unmap_memory(self.memory);
+            }
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Exclusive access to a cached staging buffer on [`GpuContext`].
+pub(crate) struct StagingLock<'a> {
+    ctx: &'a GpuContext,
+    guard: MutexGuard<'a, Option<RawBuffer>>,
+}
+
+impl StagingLock<'_> {
+    pub(crate) fn buffer(&self) -> vk::Buffer {
+        self.guard.as_ref().expect("staging allocated").buffer
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.guard.as_ref().expect("staging allocated").size
+    }
+
+    pub(crate) fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        let raw = self.guard.as_mut().expect("staging allocated");
+        let ptr = raw.mapped.expect("host-visible staging buffer");
+        assert!(len as u64 <= raw.size);
+        // SAFETY: exclusive access via `&mut self`, mapped for `raw.size`
+        // bytes, and no GPU work is running.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    }
+
+    pub(crate) fn mapped(&self, len: usize) -> Result<&[u8], Error> {
+        let raw = self.guard.as_ref().expect("staging allocated");
+        let ptr = raw.mapped.expect("host-visible staging buffer");
+        assert!(len as u64 <= raw.size);
+        if !raw.coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(raw.memory)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: the memory is mapped and the GPU has finished with it.
+            unsafe { self.ctx.device.invalidate_mapped_memory_ranges(&range) }
+                .map_err(gpu_err("reading GPU memory"))?;
+        }
+        // SAFETY: the mapping covers `raw.size` bytes and no GPU work is running.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
 /// A Vulkan compute device able to run ketrs's statevector kernels.
 ///
 /// Creating one loads the system Vulkan driver and picks a GPU, preferring
@@ -300,6 +375,10 @@ pub struct GpuContext {
     tile_bits: u32,
     name: String,
     command_pool: vk::CommandPool,
+    /// Persistent primary command buffer and fence reused across submissions
+    /// under `lock`.
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
     pub(crate) descriptor_layout: vk::DescriptorSetLayout,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pipelines: Vec<vk::Pipeline>,
@@ -312,6 +391,10 @@ pub struct GpuContext {
     /// buffer device addresses.
     cv_pipelines: Vec<vk::Pipeline>,
     pub(crate) descriptor_pool: vk::DescriptorPool,
+    /// Cached staging buffers for host <-> device transfers, capped at
+    /// [`STAGING_CAP`]. Always locked *before* `lock`.
+    upload_staging: Mutex<Option<RawBuffer>>,
+    download_staging: Mutex<Option<RawBuffer>>,
     /// Serialises the command pool, descriptor pool and queue, which Vulkan
     /// requires to be externally synchronised.
     pub(crate) lock: Mutex<()>,
@@ -429,6 +512,8 @@ impl GpuContext {
             ),
             name,
             command_pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipelines: Vec::new(),
@@ -436,6 +521,8 @@ impl GpuContext {
             mps_pipelines: Vec::new(),
             cv_pipelines: Vec::new(),
             descriptor_pool: vk::DescriptorPool::null(),
+            upload_staging: Mutex::new(None),
+            download_staging: Mutex::new(None),
             lock: Mutex::new(()),
         };
         ctx.create_objects(family)?;
@@ -566,6 +653,18 @@ impl GpuContext {
                 )
                 .map_err(gpu_err("creating command pool"))?;
 
+            self.cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(gpu_err("allocating command buffer"))?[0];
+            self.fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(gpu_err("creating fence"))?;
+
             // 0: the state (its first chunk); 1: parameters; 2: reduction
             // output; 3: a partner state, for kernels combining two states;
             // 4 and 5: the device addresses of the state's and partner's
@@ -600,65 +699,68 @@ impl GpuContext {
                 )
                 .map_err(gpu_err("creating pipeline layout"))?;
 
-            let tile = TILE_SHADERS
-                .iter()
-                .find(|(bits, _)| *bits == self.tile_bits)
-                .expect("a compiled tile size")
-                .1;
-            // Pipelines in kernel order, each as [double, single] ×
-            // [single-buffer, chunked]; variants the device can't use are
-            // null.
-            for (index, spv) in SHADERS
-                .into_iter()
-                .chain([tile, LANCZOS_SHADERS])
-                .flat_map(|variants| variants.into_iter().flatten())
-                .enumerate()
-            {
-                let (single, chunked) = (index / 2 % 2 == 1, index % 2 == 1);
-                if (chunked && !self.chunks_supported) || (!single && !self.f64_supported) {
-                    self.pipelines.push(vk::Pipeline::null());
-                    continue;
-                }
-                let pipeline = self.compute_pipeline(spv, self.pipeline_layout)?;
-                self.pipelines.push(pipeline);
-            }
+            let cache = d
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .map_err(gpu_err("creating pipeline cache"))?;
 
-            if self.f64_supported && self.chunks_supported {
-                let push = [vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .offset(0)
-                    .size(MPS_PUSH_BYTES)];
-                self.mps_layout = d
-                    .create_pipeline_layout(
-                        &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
-                        None,
-                    )
-                    .map_err(gpu_err("creating pipeline layout"))?;
-                for spv in MPS_SHADERS {
-                    let pipeline = self.compute_pipeline(spv, self.mps_layout)?;
-                    self.mps_pipelines.push(pipeline);
+            let build_pipelines = (|| -> Result<(), Error> {
+                let tile = TILE_SHADERS
+                    .iter()
+                    .find(|(bits, _)| *bits == self.tile_bits)
+                    .expect("a compiled tile size")
+                    .1;
+                // Pipelines in kernel order, each as [double, single] ×
+                // [single-buffer, chunked]; variants the device can't use are
+                // null.
+                let all_spvs: Vec<&[u8]> = SHADERS
+                    .into_iter()
+                    .chain([tile, LANCZOS_SHADERS])
+                    .flat_map(|variants| variants.into_iter().flatten())
+                    .collect();
+                let mut active_indices = Vec::with_capacity(all_spvs.len());
+                let mut active_spvs = Vec::with_capacity(all_spvs.len());
+                for (index, &spv) in all_spvs.iter().enumerate() {
+                    let (single, chunked) = (index / 2 % 2 == 1, index % 2 == 1);
+                    if (chunked && !self.chunks_supported) || (!single && !self.f64_supported) {
+                        continue;
+                    }
+                    active_indices.push(index);
+                    active_spvs.push(spv);
                 }
-                // CV pipelines are optional: a compilation failure on an exotic
-                // driver disables CV GPU kernels without impacting qubit GPU use.
-                let mut cv_ok = Vec::with_capacity(CV_SHADERS.len());
-                let mut cv_failed = false;
-                for spv in CV_SHADERS {
-                    match self.compute_pipeline(spv, self.mps_layout) {
-                        Ok(pipeline) => cv_ok.push(pipeline),
-                        Err(_) => {
-                            cv_failed = true;
-                            break;
-                        }
+                self.pipelines = vec![vk::Pipeline::null(); all_spvs.len()];
+                let created =
+                    self.compute_pipelines(cache, &active_spvs, self.pipeline_layout)?;
+                for (index, pipeline) in active_indices.into_iter().zip(created) {
+                    self.pipelines[index] = pipeline;
+                }
+
+                if self.f64_supported && self.chunks_supported {
+                    let push = [vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .offset(0)
+                        .size(MPS_PUSH_BYTES)];
+                    self.mps_layout = self
+                        .device
+                        .create_pipeline_layout(
+                            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
+                            None,
+                        )
+                        .map_err(gpu_err("creating pipeline layout"))?;
+                    self.mps_pipelines =
+                        self.compute_pipelines(cache, &MPS_SHADERS, self.mps_layout)?;
+                    // CV pipelines are optional: a compilation failure on an exotic
+                    // driver disables CV GPU kernels without impacting qubit GPU use.
+                    if let Ok(pipes) = self.compute_pipelines(cache, &CV_SHADERS, self.mps_layout)
+                    {
+                        self.cv_pipelines = pipes;
                     }
                 }
-                if cv_failed {
-                    for p in cv_ok {
-                        d.destroy_pipeline(p, None);
-                    }
-                } else {
-                    self.cv_pipelines = cv_ok;
-                }
-            }
+                Ok(())
+            })();
+            self.device.destroy_pipeline_cache(cache, None);
+            build_pipelines?;
+
+            let d = &self.device;
 
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -676,31 +778,70 @@ impl GpuContext {
         Ok(())
     }
 
-    /// A compute pipeline from SPIR-V with entry point `main`.
-    fn compute_pipeline(
+    /// Compile a batch of compute pipelines from SPIR-V with entry point `main`,
+    /// sharing `cache`.
+    fn compute_pipelines(
         &self,
-        spv: &[u8],
+        cache: vk::PipelineCache,
+        spvs: &[&[u8]],
         layout: vk::PipelineLayout,
-    ) -> Result<vk::Pipeline, Error> {
+    ) -> Result<Vec<vk::Pipeline>, Error> {
+        if spvs.is_empty() {
+            return Ok(Vec::new());
+        }
         let d = &self.device;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))
-            .map_err(|e| Error::Gpu(format!("reading SPIR-V: {e}")))?;
-        // SAFETY: valid create infos on a live device; the module is
-        // destroyed once the pipeline holds it.
+        let mut modules = Vec::with_capacity(spvs.len());
+        // SAFETY: valid create infos on a live device; every module is
+        // destroyed before returning, even on error.
         unsafe {
-            let module = d
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                .map_err(gpu_err("creating shader module"))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = [vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(layout)];
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
-            d.destroy_shader_module(module, None);
-            Ok(result.map_err(|(_, e)| gpu_err("creating compute pipeline")(e))?[0])
+            for &spv in spvs {
+                let code = match ash::util::read_spv(&mut std::io::Cursor::new(spv)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        for m in modules {
+                            d.destroy_shader_module(m, None);
+                        }
+                        return Err(Error::Gpu(format!("reading SPIR-V: {e}")));
+                    }
+                };
+                match d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                ) {
+                    Ok(m) => modules.push(m),
+                    Err(e) => {
+                        for m in modules {
+                            d.destroy_shader_module(m, None);
+                        }
+                        return Err(gpu_err("creating shader module")(e));
+                    }
+                }
+            }
+            let infos: Vec<_> = modules
+                .iter()
+                .map(|&module| {
+                    let stage = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main");
+                    vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(layout)
+                })
+                .collect();
+            let result = d.create_compute_pipelines(cache, &infos, None);
+            for m in modules {
+                d.destroy_shader_module(m, None);
+            }
+            match result {
+                Ok(pipes) => Ok(pipes),
+                Err((partial, e)) => {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                    Err(gpu_err("creating compute pipeline")(e))
+                }
+            }
         }
     }
 
@@ -866,61 +1007,60 @@ impl GpuContext {
     pub(crate) fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<(), Error> {
         let _guard = self.lock.lock().expect("GPU lock poisoned");
         let d = &self.device;
-        // SAFETY: the pool is used only under the lock; the buffer and fence
-        // are freed before returning.
+        let cmd = self.cmd;
+        let fence = self.fence;
+        // SAFETY: `cmd`, `fence` and `queue` are externally synchronised by
+        // `lock`, and every submission waits on `fence` before returning.
         unsafe {
-            let cmd = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(self.command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(gpu_err("allocating command buffer"))?[0];
-            let result = (|| {
-                d.begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(gpu_err("resetting command buffer"))?;
+            d.reset_fences(&[fence])
+                .map_err(gpu_err("resetting fence"))?;
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(gpu_err("recording commands"))?;
+            record(cmd);
+            d.end_command_buffer(cmd)
                 .map_err(gpu_err("recording commands"))?;
-                record(cmd);
-                d.end_command_buffer(cmd)
-                    .map_err(gpu_err("recording commands"))?;
-                let fence = d
-                    .create_fence(&vk::FenceCreateInfo::default(), None)
-                    .map_err(gpu_err("creating fence"))?;
-                let cmds = [cmd];
-                let submitted = d
-                    .queue_submit(
-                        self.queue,
-                        &[vk::SubmitInfo::default().command_buffers(&cmds)],
-                        fence,
-                    )
-                    .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX));
-                d.destroy_fence(fence, None);
-                submitted.map_err(gpu_err("running GPU commands"))
-            })();
-            d.free_command_buffers(self.command_pool, &[cmd]);
-            result
+            let cmds = [cmd];
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                fence,
+            )
+            .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
+            .map_err(gpu_err("running GPU commands"))
         }
     }
 
-    /// A barrier making one dispatch's writes visible to the next.
+    /// A barrier making one dispatch's writes visible to the next, with access
+    /// flags matching the source and destination pipeline stages.
     pub(crate) fn barrier(
         &self,
         cmd: vk::CommandBuffer,
         src: vk::PipelineStageFlags,
         dst: vk::PipelineStageFlags,
     ) {
+        let mut src_access = vk::AccessFlags::empty();
+        if src.contains(vk::PipelineStageFlags::COMPUTE_SHADER) {
+            src_access |= vk::AccessFlags::SHADER_WRITE;
+        }
+        if src.contains(vk::PipelineStageFlags::TRANSFER) {
+            src_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+        let mut dst_access = vk::AccessFlags::empty();
+        if dst.contains(vk::PipelineStageFlags::COMPUTE_SHADER) {
+            dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        }
+        if dst.contains(vk::PipelineStageFlags::TRANSFER) {
+            dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        }
         let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE,
-            )];
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)];
         // SAFETY: recording into a command buffer in the recording state.
         unsafe {
             self.device.cmd_pipeline_barrier(
@@ -932,6 +1072,175 @@ impl GpuContext {
                 &[],
                 &[],
             )
+        }
+    }
+
+    /// Lock and grow (up to [`STAGING_CAP`]) the reusable upload staging buffer.
+    pub(crate) fn upload_staging(&self, bytes: u64) -> Result<StagingLock<'_>, Error> {
+        self.acquire_staging(
+            &self.upload_staging,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            Memory::Upload,
+        )
+    }
+
+    /// Lock and grow (up to [`STAGING_CAP`]) the reusable download staging buffer.
+    pub(crate) fn download_staging(&self, bytes: u64) -> Result<StagingLock<'_>, Error> {
+        self.acquire_staging(
+            &self.download_staging,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            Memory::Download,
+        )
+    }
+
+    fn acquire_staging<'a>(
+        &'a self,
+        slot: &'a Mutex<Option<RawBuffer>>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        memory: Memory,
+    ) -> Result<StagingLock<'a>, Error> {
+        let mut guard = slot.lock().expect("staging lock poisoned");
+        let needed = bytes.clamp(16, STAGING_CAP);
+        let fits = guard.as_ref().is_some_and(|b| b.size >= needed);
+        if !fits {
+            let target = needed.max(4096).next_power_of_two().min(STAGING_CAP);
+            if let Some(mut old) = guard.take() {
+                // SAFETY: all submissions are waited on and we hold the mutex.
+                unsafe { old.destroy(&self.device) };
+            }
+            *guard = Some(self.allocate_raw(target, usage, memory)?);
+        }
+        Ok(StagingLock { ctx: self, guard })
+    }
+
+    fn allocate_raw(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        memory: Memory,
+    ) -> Result<RawBuffer, Error> {
+        use vk::MemoryPropertyFlags as F;
+        let d = &self.device;
+        // Acceptable property sets, best first. For uploads, prefer host-visible
+        // device-local memory (ReBAR) so kernels reading parameters avoid PCIe.
+        let choices: &[F] = match memory {
+            Memory::Device => &[F::DEVICE_LOCAL],
+            Memory::Upload => &[
+                F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
+                F::HOST_VISIBLE | F::HOST_COHERENT,
+            ],
+            Memory::Download => &[
+                F::HOST_VISIBLE | F::HOST_CACHED | F::HOST_COHERENT,
+                F::HOST_VISIBLE | F::HOST_CACHED,
+                F::HOST_VISIBLE | F::HOST_COHERENT,
+            ],
+        };
+        let host = memory != Memory::Device;
+        // SAFETY: valid create infos; failures release what was created.
+        unsafe {
+            let buffer = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size.max(16))
+                        .usage(usage)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(gpu_err("creating buffer"))?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+
+            let mut allocated: Option<(vk::DeviceMemory, u32)> = None;
+            let mut last_err: Option<Error> = None;
+            for &flags in choices {
+                let Some(kind) = self.memory_type(req.memory_type_bits, flags) else {
+                    continue;
+                };
+                let is_rebar_upload =
+                    memory == Memory::Upload && flags.contains(F::DEVICE_LOCAL);
+                let heap = self.memory.memory_types[kind as usize].heap_index as usize;
+                if is_rebar_upload && self.memory.memory_heaps[heap].size < req.size {
+                    // Small BAR (e.g. 256 MiB): fall through to system RAM.
+                    continue;
+                }
+                if (memory == Memory::Device || is_rebar_upload)
+                    && let Err(e) = self.check_budget(kind, req.size)
+                {
+                    if is_rebar_upload {
+                        continue;
+                    }
+                    d.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+                let mut info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(kind);
+                if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+                    info = info.push_next(&mut flags_info);
+                }
+                match d.allocate_memory(&info, None) {
+                    Ok(m) => {
+                        allocated = Some((m, kind));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(Error::Gpu(format!(
+                            "allocating {} MiB of GPU memory: {e}",
+                            size >> 20
+                        )));
+                        // If a ReBAR allocation failed (e.g. BAR full), fall back
+                        // to regular host-visible memory; otherwise stop.
+                        if !is_rebar_upload {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((device_memory, kind)) = allocated else {
+                d.destroy_buffer(buffer, None);
+                return Err(
+                    last_err.unwrap_or_else(|| Error::Gpu("no suitable GPU memory type".into())),
+                );
+            };
+            let coherent = self.memory.memory_types[kind as usize]
+                .property_flags
+                .contains(F::HOST_COHERENT);
+            let mut raw = RawBuffer {
+                buffer,
+                memory: device_memory,
+                size,
+                mapped: None,
+                coherent,
+            };
+            if let Err(e) = d
+                .bind_buffer_memory(buffer, device_memory, 0)
+                .map_err(gpu_err("binding GPU memory"))
+            {
+                raw.destroy(d);
+                return Err(e);
+            }
+            if host {
+                match d
+                    .map_memory(
+                        device_memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                    .map_err(gpu_err("mapping GPU memory"))
+                {
+                    Ok(ptr) => raw.mapped = Some(ptr as *mut u8),
+                    Err(e) => {
+                        raw.destroy(d);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(raw)
         }
     }
 
@@ -1037,6 +1346,16 @@ impl Drop for GpuContext {
         unsafe {
             let d = &self.device;
             let _ = d.device_wait_idle();
+            if let Ok(mut slot) = self.upload_staging.lock()
+                && let Some(mut buf) = slot.take()
+            {
+                buf.destroy(d);
+            }
+            if let Ok(mut slot) = self.download_staging.lock()
+                && let Some(mut buf) = slot.take()
+            {
+                buf.destroy(d);
+            }
             for &p in self
                 .pipelines
                 .iter()
@@ -1049,6 +1368,7 @@ impl Drop for GpuContext {
             d.destroy_descriptor_pool(self.descriptor_pool, None);
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+            d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.command_pool, None);
             d.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -1101,88 +1421,15 @@ impl Buffer {
         usage: vk::BufferUsageFlags,
         memory: Memory,
     ) -> Result<Self, Error> {
-        use vk::MemoryPropertyFlags as F;
-        let d = &ctx.device;
-        // Acceptable property sets, best first.
-        let choices: &[F] = match memory {
-            Memory::Device => &[F::DEVICE_LOCAL],
-            Memory::Upload => &[F::HOST_VISIBLE | F::HOST_COHERENT],
-            Memory::Download => &[
-                F::HOST_VISIBLE | F::HOST_CACHED | F::HOST_COHERENT,
-                F::HOST_VISIBLE | F::HOST_CACHED,
-                F::HOST_VISIBLE | F::HOST_COHERENT,
-            ],
-        };
-        let host = memory != Memory::Device;
-        // SAFETY: valid create infos; failures release what was created.
-        unsafe {
-            let buffer = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(size.max(16))
-                        .usage(usage)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(gpu_err("creating buffer"))?;
-            let req = d.get_buffer_memory_requirements(buffer);
-            let Some(kind) = choices
-                .iter()
-                .find_map(|&flags| ctx.memory_type(req.memory_type_bits, flags))
-            else {
-                d.destroy_buffer(buffer, None);
-                return Err(Error::Gpu("no suitable GPU memory type".into()));
-            };
-            if memory == Memory::Device
-                && let Err(e) = ctx.check_budget(kind, req.size)
-            {
-                d.destroy_buffer(buffer, None);
-                return Err(e);
-            }
-            let mut flags = vk::MemoryAllocateFlagsInfo::default()
-                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let mut info = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(kind);
-            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
-                info = info.push_next(&mut flags);
-            }
-            let device_memory = match d.allocate_memory(&info, None) {
-                Ok(m) => m,
-                Err(e) => {
-                    d.destroy_buffer(buffer, None);
-                    return Err(Error::Gpu(format!(
-                        "allocating {} MiB of GPU memory: {e}",
-                        size >> 20
-                    )));
-                }
-            };
-            let coherent = ctx.memory.memory_types[kind as usize]
-                .property_flags
-                .contains(F::HOST_COHERENT);
-            let mut buf = Buffer {
-                ctx: ctx.clone(),
-                buffer,
-                memory: device_memory,
-                size,
-                mapped: None,
-                coherent,
-            };
-            d.bind_buffer_memory(buffer, device_memory, 0)
-                .map_err(gpu_err("binding GPU memory"))?;
-            if host {
-                buf.mapped = Some(
-                    d.map_memory(
-                        device_memory,
-                        0,
-                        vk::WHOLE_SIZE,
-                        vk::MemoryMapFlags::empty(),
-                    )
-                    .map_err(gpu_err("mapping GPU memory"))? as *mut u8,
-                );
-            }
-            Ok(buf)
-        }
+        let raw = ctx.allocate_raw(size, usage, memory)?;
+        Ok(Buffer {
+            ctx: ctx.clone(),
+            buffer: raw.buffer,
+            memory: raw.memory,
+            size: raw.size,
+            mapped: raw.mapped,
+            coherent: raw.coherent,
+        })
     }
 
     /// Copy `bytes` into a mapped buffer.

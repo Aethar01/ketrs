@@ -314,51 +314,13 @@ impl GpuStatevector {
         self.precision.amplitude_bytes()
     }
 
-    /// Amplitudes as this state stores them.
-    fn encode(&self, amplitudes: &[C64]) -> Vec<u8> {
-        match self.precision {
-            GpuPrecision::Double => bytes_of(amplitudes).to_vec(),
-            GpuPrecision::Single => amplitudes
-                .iter()
-                .flat_map(|a| [a.re as f32, a.im as f32])
-                .flat_map(f32::to_ne_bytes)
-                .collect(),
-        }
-    }
-
     /// The first `n` complex values in `buffer`, in this state's format.
-    /// Large reads are copied (and widened from single precision) on every
-    /// core, straight into uninitialised memory: one thread copying into a
-    /// zeroed vector managed only about 2.5 GB/s.
     fn read_values(&self, buffer: &Buffer, n: usize) -> Result<Vec<C64>, Error> {
-        const PIECE: usize = 1 << 16;
         let bytes = self.amplitude_bytes() as usize;
         let src = buffer.mapped(n * bytes)?;
-        let single = self.precision == GpuPrecision::Single;
-        let copy = |dst: &mut [MaybeUninit<C64>], src: &[u8]| {
-            for (d, s) in dst.iter_mut().zip(src.chunks_exact(bytes)) {
-                let value = if single {
-                    let re = f32::from_ne_bytes(s[..4].try_into().unwrap());
-                    let im = f32::from_ne_bytes(s[4..].try_into().unwrap());
-                    C64::new(re as f64, im as f64)
-                } else {
-                    let re = f64::from_ne_bytes(s[..8].try_into().unwrap());
-                    let im = f64::from_ne_bytes(s[8..].try_into().unwrap());
-                    C64::new(re, im)
-                };
-                d.write(value);
-            }
-        };
         let mut out = Vec::with_capacity(n);
-        let dst = &mut out.spare_capacity_mut()[..n];
-        if n <= PIECE {
-            copy(dst, src);
-        } else {
-            dst.par_chunks_mut(PIECE)
-                .zip(src.par_chunks(PIECE * bytes))
-                .for_each(|(dst, src)| copy(dst, src));
-        }
-        // SAFETY: every one of the first n elements was written above.
+        decode_values(src, &mut out.spare_capacity_mut()[..n], self.precision);
+        // SAFETY: every one of the first n elements was written by decode_values.
         unsafe { out.set_len(n) };
         Ok(out)
     }
@@ -370,7 +332,12 @@ impl GpuStatevector {
 
     /// Set the state to basis state `index`.
     fn set_basis(&self, index: usize) -> Result<(), Error> {
-        let one = self.encode(&[C64::new(1.0, 0.0)]);
+        let one_f64 = [C64::new(1.0, 0.0)];
+        let one_f32 = [1.0f32.to_ne_bytes(), 0.0f32.to_ne_bytes()].concat();
+        let one: &[u8] = match self.precision {
+            GpuPrecision::Double => bytes_of(&one_f64),
+            GpuPrecision::Single => &one_f32,
+        };
         let (chunk, offset) = (index >> self.chunk_bits, index & (self.chunk_len() - 1));
         self.ctx.submit(|cmd| {
             // SAFETY: recording transfers into this state's buffers.
@@ -388,65 +355,124 @@ impl GpuStatevector {
                     cmd,
                     self.chunks[chunk].buffer,
                     offset as u64 * self.amplitude_bytes(),
-                    &one,
+                    one,
                 );
             }
         })
     }
 
     fn upload(&self, amplitudes: &[C64]) -> Result<(), Error> {
-        let mut staging = Buffer::new(
-            &self.ctx,
-            amplitudes.len() as u64 * self.amplitude_bytes(),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            Memory::Upload,
-        )?;
-        staging.write(&self.encode(amplitudes));
-        let size = self.amplitude_bytes() << self.chunk_bits;
-        self.ctx.submit(|cmd| {
-            for (i, chunk) in self.chunks.iter().enumerate() {
-                let region = [vk::BufferCopy::default()
-                    .src_offset(i as u64 * size)
-                    .size(size)];
-                // SAFETY: the staging buffer holds every chunk in order.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, staging.buffer, chunk.buffer, &region)
-                };
-            }
-        })
+        let amp_bytes = self.amplitude_bytes() as usize;
+        let total_bytes = amplitudes.len() as u64 * amp_bytes as u64;
+        let mut staging = self.ctx.upload_staging(total_bytes)?;
+        let max_amps = (staging.capacity() as usize) / amp_bytes;
+        let chunk_len = self.chunk_len();
+        let chunk_mask = chunk_len - 1;
+        let staging_buf = staging.buffer();
+
+        let mut offset = 0;
+        while offset < amplitudes.len() {
+            let count = (amplitudes.len() - offset).min(max_amps);
+            encode_into(
+                &amplitudes[offset..offset + count],
+                staging.as_mut_slice(count * amp_bytes),
+                self.precision,
+            );
+            self.ctx.submit(|cmd| {
+                let mut copied = 0;
+                while copied < count {
+                    let global = offset + copied;
+                    let chunk_idx = global >> self.chunk_bits;
+                    let in_chunk = global & chunk_mask;
+                    let n = (count - copied).min(chunk_len - in_chunk);
+                    let region = [vk::BufferCopy::default()
+                        .src_offset((copied * amp_bytes) as u64)
+                        .dst_offset((in_chunk * amp_bytes) as u64)
+                        .size((n * amp_bytes) as u64)];
+                    // SAFETY: staging and destination chunk cover the copied range.
+                    unsafe {
+                        self.ctx.device.cmd_copy_buffer(
+                            cmd,
+                            staging_buf,
+                            self.chunks[chunk_idx].buffer,
+                            &region,
+                        );
+                    }
+                    copied += n;
+                }
+            })?;
+            offset += count;
+        }
+        Ok(())
     }
 
     /// Copy `(index, count)` ranges of amplitudes back to the CPU, each
     /// within one chunk, concatenated.
     fn download_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<C64>, Error> {
         let total: usize = ranges.iter().map(|&(_, n)| n).sum();
-        let bytes = self.amplitude_bytes();
-        let staging = Buffer::new(
-            &self.ctx,
-            total as u64 * bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            Memory::Download,
-        )?;
-        self.ctx.submit(|cmd| {
-            let mut dst = 0u64;
-            for &(index, count) in ranges {
-                let chunk = &self.chunks[index >> self.chunk_bits];
-                let region = [vk::BufferCopy::default()
-                    .src_offset((index & (self.chunk_len() - 1)) as u64 * bytes)
-                    .dst_offset(dst)
-                    .size(count as u64 * bytes)];
-                // SAFETY: ranges lie within their chunk and the staging buffer.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, chunk.buffer, staging.buffer, &region)
-                };
-                dst += count as u64 * bytes;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let amp_bytes = self.amplitude_bytes() as usize;
+        let staging = self.ctx.download_staging((total * amp_bytes) as u64)?;
+        let max_amps = (staging.capacity() as usize) / amp_bytes;
+        let chunk_mask = self.chunk_len() - 1;
+        let staging_buf = staging.buffer();
+
+        let mut out = Vec::with_capacity(total);
+        let mut written = 0usize;
+        let mut range_idx = 0usize;
+        let mut range_off = 0usize;
+        let mut copies: Vec<(usize, usize, usize, usize)> = Vec::new();
+        while range_idx < ranges.len() {
+            copies.clear();
+            let mut batch_amps = 0usize;
+            while range_idx < ranges.len() && batch_amps < max_amps {
+                let (base, count) = ranges[range_idx];
+                let rem = count - range_off;
+                let take = rem.min(max_amps - batch_amps);
+                let index = base + range_off;
+                copies.push((
+                    index >> self.chunk_bits,
+                    index & chunk_mask,
+                    batch_amps,
+                    take,
+                ));
+                batch_amps += take;
+                range_off += take;
+                if range_off == count {
+                    range_idx += 1;
+                    range_off = 0;
+                }
             }
-        })?;
-        self.read_values(&staging, total)
+            self.ctx.submit(|cmd| {
+                for &(chunk_idx, in_chunk, dst_amp, count) in &copies {
+                    let region = [vk::BufferCopy::default()
+                        .src_offset((in_chunk * amp_bytes) as u64)
+                        .dst_offset((dst_amp * amp_bytes) as u64)
+                        .size((count * amp_bytes) as u64)];
+                    // SAFETY: ranges lie within their chunk and the staging buffer.
+                    unsafe {
+                        self.ctx.device.cmd_copy_buffer(
+                            cmd,
+                            self.chunks[chunk_idx].buffer,
+                            staging_buf,
+                            &region,
+                        );
+                    }
+                }
+            })?;
+            let src = staging.mapped(batch_amps * amp_bytes)?;
+            decode_values(
+                src,
+                &mut out.spare_capacity_mut()[written..written + batch_amps],
+                self.precision,
+            );
+            written += batch_amps;
+        }
+        // SAFETY: every one of the first `total` elements was written above.
+        unsafe { out.set_len(total) };
+        Ok(out)
     }
 
     /// Download the amplitudes.
@@ -552,7 +578,7 @@ impl GpuStatevector {
         }])
     }
 
-    /// `(weight with qubit = 1, total weight)`.
+    /// `(weight with qubit = 1, total weight)`, computed in a single reduction pass.
     fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
         if qubit >= self.n_qubits {
             return Err(Error::QubitOutOfRange {
@@ -560,10 +586,22 @@ impl GpuStatevector {
                 n_qubits: self.n_qubits,
             });
         }
-        let one = C64::new(1.0, 0.0);
-        let total = self.reduce(&[(0, vec![(0, one)])])?.re;
-        let z = self.reduce(&[(0, vec![(1 << qubit, one)])])?.re;
-        Ok((((total - z) / 2.0).max(0.0), total))
+        let units = self.len() as u32;
+        let groups = Kernel::Expect.groups(units) as usize;
+        self.ensure_buffers(&[], groups * self.amplitude_bytes() as usize)?;
+        self.submit_dispatches(&[(
+            Kernel::Expect,
+            Push {
+                a: 1 << qubit,
+                b: 0,
+                c: 0,
+                units,
+                offset: 0,
+                chunk_bits: 0,
+            },
+        )])?;
+        let sum: C64 = self.read_output(groups)?.iter().sum();
+        Ok((sum.im.max(0.0), sum.re))
     }
 
     /// Run `circuit`, including measurements, resets and classical
@@ -768,7 +806,7 @@ impl GpuStatevector {
             unsafe {
                 let mut bound_set = None;
                 let mut bound = None;
-                for &(set, kernel, push) in dispatches {
+                for (idx, &(set, kernel, push)) in dispatches.iter().enumerate() {
                     if bound_set != Some(set) {
                         d.cmd_bind_descriptor_sets(
                             cmd,
@@ -794,11 +832,21 @@ impl GpuStatevector {
                     };
                     ctx.push_constants(cmd, &push);
                     d.cmd_dispatch(cmd, kernel.groups(push.units), 1, 1);
-                    ctx.barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                    );
+                    if let Some(&(_, next_kernel, _)) = dispatches.get(idx + 1) {
+                        // Independent read-only reductions write disjoint output
+                        // regions and do not need a barrier between each other.
+                        let disjoint_reduction = matches!(
+                            (kernel, next_kernel),
+                            (Kernel::Expect, Kernel::Expect) | (Kernel::Overlap, Kernel::Overlap)
+                        );
+                        if !disjoint_reduction {
+                            ctx.barrier(
+                                cmd,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                            );
+                        }
+                    }
                 }
             }
         })
@@ -1255,6 +1303,67 @@ fn write_set(
         .dst_binding(binding)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .buffer_info(infos)
+}
+
+/// Encode `amplitudes` directly into a mapped staging slice. Large uploads
+/// copy or narrow on every core.
+fn encode_into(amplitudes: &[C64], dst: &mut [u8], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(dst.len(), amplitudes.len() * bytes);
+    let write = |src: &[C64], dst: &mut [u8]| match precision {
+        GpuPrecision::Double => dst.copy_from_slice(bytes_of(src)),
+        GpuPrecision::Single => {
+            for (a, d) in src.iter().zip(dst.as_chunks_mut::<8>().0) {
+                d[..4].copy_from_slice(&(a.re as f32).to_ne_bytes());
+                d[4..].copy_from_slice(&(a.im as f32).to_ne_bytes());
+            }
+        }
+    };
+    if amplitudes.len() <= PIECE {
+        write(amplitudes, dst);
+    } else {
+        amplitudes
+            .par_chunks(PIECE)
+            .zip(dst.par_chunks_mut(PIECE * bytes))
+            .for_each(|(src, dst)| write(src, dst));
+    }
+}
+
+/// Decode complex amplitudes from a mapped buffer directly into uninitialised
+/// memory: `memcpy` per chunk for `Double`, parallel `f32 -> f64` widening for
+/// `Single`.
+fn decode_values(src: &[u8], dst: &mut [MaybeUninit<C64>], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(src.len(), dst.len() * bytes);
+    let copy = |dst: &mut [MaybeUninit<C64>], src: &[u8]| match precision {
+        GpuPrecision::Double => {
+            // SAFETY: Complex<f64> is repr(C) as two f64s with no padding,
+            // MaybeUninit<C64> has identical layout, and src/dst do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    src.len(),
+                );
+            }
+        }
+        GpuPrecision::Single => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+                let re = f32::from_ne_bytes(s[..4].try_into().unwrap());
+                let im = f32::from_ne_bytes(s[4..].try_into().unwrap());
+                d.write(C64::new(re as f64, im as f64));
+            }
+        }
+    };
+    if dst.len() <= PIECE {
+        copy(dst, src);
+    } else {
+        dst.par_chunks_mut(PIECE)
+            .zip(src.par_chunks(PIECE * bytes))
+            .for_each(|(dst, src)| copy(dst, src));
+    }
 }
 
 fn bytes_of(values: &[C64]) -> &[u8] {
