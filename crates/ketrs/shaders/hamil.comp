@@ -1,16 +1,30 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: SUBGROUP = 0 1
 //
 // partner = H ψ for a Pauli sum H in b groups of terms sharing an X-mask:
 // (Hψ)_j = Σ_groups c(j ⊕ x) ψ_{j⊕x}, c(i) = Σₜ coeffₜ (−1)^|i ∧ zₜ|. At
-// `offset`, each group is x and its number of terms (as doubles), then each
-// term's z (as a double) and coefficient including iⁿʸ (complex).
-// units = number of amplitudes.
+// `offset`, each group is x and its number of terms, then each term's z and
+// coefficient including iⁿʸ (complex). units = number of amplitudes.
+// When pc.a != 0, also reduces Re⟨ψ|Hψ⟩ into partial[pc.c + gl_WorkGroupID.x].
+#if SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #include "common.glsl"
+
+layout(std430, set = 0, binding = 2) writeonly buffer Out { cplx partial[]; };
+
+#if SUBGROUP
+shared real sums[64];
+#else
+shared real sums[256];
+#endif
 
 void main() {
     uint groups = pc.b;
+    bool reduce_alpha = pc.a != 0u;
+    real alpha = real(0.0);
     FOR_EACH_UNIT(j) {
         cplx acc = cplx(0.0);
         uint p = pc.offset;
@@ -28,5 +42,42 @@ void main() {
             acc += cmul(c, load_amp(i));
         }
         store_partner(j, acc);
+        if (reduce_alpha) {
+            cplx psi = load_amp(j);
+            alpha += psi.x * acc.x + psi.y * acc.y;
+        }
     }
+    if (!reduce_alpha) {
+        return;
+    }
+#if SUBGROUP
+    alpha = subgroupAdd(alpha);
+    if (gl_SubgroupInvocationID == 0u) {
+        sums[gl_SubgroupID] = alpha;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        real v = real(0.0);
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            v += sums[i];
+        }
+        v = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0u) {
+            partial[pc.c + gl_WorkGroupID.x] = cplx(v, real(0.0));
+        }
+    }
+#else
+    uint lane = gl_LocalInvocationID.x;
+    sums[lane] = alpha;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            sums[lane] += sums[lane + s];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        partial[pc.c + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+    }
+#endif
 }

@@ -1,23 +1,70 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: SUBGROUP = 0 1
 //
-// One group of Pauli terms sharing X-mask a, for ⟨ψ|H|ψ⟩: over its share of
-// basis states j, each workgroup sums conj(ψ_j) c(j ⊕ a) ψ_{j⊕a}, with
-// c(i) = Σₜ coeffₜ (−1)^|i ∧ zₜ|, and writes the sum to partial[c + group].
-// b = number of terms; at `offset`, each term is z (as a double) then its
-// coefficient including iⁿʸ (complex). units = number of amplitudes.
-// When b = 0, computes fused qubit weights for mask a = 1 << qubit:
-// partial[c + group] = (total_weight, weight_where_bit_is_1).
+// One group of Hermitian Pauli terms sharing X-mask a, for ⟨ψ|H|ψ⟩:
+// - When b = 0: fused qubit_weights for mask a = 1 << qubit, writing
+//   (total_weight, weight_where_bit_is_1) at partial[c + 2*wg .. +2].
+// - When a = 0, b > 0: real-only diagonal terms. Each term at `offset` is
+//   (z, coeff_re) (2 words). units = amps. Writes partial[c + wg].
+// - When a != 0, b > 0: halved Hermitian loop over k < amps/2, pairing
+//   (j, i = j ^ a) and accumulating 2 * Re(conj(ψ_j) * c(i) * ψ_i). Each term
+//   at `offset` is (z, coeff_re, coeff_im) (3 words). units = amps / 2.
+//   Writes partial[c + wg].
+#if SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #include "common.glsl"
 
-layout(std430, set = 0, binding = 2) writeonly buffer Out { cplx partial[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { real partial[]; };
 
-shared cplx sums[256];
+#if SUBGROUP
+shared real sums[64];
+
+real reduce_real(real acc) {
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        sums[gl_SubgroupID] = acc;
+    }
+    barrier();
+    real res = real(0.0);
+    if (gl_SubgroupID == 0u) {
+        real v = real(0.0);
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            v += sums[i];
+        }
+        res = subgroupAdd(v);
+    }
+    return res;
+}
+#else
+shared real sums[256];
+
+real reduce_real(real acc) {
+    uint lane = gl_LocalInvocationID.x;
+    sums[lane] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            sums[lane] += sums[lane + s];
+        }
+        barrier();
+    }
+    return sums[0];
+}
+#endif
+
+bool is_leader() {
+#if SUBGROUP
+    return gl_SubgroupID == 0u && gl_SubgroupInvocationID == 0u;
+#else
+    return gl_LocalInvocationID.x == 0u;
+#endif
+}
 
 void main() {
     uint x = pc.a, terms = pc.b;
-    cplx acc = cplx(0.0);
     if (terms == 0u) {
         real total = real(0.0), one = real(0.0);
         FOR_EACH_UNIT(j) {
@@ -28,30 +75,91 @@ void main() {
                 one += p;
             }
         }
-        acc = cplx(total, one);
-    } else {
-        FOR_EACH_UNIT(j) {
-            uint i = j ^ x;
-            cplx c = cplx(0.0);
-            for (uint t = 0u; t < terms; t++) {
-                uint p = pc.offset + 3u * t;
-                cplx coeff = cplx(param(p + 1u), param(p + 2u));
-                c += parity(i & param_uint(p)) == 1u ? -coeff : coeff;
-            }
-            cplx psi = load_amp(j);
-            acc += cmul(cplx(psi.x, -psi.y), cmul(c, load_amp(i)));
-        }
-    }
-    uint lane = gl_LocalInvocationID.x;
-    sums[lane] = acc;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            sums[lane] += sums[lane + s];
-        }
+        real total_sum = reduce_real(total);
         barrier();
+        real one_sum = reduce_real(one);
+        if (is_leader()) {
+            partial[pc.c + 2u * gl_WorkGroupID.x] = total_sum;
+            partial[pc.c + 2u * gl_WorkGroupID.x + 1u] = one_sum;
+        }
+        return;
     }
-    if (lane == 0u) {
-        partial[pc.c + gl_WorkGroupID.x] = sums[0];
+
+    real acc = real(0.0);
+    if (x == 0u) {
+        if (terms == 1u) {
+            uint z0 = param_uint(pc.offset);
+            real c0 = param(pc.offset + 1u);
+            if (z0 == 0u) {
+                FOR_EACH_UNIT(j) {
+                    cplx psi = load_amp(j);
+                    acc += psi.x * psi.x + psi.y * psi.y;
+                }
+            } else {
+                FOR_EACH_UNIT(j) {
+                    cplx psi = load_amp(j);
+                    real p = psi.x * psi.x + psi.y * psi.y;
+                    acc += parity(j & z0) == 1u ? -p : p;
+                }
+            }
+            acc *= c0;
+        } else {
+            FOR_EACH_UNIT(j) {
+                real c = real(0.0);
+                for (uint t = 0u; t < terms; t++) {
+                    uint p = pc.offset + 2u * t;
+                    real coeff = param(p + 1u);
+                    c += parity(j & param_uint(p)) == 1u ? -coeff : coeff;
+                }
+                cplx psi = load_amp(j);
+                acc += c * (psi.x * psi.x + psi.y * psi.y);
+            }
+        }
+    } else {
+        uint high = uint(findMSB(x));
+        if (terms == 1u) {
+            uint z0 = param_uint(pc.offset);
+            cplx c0 = cplx(param(pc.offset + 1u), param(pc.offset + 2u));
+            cplx psum = cplx(0.0);
+            if (z0 == 0u) {
+                FOR_EACH_UNIT(k) {
+                    uint j = insert_zero_bit(k, high);
+                    cplx psi_j = load_amp(j);
+                    cplx psi_i = load_amp(j ^ x);
+                    psum += cmul(cplx(psi_j.x, -psi_j.y), psi_i);
+                }
+            } else {
+                FOR_EACH_UNIT(k) {
+                    uint j = insert_zero_bit(k, high);
+                    uint i = j ^ x;
+                    cplx psi_j = load_amp(j);
+                    cplx psi_i = load_amp(i);
+                    cplx prod = cmul(cplx(psi_j.x, -psi_j.y), psi_i);
+                    psum += parity(i & z0) == 1u ? -prod : prod;
+                }
+            }
+            acc = real(2.0) * (c0.x * psum.x - c0.y * psum.y);
+        } else {
+            FOR_EACH_UNIT(k) {
+                uint j = insert_zero_bit(k, high);
+                uint i = j ^ x;
+                cplx c = cplx(0.0);
+                for (uint t = 0u; t < terms; t++) {
+                    uint p = pc.offset + 3u * t;
+                    cplx coeff = cplx(param(p + 1u), param(p + 2u));
+                    c += parity(i & param_uint(p)) == 1u ? -coeff : coeff;
+                }
+                cplx psi_j = load_amp(j);
+                cplx psi_i = load_amp(i);
+                cplx prod = cmul(cplx(psi_j.x, -psi_j.y), psi_i);
+                acc += c.x * prod.x - c.y * prod.y;
+            }
+            acc *= real(2.0);
+        }
+    }
+
+    real total_sum = reduce_real(acc);
+    if (is_leader()) {
+        partial[pc.c + gl_WorkGroupID.x] = total_sum;
     }
 }

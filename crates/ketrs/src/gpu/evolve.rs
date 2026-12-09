@@ -12,7 +12,7 @@
 
 use super::context::{Kernel, Push};
 use super::gradient::{Sets, hamil_params, hamil_push};
-use super::{BATCH_UNITS, GpuStatevector};
+use super::{BATCH_UNITS, GpuStatevector, ParamBuf};
 use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::statevector::evolve::{
@@ -23,7 +23,7 @@ use ash::vk;
 use num_complex::Complex64 as C64;
 
 /// Room for the dispatches' own parameters after the Hamiltonian's: a
-/// replay takes at most ten doubles per Lanczos vector.
+/// replay takes at most ten slots per Lanczos vector.
 const EXTRA_PARAMS: usize = 16 * (KRYLOV_MAX + 2);
 
 impl GpuStatevector {
@@ -42,14 +42,14 @@ impl GpuStatevector {
             }
         }
         if !rest.terms().is_empty() {
-            let (hamil, n_groups) = hamil_params(&rest, self.n_qubits)?;
-            let mut krylov = Krylov::new(self, hamil, n_groups)?;
+            let (hamil, n_groups) = hamil_params(&rest, self.n_qubits, self.precision)?;
+            let mut krylov = Krylov::new(self, &hamil, n_groups)?;
             krylov.evolve(time)?;
         }
         if shift != 0.0 {
             let mut sets = Sets::new(&self.ctx);
             let set = sets.pair(self, self, self)?;
-            let mut params = Vec::new();
+            let mut params = ParamBuf::new(self.precision);
             let push = scale(&mut params, C64::cis(-shift * time), self.len());
             self.ensure_buffers(&params, 0)?;
             self.submit_with_sets(&[(set, Kernel::Phase, push)])?;
@@ -67,25 +67,28 @@ struct Krylov<'a> {
     /// is ψ.
     sets: [[vk::DescriptorSet; 4]; 4],
     _owner: Sets,
-    /// `hamil.comp` parameters, always at offset 0.
-    hamil: Vec<f64>,
+    /// Number of parameter slots occupied by `hamil.comp` at offset 0.
+    hamil_len: usize,
     n_groups: u32,
 }
 
 impl<'a> Krylov<'a> {
-    fn new(psi: &'a mut GpuStatevector, hamil: Vec<f64>, n_groups: u32) -> Result<Self, Error> {
+    fn new(psi: &'a mut GpuStatevector, hamil: &ParamBuf, n_groups: u32) -> Result<Self, Error> {
         let vectors = [(); 3].map(|()| {
             GpuStatevector::allocate(&psi.ctx, psi.n_qubits, psi.chunk_bits, psi.precision)
         });
         let [a, b, c] = vectors;
         let vectors = [a?, b?, c?];
         // Size ψ's buffers for the largest submission now: the sets below
-        // point at them, so they must not move.
+        // point at them, so they must not move. Upload the Hamiltonian once at
+        // offset 0; subsequent submissions only write `extra` after it.
         let per = Kernel::Overlap.groups(psi.len() as u32) as usize;
-        psi.ensure_buffers(
-            &vec![0.0; hamil.len() + EXTRA_PARAMS],
+        let word_bytes = psi.real_bytes() as usize;
+        psi.ensure_buffer_capacities(
+            (hamil.len() + EXTRA_PARAMS) * word_bytes,
             (RECORDS + per) * psi.amplitude_bytes() as usize,
         )?;
+        psi.params.write(hamil.as_bytes());
         let mut owner = Sets::new(&psi.ctx);
         let mut sets = [[vk::DescriptorSet::null(); 4]; 4];
         let state = |k: usize| if k == 3 { &*psi } else { &vectors[k] };
@@ -99,7 +102,7 @@ impl<'a> Krylov<'a> {
             vectors,
             sets,
             _owner: owner,
-            hamil,
+            hamil_len: hamil.len(),
             n_groups,
         })
     }
@@ -108,22 +111,24 @@ impl<'a> Krylov<'a> {
         self.psi.len()
     }
 
-    /// Upload `extra` after the Hamiltonian's parameters, run `dispatches`
-    /// (with offsets relative to `extra`) in bounded batches, and return
-    /// the sum of the first overlap's partial sums.
+    /// Upload `extra` directly after the Hamiltonian's parameters (without
+    /// re-uploading `hamil`) and run `dispatches` (with offsets relative to
+    /// `extra`) in bounded batches.
     fn submit(
         &mut self,
-        extra: &[f64],
+        extra: &ParamBuf,
         dispatches: &[(vk::DescriptorSet, Kernel, Push)],
-    ) -> Result<C64, Error> {
-        let base = self.hamil.len() as u32;
-        let mut params = self.hamil.clone();
-        params.extend(extra);
+    ) -> Result<(), Error> {
+        let base = self.hamil_len as u32;
+        let byte_offset = self.hamil_len * self.psi.real_bytes() as usize;
+        let extra_bytes = extra.as_bytes();
         assert!(
-            params.len() * 8 <= self.psi.params.size as usize,
+            byte_offset + extra_bytes.len() <= self.psi.params.size as usize,
             "parameters fit"
         );
-        self.psi.params.write(super::bytes_of_f64(&params));
+        if !extra_bytes.is_empty() {
+            self.psi.params.write_at(byte_offset, extra_bytes);
+        }
         let amps = self.amps() as u64;
         let mut start = 0;
         while start < dispatches.len() {
@@ -152,8 +157,7 @@ impl<'a> Krylov<'a> {
             self.psi.submit_with_sets(&batch)?;
             start = end;
         }
-        let per = Kernel::Overlap.groups(self.amps() as u32) as usize;
-        Ok(self.psi.read_output(per)?.iter().sum())
+        Ok(())
     }
 
     /// Copy ψ into vector `v`.
@@ -174,19 +178,20 @@ impl<'a> Krylov<'a> {
 
     /// `‖ψ‖`.
     fn psi_norm(&mut self) -> Result<f64, Error> {
-        let mut extra = Vec::new();
+        let mut extra = ParamBuf::new(self.psi.precision);
         let set = self.sets[3][3];
         let push = overlap(&mut extra, 0, self.amps());
-        Ok(self
-            .submit(&extra, &[(set, Kernel::Overlap, push)])?
-            .re
-            .sqrt())
+        self.submit(&extra, &[(set, Kernel::Overlap, push)])?;
+        let per = Kernel::Overlap.groups(self.amps() as u32) as usize;
+        let sum: C64 = self.psi.read_output(per)?.iter().sum();
+        Ok(sum.re.sqrt())
     }
 
     /// `ψ ← exp(-iHt) ψ` in adaptive Krylov steps.
     fn evolve(&mut self, time: f64) -> Result<(), Error> {
         let amps = self.amps();
-        let tolerance = STEP_TOLERANCE.max(10.0 * self.psi.precision.epsilon());
+        let precision = self.psi.precision;
+        let tolerance = STEP_TOLERANCE.max(10.0 * precision.epsilon());
         let mut remaining = time;
         while remaining != 0.0 {
             let beta0 = self.psi_norm()?;
@@ -195,9 +200,9 @@ impl<'a> Krylov<'a> {
             }
 
             // Pass 1: the recurrence, `KRYLOV_CHECK` steps per submission.
-            // `lanczos.comp` sums each α and β on the GPU, writes the
-            // coefficients the following dispatches need into the
-            // parameters, and records α and β, read back after the batch.
+            // Fused `hamil.comp` computes w = Hv and α = Re⟨v|w⟩ in one pass,
+            // fused `axpy.comp` computes the final orthogonalisation step and
+            // ‖w‖² in one pass, and `lanczos.comp` reduces α and β on the GPU.
             let (mut alphas, mut betas): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
             let mut covered = None;
             let (mut prev, mut v, mut w) = (0usize, 1usize, 2usize);
@@ -207,47 +212,61 @@ impl<'a> Krylov<'a> {
             let mut k = 0;
             'basis: while k < KRYLOV_MAX {
                 let end = (k + KRYLOV_CHECK).min(KRYLOV_MAX);
-                let mut extra = Vec::new();
-                let o = overlap(&mut extra, RECORDS as u32, amps);
-                // A block of parameters per step, plus one for the step
-                // after the batch: the factor scaling v (as a phase, four
-                // doubles), −β of the previous step and −α. The first step's
-                // come from the host; the rest from `lanczos.comp`.
-                let first = extra.len() as u32;
-                let block = |j: usize| first + 8 * (j - k) as u32;
+                let mut extra = ParamBuf::new(precision);
+                // A block of 8 parameter slots per step, plus one for the step
+                // after the batch: scale_v (4 slots as a phase), −β_prev (2),
+                // and −α (2). The first step's come from the host; the rest
+                // from `lanczos.comp`.
+                let block = |j: usize| 8 * (j - k) as u32;
                 let (scale_v, beta_prev) = match k {
                     0 => (1.0 / beta0, 0.0),
                     _ => (1.0 / betas[k - 1], betas[k - 1]),
                 };
-                extra.extend([scale_v, 0.0, scale_v, 0.0, -beta_prev, 0.0, 0.0, 0.0]);
-                extra.resize(extra.len() + 8 * (end - k), 0.0);
+                for val in [scale_v, 0.0, scale_v, 0.0, -beta_prev, 0.0, 0.0, 0.0] {
+                    extra.push_real(val);
+                }
+                extra.resize_zero(extra.len() + 8 * (end - k));
                 let mut dispatches = Vec::new();
                 for j in k..end {
                     let at = block(j);
-                    let with = |offset: u32| Push {
+                    let plain = |offset: u32| Push {
                         units,
                         offset,
                         ..Push::default()
                     };
-                    // v ← v · scale; w = H v; α = ⟨v|w⟩.
-                    dispatches.push((self.sets[v][v], Kernel::Phase, with(at)));
+                    let with_norm = |offset: u32| Push {
+                        a: 1,
+                        c: RECORDS as u32,
+                        units,
+                        offset,
+                        ..Push::default()
+                    };
+                    // v ← v · scale; w = H v & α = Re⟨v|w⟩.
+                    dispatches.push((self.sets[v][v], Kernel::Phase, plain(at)));
                     dispatches.push((
                         self.sets[v][w],
                         Kernel::Hamil,
-                        hamil_push(self.n_groups, amps),
+                        Push {
+                            a: 1,
+                            b: self.n_groups,
+                            c: RECORDS as u32,
+                            units,
+                            offset: 0,
+                            chunk_bits: 0,
+                        },
                     ));
-                    dispatches.push((self.sets[w][v], Kernel::Overlap, o));
                     dispatches.push((
                         self.sets[w][v],
                         Kernel::Lanczos,
                         lanczos(0, j - k, per, at + 6),
                     ));
-                    // w ← w − α v − β v_prev; β = ‖w‖.
-                    dispatches.push((self.sets[v][w], Kernel::Axpy, with(at + 6)));
-                    if j > 0 {
-                        dispatches.push((self.sets[prev][w], Kernel::Axpy, with(at + 4)));
+                    // w ← w − α v − β v_prev & β = ‖w‖.
+                    if j == 0 {
+                        dispatches.push((self.sets[v][w], Kernel::Axpy, with_norm(at + 6)));
+                    } else {
+                        dispatches.push((self.sets[v][w], Kernel::Axpy, plain(at + 6)));
+                        dispatches.push((self.sets[prev][w], Kernel::Axpy, with_norm(at + 4)));
                     }
-                    dispatches.push((self.sets[w][w], Kernel::Overlap, o));
                     dispatches.push((
                         self.sets[w][w],
                         Kernel::Lanczos,
@@ -288,55 +307,60 @@ impl<'a> Krylov<'a> {
             };
 
             // Pass 2: replay from the stored coefficients, ψ ← β₀ Σ yₖ vₖ.
-            let (mut prev, mut v, mut w) = (0usize, 1usize, 2usize);
-            self.copy_psi_to(v)?;
-            let mut extra = Vec::new();
-            let mut dispatches = vec![
-                (
-                    self.sets[v][v],
-                    Kernel::Phase,
-                    scale(&mut extra, C64::new(1.0 / beta0, 0.0), amps),
-                ),
-                (
-                    self.sets[3][3],
-                    Kernel::Phase,
-                    scale(&mut extra, C64::new(0.0, 0.0), amps),
-                ),
-            ];
-            for k in 0..m {
-                dispatches.push((
-                    self.sets[v][3],
-                    Kernel::Axpy,
-                    axpy(&mut extra, y[k] * beta0, amps),
-                ));
-                if k + 1 == m {
-                    break;
-                }
-                dispatches.push((
-                    self.sets[v][w],
-                    Kernel::Hamil,
-                    hamil_push(self.n_groups, amps),
-                ));
-                dispatches.push((
-                    self.sets[v][w],
-                    Kernel::Axpy,
-                    axpy(&mut extra, C64::new(-alphas[k], 0.0), amps),
-                ));
-                if k > 0 {
+            // Since v₀ = ψ / β₀, the k = 0 term is simply ψ ← y₀ · ψ (saving
+            // a zero-fill pass and the first axpy).
+            let mut extra = ParamBuf::new(precision);
+            if m == 1 {
+                let push = scale(&mut extra, y[0], amps);
+                self.submit(&extra, &[(self.sets[3][3], Kernel::Phase, push)])?;
+            } else {
+                let (mut prev, mut v, mut w) = (0usize, 1usize, 2usize);
+                self.copy_psi_to(v)?;
+                let mut dispatches = vec![
+                    (
+                        self.sets[v][v],
+                        Kernel::Phase,
+                        scale(&mut extra, C64::new(1.0 / beta0, 0.0), amps),
+                    ),
+                    (self.sets[3][3], Kernel::Phase, scale(&mut extra, y[0], amps)),
+                ];
+                for k in 0..m {
+                    if k > 0 {
+                        dispatches.push((
+                            self.sets[v][3],
+                            Kernel::Axpy,
+                            axpy(&mut extra, y[k] * beta0, amps),
+                        ));
+                    }
+                    if k + 1 == m {
+                        break;
+                    }
                     dispatches.push((
-                        self.sets[prev][w],
+                        self.sets[v][w],
+                        Kernel::Hamil,
+                        hamil_push(self.n_groups, amps),
+                    ));
+                    dispatches.push((
+                        self.sets[v][w],
                         Kernel::Axpy,
-                        axpy(&mut extra, C64::new(-betas[k - 1], 0.0), amps),
+                        axpy(&mut extra, C64::new(-alphas[k], 0.0), amps),
+                    ));
+                    if k > 0 {
+                        dispatches.push((
+                            self.sets[prev][w],
+                            Kernel::Axpy,
+                            axpy(&mut extra, C64::new(-betas[k - 1], 0.0), amps),
+                        ));
+                    }
+                    (prev, v, w) = (v, w, prev);
+                    dispatches.push((
+                        self.sets[v][v],
+                        Kernel::Phase,
+                        scale(&mut extra, C64::new(1.0 / betas[k], 0.0), amps),
                     ));
                 }
-                (prev, v, w) = (v, w, prev);
-                dispatches.push((
-                    self.sets[v][v],
-                    Kernel::Phase,
-                    scale(&mut extra, C64::new(1.0 / betas[k], 0.0), amps),
-                ));
+                self.submit(&extra, &dispatches)?;
             }
-            self.submit(&extra, &dispatches)?;
             remaining = if dt == remaining { 0.0 } else { remaining - dt };
         }
         Ok(())
@@ -362,9 +386,10 @@ fn lanczos(mode: u32, record: usize, per: usize, offset: u32) -> Push {
 }
 
 /// `phase.comp` multiplying every amplitude by `a`.
-fn scale(extra: &mut Vec<f64>, a: C64, amps: usize) -> Push {
+fn scale(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
     let offset = extra.len() as u32;
-    extra.extend([a.re, a.im, a.re, a.im]);
+    extra.push_cplx(a);
+    extra.push_cplx(a);
     Push {
         units: amps as u32,
         offset,
@@ -373,9 +398,9 @@ fn scale(extra: &mut Vec<f64>, a: C64, amps: usize) -> Push {
 }
 
 /// `axpy.comp`: partner += a · state.
-fn axpy(extra: &mut Vec<f64>, a: C64, amps: usize) -> Push {
+fn axpy(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
     let offset = extra.len() as u32;
-    extra.extend([a.re, a.im]);
+    extra.push_cplx(a);
     Push {
         units: amps as u32,
         offset,
@@ -385,9 +410,11 @@ fn axpy(extra: &mut Vec<f64>, a: C64, amps: usize) -> Push {
 
 /// `overlap.comp` with `G = 1`: `⟨partner|state⟩` into partial sums at
 /// `output`.
-fn overlap(extra: &mut Vec<f64>, output: u32, amps: usize) -> Push {
+fn overlap(extra: &mut ParamBuf, output: u32, amps: usize) -> Push {
     let offset = extra.len() as u32;
-    extra.extend([0.0, 0.0, 1.0, 0.0]);
+    extra.push_u32(0);
+    extra.push_u32(0);
+    extra.push_cplx(C64::new(1.0, 0.0));
     Push {
         a: 0,
         b: 1,

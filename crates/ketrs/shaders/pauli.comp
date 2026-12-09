@@ -10,14 +10,28 @@ void main() {
     uint x = pc.a, z = pc.b, high = pc.c;
     real cs = param(pc.offset);
     cplx f = cplx(param(pc.offset + 1u), param(pc.offset + 2u));
-    FOR_EACH_UNIT(k) {
-        uint j = insert_zero_bit(k, high);
-        uint jp = j ^ x;
-        cplx a = load_amp(j), b = load_amp(jp);
-        // P|i⟩ = iⁿʸ (−1)^|i ∧ z| |i ⊕ x⟩.
-        cplx fj = parity(jp & z) == 1u ? -f : f;
-        cplx fjp = parity(j & z) == 1u ? -f : f;
-        store_amp(j, cs * a + cmul(fj, b));
-        store_amp(jp, cs * b + cmul(fjp, a));
+    // factor = -i sin(θ/2) i^{n_y} is purely imaginary when parity(x & z) == 0
+    // (even Y count) and purely real when parity(x & z) == 1 (odd Y count).
+    // Also parity(jp & z) == parity(j & z) ^ parity(x & z), avoiding a second parity.
+    if (parity(x & z) == 0u) {
+        real fy = f.y;
+        FOR_EACH_UNIT(k) {
+            uint j = insert_zero_bit(k, high);
+            uint jp = j ^ x;
+            cplx a = load_amp(j), b = load_amp(jp);
+            real s = parity(j & z) == 1u ? -fy : fy;
+            store_amp(j, cs * a + cplx(-s * b.y, s * b.x));
+            store_amp(jp, cs * b + cplx(-s * a.y, s * a.x));
+        }
+    } else {
+        real fx = f.x;
+        FOR_EACH_UNIT(k) {
+            uint j = insert_zero_bit(k, high);
+            uint jp = j ^ x;
+            cplx a = load_amp(j), b = load_amp(jp);
+            real s = parity(j & z) == 1u ? fx : -fx;
+            store_amp(j, cs * a + s * b);
+            store_amp(jp, cs * b - s * a);
+        }
     }
 }

@@ -41,43 +41,28 @@ layout(local_size_x = 256) in;
 // that combine two states (overlaps, H|ψ⟩); otherwise it repeats binding 0.
 // Chunked kernels find the two states' chunks at bindings 4 and 5 instead.
 #if CHUNKED
+#if SINGLE
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer Chunk { cplx data[]; };
+#else
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Chunk { cplx data[]; };
+#endif
 layout(std430, set = 0, binding = 4) readonly buffer Chunks { uvec2 chunks[MAX_CHUNKS]; };
 layout(std430, set = 0, binding = 5) readonly buffer PartnerChunks { uvec2 partner_chunks[MAX_CHUNKS]; };
 #else
 layout(std430, set = 0, binding = 0) buffer State { cplx amps[]; };
 layout(std430, set = 0, binding = 3) buffer Partner { cplx partner_amps[]; };
 #endif
-// Parameters are always doubles, written by the host as f64. Without
-// 64-bit floats they are read as pairs of 32-bit words and decoded with
-// integer arithmetic: integers (masks, qubits) exactly, other values
-// rounded towards zero to float.
+// Parameters use native 32-bit words in SINGLE = 1 (u32 for integers/masks and
+// floatBitsToUint for floats) and 64-bit doubles in SINGLE = 0.
 #if SINGLE
 layout(std430, set = 0, binding = 1) readonly buffer Params { uint params_raw[]; };
 
 real param(uint i) {
-    uint lo = params_raw[2u * i], hi = params_raw[2u * i + 1u];
-    int e = int((hi >> 20u) & 0x7FFu) - 1023;
-    if (e < -126) {
-        return 0.0;
-    }
-    uint mantissa = ((hi & 0xFFFFFu) << 3u) | (lo >> 29u);
-    return uintBitsToFloat((hi & 0x80000000u) | (uint(min(e, 127) + 127) << 23u) | mantissa);
+    return uintBitsToFloat(params_raw[i]);
 }
 
-// A non-negative integer below 2^32 stored as a double.
 uint param_uint(uint i) {
-    uint lo = params_raw[2u * i], hi = params_raw[2u * i + 1u];
-    int e = int((hi >> 20u) & 0x7FFu) - 1023;
-    if (e < 0) {
-        return 0u;
-    }
-    // The value is 1.f × 2^e: the leading one and the top e fraction bits.
-    uint e_u = uint(e);
-    uint top = e_u == 0u ? 0u
-        : e_u <= 20u ? (hi & 0xFFFFFu) >> (20u - e_u)
-        : ((hi & 0xFFFFFu) << (e_u - 20u)) | (lo >> (52u - e_u));
-    return (1u << e_u) | top;
+    return params_raw[i];
 }
 #else
 layout(std430, set = 0, binding = 1) readonly buffer Params { double params[]; };
@@ -141,6 +126,15 @@ cplx cparam(uint i) {
 // k with a zero bit inserted at position `bit`.
 uint insert_zero_bit(uint k, uint bit) {
     return ((k >> bit) << (bit + 1u)) | (k & ((1u << bit) - 1u));
+}
+
+// k with a zero bit inserted at each set bit of `mask`, lowest first.
+uint insert_zero_bits(uint k, uint mask) {
+    while (mask != 0u) {
+        k = insert_zero_bit(k, uint(findLSB(mask)));
+        mask &= mask - 1u;
+    }
+    return k;
 }
 
 uint parity(uint x) {

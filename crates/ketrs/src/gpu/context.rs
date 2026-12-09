@@ -46,62 +46,77 @@ impl Kernel {
         };
         groups.clamp(1, MAX_GROUPS)
     }
+
+    /// Workgroups to dispatch for `push`, capping fused reduction modes of
+    /// `Hamil` and `Axpy` (`push.a != 0`) at `REDUCTION_GROUPS`.
+    pub(crate) fn dispatch_groups(self, push: &Push) -> u32 {
+        match self {
+            Kernel::Hamil | Kernel::Axpy if push.a != 0 => {
+                push.units.div_ceil(WORKGROUP).min(REDUCTION_GROUPS).clamp(1, MAX_GROUPS)
+            }
+            _ => self.groups(push.units),
+        }
+    }
 }
 
 /// SPIR-V compiled by `build.rs` into `OUT_DIR`.
 macro_rules! spirv {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
+    ($($part:literal),+) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $($part),+, ".spv"))
     };
 }
 
-/// Each kernel before `Tile`, as `[double, single][single-buffer, chunked]`
-/// variants.
-const SHADERS: [[[&[u8]; 2]; 2]; 9] = [
-    [
-        [spirv!("pair_0_0"), spirv!("pair_1_0")],
-        [spirv!("pair_0_1"), spirv!("pair_1_1")],
-    ],
-    [
-        [spirv!("quad_0_0"), spirv!("quad_1_0")],
-        [spirv!("quad_0_1"), spirv!("quad_1_1")],
-    ],
-    [
-        [spirv!("pauli_0_0"), spirv!("pauli_1_0")],
-        [spirv!("pauli_0_1"), spirv!("pauli_1_1")],
-    ],
-    [
-        [spirv!("phase_0_0"), spirv!("phase_1_0")],
-        [spirv!("phase_0_1"), spirv!("phase_1_1")],
-    ],
-    [
-        [spirv!("expect_0_0"), spirv!("expect_1_0")],
-        [spirv!("expect_0_1"), spirv!("expect_1_1")],
-    ],
-    [
-        [spirv!("probs_0_0"), spirv!("probs_1_0")],
-        [spirv!("probs_0_1"), spirv!("probs_1_1")],
-    ],
-    [
-        [spirv!("overlap_0_0"), spirv!("overlap_1_0")],
-        [spirv!("overlap_0_1"), spirv!("overlap_1_1")],
-    ],
-    [
-        [spirv!("hamil_0_0"), spirv!("hamil_1_0")],
-        [spirv!("hamil_0_1"), spirv!("hamil_1_1")],
-    ],
-    [
-        [spirv!("axpy_0_0"), spirv!("axpy_1_0")],
-        [spirv!("axpy_0_1"), spirv!("axpy_1_1")],
-    ],
+/// `[double, single][single-buffer, chunked]` variants for a kernel without
+/// subgroup variants.
+macro_rules! plain_variants {
+    ($name:literal) => {
+        [
+            [spirv!($name, "_0_0"), spirv!($name, "_1_0")],
+            [spirv!($name, "_0_1"), spirv!($name, "_1_1")],
+        ]
+    };
+}
+
+/// `[no-subgroup, subgroup][double, single][single-buffer, chunked]` variants
+/// for a reduction kernel.
+macro_rules! subgroup_variants {
+    ($name:literal) => {
+        [
+            [
+                [spirv!($name, "_0_0_0"), spirv!($name, "_1_0_0")],
+                [spirv!($name, "_0_1_0"), spirv!($name, "_1_1_0")],
+            ],
+            [
+                [spirv!($name, "_0_0_1"), spirv!($name, "_1_0_1")],
+                [spirv!($name, "_0_1_1"), spirv!($name, "_1_1_1")],
+            ],
+        ]
+    };
+}
+
+/// Non-reduction kernels (`Pair`, `Quad`, `Pauli`, `Phase`), as
+/// `[double, single][single-buffer, chunked]`.
+const PLAIN_SHADERS: [[[&[u8]; 2]; 2]; 4] = [
+    plain_variants!("pair"),
+    plain_variants!("quad"),
+    plain_variants!("pauli"),
+    plain_variants!("phase"),
 ];
 
-/// The Lanczos kernel, after the tile kernel, as `[double, single]
-/// [single-buffer, chunked]` variants.
-const LANCZOS_SHADERS: [[&[u8]; 2]; 2] = [
-    [spirv!("lanczos_0_0"), spirv!("lanczos_1_0")],
-    [spirv!("lanczos_0_1"), spirv!("lanczos_1_1")],
+/// Reduction-capable kernels (`Expect`, `Probs`, `Overlap`, `Hamil`, `Axpy`),
+/// as `[no-subgroup, subgroup][double, single][single-buffer, chunked]`.
+#[allow(clippy::type_complexity)]
+const REDUCTION_SHADERS: [[[[&[u8]; 2]; 2]; 2]; 5] = [
+    subgroup_variants!("expect"),
+    subgroup_variants!("probs"),
+    subgroup_variants!("overlap"),
+    subgroup_variants!("hamil"),
+    subgroup_variants!("axpy"),
 ];
+
+/// The Lanczos kernel, after the tile kernel, as
+/// `[no-subgroup, subgroup][double, single][single-buffer, chunked]`.
+const LANCZOS_SHADERS: [[[&[u8]; 2]; 2]; 2] = subgroup_variants!("lanczos");
 
 /// The tile kernel for 2^bits-amplitude tiles, by bits, as
 /// `[double, single][single-buffer, chunked]` variants.
@@ -371,8 +386,12 @@ pub struct GpuContext {
     /// Whether shaders may use 64-bit floats; otherwise only
     /// single-precision states are available.
     f64_supported: bool,
-    /// Qubits per shared-memory tile.
-    tile_bits: u32,
+    /// Whether compute shaders support `GL_KHR_shader_subgroup_arithmetic`.
+    subgroup_add: bool,
+    /// Qubits per shared-memory tile, separately for double and single
+    /// precision so single precision gets an extra qubit at the same LDS size.
+    tile_bits_f64: u32,
+    tile_bits_f32: u32,
     name: String,
     command_pool: vk::CommandPool,
     /// Persistent primary command buffer and fence reused across submissions
@@ -477,6 +496,28 @@ impl GpuContext {
         }
         let mut v12 =
             vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(chunks_supported);
+        let subgroup_add = {
+            let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+            // SAFETY: plain query on a Vulkan 1.2 device.
+            unsafe {
+                instance
+                    .get()
+                    .get_physical_device_properties2(physical, &mut props2)
+            };
+            subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+                && subgroup
+                    .supported_operations
+                    .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+                && subgroup.subgroup_size >= 4
+                && subgroup.subgroup_size <= WORKGROUP
+        };
+        let (tile_bits_f64, tile_bits_f32) = choose_tile_bits(
+            props.limits.max_compute_shared_memory_size,
+            props.vendor_id,
+        );
         // SAFETY: the chosen device supports these features, extensions and
         // the family.
         let device = unsafe {
@@ -505,11 +546,9 @@ impl GpuContext {
             max_storage_range: props.limits.max_storage_buffer_range as u64,
             chunks_supported,
             f64_supported,
-            tile_bits: choose_tile_bits(
-                props.limits.max_compute_shared_memory_size,
-                props.vendor_id,
-                f64_supported,
-            ),
+            subgroup_add,
+            tile_bits_f64,
+            tile_bits_f32,
             name,
             command_pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
@@ -704,17 +743,25 @@ impl GpuContext {
                 .map_err(gpu_err("creating pipeline cache"))?;
 
             let build_pipelines = (|| -> Result<(), Error> {
-                let tile = TILE_SHADERS
+                let sg = self.subgroup_add as usize;
+                let tile_f64 = TILE_SHADERS
                     .iter()
-                    .find(|(bits, _)| *bits == self.tile_bits)
-                    .expect("a compiled tile size")
+                    .find(|(bits, _)| *bits == self.tile_bits_f64)
+                    .expect("a compiled f64 tile size")
                     .1;
+                let tile_f32 = TILE_SHADERS
+                    .iter()
+                    .find(|(bits, _)| *bits == self.tile_bits_f32)
+                    .expect("a compiled f32 tile size")
+                    .1;
+                let tile = [tile_f64[0], tile_f32[1]];
                 // Pipelines in kernel order, each as [double, single] ×
                 // [single-buffer, chunked]; variants the device can't use are
                 // null.
-                let all_spvs: Vec<&[u8]> = SHADERS
+                let all_spvs: Vec<&[u8]> = PLAIN_SHADERS
                     .into_iter()
-                    .chain([tile, LANCZOS_SHADERS])
+                    .chain(REDUCTION_SHADERS.into_iter().map(|s| s[sg]))
+                    .chain([tile, LANCZOS_SHADERS[sg]])
                     .flat_map(|variants| variants.into_iter().flatten())
                     .collect();
                 let mut active_indices = Vec::with_capacity(all_spvs.len());
@@ -922,9 +969,13 @@ impl GpuContext {
         &self.name
     }
 
-    /// Qubits per shared-memory tile: gates on lower qubits run in tiles.
-    pub(crate) fn tile_bits(&self) -> u32 {
-        self.tile_bits
+    /// Qubits per shared-memory tile for `precision`: single precision gets an
+    /// extra qubit at the same LDS footprint per workgroup.
+    pub(crate) fn tile_bits(&self, precision: super::GpuPrecision) -> u32 {
+        match precision {
+            super::GpuPrecision::Double => self.tile_bits_f64,
+            super::GpuPrecision::Single => self.tile_bits_f32,
+        }
     }
 
     /// The pipeline for `kernel`, in its chunked variant if `chunked` and
@@ -1318,25 +1369,32 @@ fn current_module_dir() -> Option<std::path::PathBuf> {
         .map(std::path::Path::to_path_buf)
 }
 
-/// The largest compiled tile that fits the device's shared memory, up to
-/// [`PREFERRED_TILE_BITS`] (or [`NVIDIA_TILE_BITS`]). The environment
-/// variable `KETRS_GPU_TILE_BITS` overrides the preference, for tuning.
-fn choose_tile_bits(shared_memory: u32, vendor: u32, f64_supported: bool) -> u32 {
-    let preferred = std::env::var("KETRS_GPU_TILE_BITS")
+/// The largest compiled tile that fits the device's shared memory, separately
+/// for double (16 B/amp) and single (8 B/amp) precision. Single precision
+/// prefers one extra qubit so both precisions use the same LDS footprint per
+/// workgroup (e.g. 10q f64 / 11q f32 = 16 KiB on RX 9060 XT; 11q f64 / 12q f32
+/// = 32 KiB on RTX 4090). `KETRS_GPU_TILE_BITS` overrides both preferences.
+fn choose_tile_bits(shared_memory: u32, vendor: u32) -> (u32, u32) {
+    let pick = |preferred: u32, amp_bytes: u64| {
+        TILE_SHADERS
+            .iter()
+            .map(|(bits, _)| *bits)
+            .filter(|&bits| bits <= preferred && amp_bytes << bits <= shared_memory as u64)
+            .max()
+            .unwrap_or(TILE_SHADERS[0].0)
+    };
+    if let Some(override_bits) = std::env::var("KETRS_GPU_TILE_BITS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if vendor == NVIDIA {
-            NVIDIA_TILE_BITS
-        } else {
-            PREFERRED_TILE_BITS
-        });
-    let amp_bytes = if f64_supported { 16u64 } else { 8u64 };
-    TILE_SHADERS
-        .iter()
-        .map(|(bits, _)| *bits)
-        .filter(|&bits| bits <= preferred && amp_bytes << bits <= shared_memory as u64)
-        .max()
-        .unwrap_or(TILE_SHADERS[0].0)
+    {
+        return (pick(override_bits, 16), pick(override_bits, 8));
+    }
+    let pref_f64 = if vendor == NVIDIA {
+        NVIDIA_TILE_BITS
+    } else {
+        PREFERRED_TILE_BITS
+    };
+    (pick(pref_f64, 16), pick(pref_f64 + 1, 8))
 }
 
 impl Drop for GpuContext {
@@ -1432,12 +1490,17 @@ impl Buffer {
         })
     }
 
-    /// Copy `bytes` into a mapped buffer.
+    /// Copy `bytes` into a mapped buffer at offset 0.
     pub(crate) fn write(&mut self, bytes: &[u8]) {
+        self.write_at(0, bytes);
+    }
+
+    /// Copy `bytes` into a mapped buffer starting at `byte_offset`.
+    pub(crate) fn write_at(&mut self, byte_offset: usize, bytes: &[u8]) {
         let ptr = self.mapped.expect("host-visible buffer");
-        assert!(bytes.len() as u64 <= self.size);
+        assert!((byte_offset + bytes.len()) as u64 <= self.size);
         // SAFETY: the mapping covers `size` bytes and no GPU work is running.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(byte_offset), bytes.len()) };
     }
 
     /// The first `len` bytes of a mapped buffer, once the GPU has finished

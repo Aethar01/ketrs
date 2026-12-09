@@ -56,15 +56,6 @@ uint swizzle(uint i) {
 }
 #endif
 
-// k with a zero bit inserted at each set bit of `mask`, lowest first.
-uint insert_zero_bits(uint k, uint mask) {
-    while (mask != 0u) {
-        k = insert_zero_bit(k, uint(findLSB(mask)));
-        mask &= mask - 1u;
-    }
-    return k;
-}
-
 cplx cat(uint p) {
     return cplx(param(p), param(p + 1u));
 }
@@ -278,15 +269,28 @@ void main() {
                 if (parity(base & z_out) == 1u) {
                     f = -f;
                 }
-                for (uint k = lane; k < TILE / 2u; k += 256u) {
-                    uint j = insert_zero_bit(k, high);
-                    uint jp = j ^ x;
-                    uint sj = swizzle(j), sjp = swizzle(jp);
-                    cplx a = tile[sj], b = tile[sjp];
-                    cplx fj = parity(jp & z_in) == 1u ? -f : f;
-                    cplx fjp = parity(j & z_in) == 1u ? -f : f;
-                    tile[sj] = cs * a + cmul(fj, b);
-                    tile[sjp] = cs * b + cmul(fjp, a);
+                if (parity(x & z_in) == 0u) {
+                    real fy = f.y;
+                    for (uint k = lane; k < TILE / 2u; k += 256u) {
+                        uint j = insert_zero_bit(k, high);
+                        uint jp = j ^ x;
+                        uint sj = swizzle(j), sjp = swizzle(jp);
+                        cplx a = tile[sj], b = tile[sjp];
+                        real s = parity(j & z_in) == 1u ? -fy : fy;
+                        tile[sj] = cs * a + cplx(-s * b.y, s * b.x);
+                        tile[sjp] = cs * b + cplx(-s * a.y, s * a.x);
+                    }
+                } else {
+                    real fx = f.x;
+                    for (uint k = lane; k < TILE / 2u; k += 256u) {
+                        uint j = insert_zero_bit(k, high);
+                        uint jp = j ^ x;
+                        uint sj = swizzle(j), sjp = swizzle(jp);
+                        cplx a = tile[sj], b = tile[sjp];
+                        real s = parity(j & z_in) == 1u ? fx : -fx;
+                        tile[sj] = cs * a + s * b;
+                        tile[sjp] = cs * b - s * a;
+                    }
                 }
                 p += 8u;
             }

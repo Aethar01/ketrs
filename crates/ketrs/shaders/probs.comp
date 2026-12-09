@@ -1,25 +1,50 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: SUBGROUP = 0 1
 //
 // Total probability Σ|ψᵢ|² of each block of 2^c amplitudes (units blocks),
-// written to partial[block] as (total, 0). Used to sample on the GPU: the
+// written to partial[block] as a real scalar. Used to sample on the GPU: the
 // CPU picks blocks from these totals and fetches only the chosen blocks.
+#if SUBGROUP
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #include "common.glsl"
 
-layout(std430, set = 0, binding = 2) writeonly buffer Out { cplx partial[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { real partial[]; };
 
+#if SUBGROUP
+shared real sums[64];
+#else
 shared real sums[256];
+#endif
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint size = 1u << pc.c;
     for (uint block = gl_WorkGroupID.x; block < pc.units; block += gl_NumWorkGroups.x) {
-        real acc = 0.0;
+        real acc = real(0.0);
         for (uint i = lane; i < size; i += 256u) {
             cplx a = load_amp(block * size + i);
             acc += a.x * a.x + a.y * a.y;
         }
+#if SUBGROUP
+        acc = subgroupAdd(acc);
+        if (gl_SubgroupInvocationID == 0u) {
+            sums[gl_SubgroupID] = acc;
+        }
+        barrier();
+        if (gl_SubgroupID == 0u) {
+            real v = real(0.0);
+            for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                v += sums[i];
+            }
+            v = subgroupAdd(v);
+            if (gl_SubgroupInvocationID == 0u) {
+                partial[block] = v;
+            }
+        }
+#else
         sums[lane] = acc;
         barrier();
         for (uint s = 128u; s > 0u; s >>= 1u) {
@@ -29,8 +54,11 @@ void main() {
             barrier();
         }
         if (lane == 0u) {
-            partial[block] = cplx(sums[0], 0.0);
+            partial[block] = sums[0];
         }
-        barrier();
+#endif
+        if (block + gl_NumWorkGroups.x < pc.units) {
+            barrier();
+        }
     }
 }
