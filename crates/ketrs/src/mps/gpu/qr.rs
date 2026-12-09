@@ -5,10 +5,10 @@
 //! (`mps_qr.comp`: the column's norm, its reflector, and the reflector
 //! applied to the rest of the panel). The columns after the panel are then
 //! updated by the panel's block reflector `I − V T V†` in three matrix
-//! products (`mps_gemm.comp`). `T`, upper triangular and `PANEL` wide, is
-//! formed on the CPU from `V† V` and the reflectors' `τ`, between the
-//! panels' submissions. The result is the `R` of the CPU's Householder QR
-//! up to rounding (and a unit phase per row).
+//! products (`mps_gemm.comp`), with `−T†` formed directly on the GPU from
+//! `V† V` and the reflectors' `τ` (mode 8 of `mps_qr.comp`), so the whole
+//! factorisation runs in a single submission. The result is the `R` of the
+//! CPU's Householder QR up to rounding (and a unit phase per row).
 
 use super::*;
 
@@ -31,11 +31,9 @@ pub(super) struct QrScratch {
     /// `V† A` and `−T† V† A` for the columns after the panel.
     vta: Option<Buffer>,
     tvta: Option<Buffer>,
-    /// `V† V`, on the device and copied back with the panel's `τ`.
+    /// `V† V` and `−T†` of the current panel, on the device.
     gram: Option<Buffer>,
-    gram_down: Option<Buffer>,
-    /// `−T†`, written by the CPU.
-    t_up: Option<Buffer>,
+    t_mat: Option<Buffer>,
     /// `R`, copied back.
     r_down: Option<Buffer>,
 }
@@ -44,22 +42,6 @@ pub(super) struct QrScratch {
 /// workgroup can sum their results.
 fn reduction_groups(len: usize) -> usize {
     len.div_ceil(256).clamp(1, 256)
-}
-
-/// `T` of the block reflector `H₁ ⋯ H_b = I − V T V†` (`zlarft`, forward,
-/// columnwise) from `gram = V† V` and the reflectors' `τ`, all `b × b`
-/// row-major.
-fn block_t(gram: &[C64], tau: &[C64], b: usize) -> Vec<C64> {
-    let zero = C64::new(0.0, 0.0);
-    let mut t = vec![zero; b * b];
-    for i in 0..b {
-        t[i * b + i] = tau[i];
-        let z: Vec<C64> = (0..i).map(|r| -tau[i] * gram[r * b + i]).collect();
-        for r in 0..i {
-            t[r * b + i] = (r..i).map(|q| t[r * b + q] * z[q]).sum();
-        }
-    }
-    t
 }
 
 /// `R` (`min(m, n) × n`) of `A = Q R` for the `m × n` column-major matrix
@@ -73,6 +55,9 @@ pub(super) fn qr_r(
     s: &mut QrScratch,
 ) -> Result<Mat<C64>, Error> {
     let k_total = m.min(n);
+    if k_total == 0 {
+        return Ok(Mat::zeros(0, n));
+    }
     let max_splits = (m / MIN_SPLIT_K as usize).clamp(1, TARGET_GROUPS as usize);
     let width = n.max(PANEL) as u64;
     let device = |slot: &mut Option<Buffer>, len: u64| -> Result<u64, Error> {
@@ -86,24 +71,10 @@ pub(super) fn qr_r(
     let vta = device(&mut s.vta, PANEL as u64 * width)?;
     let tvta = device(&mut s.tvta, PANEL as u64 * width)?;
     let gram = device(&mut s.gram, (PANEL * PANEL) as u64)?;
-    let gram_bytes = (PANEL * PANEL + PANEL) as u64 * COMPLEX;
-    ensure(ctx, &mut s.gram_down, gram_bytes, Memory::Download)?;
-    let t_up = ensure(
-        ctx,
-        &mut s.t_up,
-        (PANEL * PANEL) as u64 * COMPLEX,
-        Memory::Upload,
-    )?
-    .device_address();
+    let t_mat = device(&mut s.t_mat, (PANEL * PANEL) as u64)?;
     let r_bytes = (k_total * n) as u64 * COMPLEX;
     ensure(ctx, &mut s.r_down, r_bytes, Memory::Download)?;
-    let buffer = |b: &Option<Buffer>| b.as_ref().expect("allocated").buffer;
-    let (scalars_buffer, gram_buffer, gram_down, r_down) = (
-        buffer(&s.scalars),
-        buffer(&s.gram),
-        buffer(&s.gram_down),
-        buffer(&s.r_down),
-    );
+    let r_down = s.r_down.as_ref().expect("allocated").buffer;
 
     let step = |cmd: vk::CommandBuffer,
                 mode: usize,
@@ -121,8 +92,8 @@ pub(super) fn qr_r(
         ctx.mps_dispatch(cmd, MpsKernel::Qr, &push.0, grid);
         compute_barrier(ctx, cmd);
     };
-    // Factorise columns j … j+b−1, then extract V and form V† V if columns
-    // follow, copying it back with the panel's τ.
+    // Factorise columns j … j+b−1, then extract V, form V† V, and build −T†
+    // on the GPU if columns follow.
     let panel = |cmd: vk::CommandBuffer, j: usize, b: usize| {
         let end = j + b;
         for k in j..end {
@@ -142,7 +113,7 @@ pub(super) fn qr_r(
                     from,
                     partials,
                 );
-                step(cmd, 4, k, end, [1, 1, 1], from, partials);
+                step(cmd, 4, k, end, [1, count as u32, 1], from, partials);
                 step(cmd, 5, k, end, [groups((m - k) * count), 1, 1], 1, partials);
             }
         }
@@ -167,20 +138,18 @@ pub(super) fn qr_r(
                 Some((parts, max_splits)),
             );
             compute_barrier(ctx, cmd);
-            copy(ctx, cmd, gram_buffer, gram_down, (b * b) as u64 * COMPLEX);
-            let region = [vk::BufferCopy::default()
-                .src_offset((2 + j) as u64 * COMPLEX)
-                .dst_offset((PANEL * PANEL) as u64 * COMPLEX)
-                .size(b as u64 * COMPLEX)];
-            // SAFETY: recording; both buffers hold the copied ranges.
-            unsafe {
-                ctx.device
-                    .cmd_copy_buffer(cmd, scalars_buffer, gram_down, &region)
-            };
+            let push = PushBytes::default()
+                .addr(gram)
+                .addr(t_mat)
+                .addr(scalars)
+                .addr(w)
+                .u32s(&[m, m, j, end, 8, 1]);
+            ctx.mps_dispatch(cmd, MpsKernel::Qr, &push.0, [1, 1, 1]);
+            compute_barrier(ctx, cmd);
         }
     };
     // Apply the block reflector of the panel at column j (b wide) to the
-    // columns after it: A ← A − V (T† (V† A)), with −T† at `t_up`.
+    // columns after it: A ← A − V (T† (V† A)), with −T† at `t_mat`.
     let trailing = |cmd: vk::CommandBuffer, j: usize, b: usize| {
         let (rows, after) = (m - j, n - j - b);
         let rest = a + ((j + b) * m + j) as u64 * COMPLEX;
@@ -206,7 +175,7 @@ pub(super) fn qr_r(
             ctx,
             cmd,
             Gemm {
-                a: Operand::new(t_up, 0, b, 1),
+                a: Operand::new(t_mat, 0, b, 1),
                 b: Operand::new(vta, 0, after, 1),
                 c: tvta,
                 c_batch: 0,
@@ -241,42 +210,14 @@ pub(super) fn qr_r(
         compute_barrier(ctx, cmd);
     };
 
-    // One submission per panel: the previous panel's update, then this
-    // panel. Its `V† V` and `τ` come back to form `T` for the next.
-    let mut previous: Option<(usize, usize)> = None;
-    for j in (0..k_total).step_by(PANEL) {
-        let b = PANEL.min(k_total - j);
-        ctx.submit(|cmd| {
-            if let Some((pj, pb)) = previous {
-                trailing(cmd, pj, pb);
-            }
-            panel(cmd, j, b);
-        })?;
-        previous = None;
-        if j + b < n {
-            let raw = s
-                .gram_down
-                .as_ref()
-                .expect("allocated")
-                .mapped(gram_bytes as usize)?;
-            let values = read_complex(raw, PANEL * PANEL + PANEL);
-            let t = block_t(
-                &values[..b * b],
-                &values[PANEL * PANEL..PANEL * PANEL + b],
-                b,
-            );
-            let minus_t_adjoint: Vec<C64> =
-                (0..b * b).map(|e| -t[(e % b) * b + e / b].conj()).collect();
-            s.t_up
-                .as_mut()
-                .expect("allocated")
-                .write(bytes_of(&minus_t_adjoint));
-            previous = Some((j, b));
-        }
-    }
+    // Single submission for all panels, trailing updates, and R download.
     ctx.submit(|cmd| {
-        if let Some((pj, pb)) = previous {
-            trailing(cmd, pj, pb);
+        for j in (0..k_total).step_by(PANEL) {
+            let b = PANEL.min(k_total - j);
+            panel(cmd, j, b);
+            if j + b < n {
+                trailing(cmd, j, b);
+            }
         }
         // R's rows: the top k_total entries of each column.
         let regions: Vec<vk::BufferCopy> = (0..n)

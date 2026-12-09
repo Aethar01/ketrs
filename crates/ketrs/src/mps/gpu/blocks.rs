@@ -12,24 +12,37 @@
 //! Krylov or Lanczos recurrence, which runs on the GPU as for dense MPS.
 
 use super::{
-    ApplyScratch, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, Scratch, bytes_of, compute_barrier,
-    copy, ensure, evolve, groups, lowest_within, read_complex, upload, usage,
+    ApplyScratch, BufferPool, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, MIN_SPLIT_K,
+    PushBytes, Scratch, TARGET_GROUPS, bytes_of, compute_barrier, copy, ensure, evolve, groups,
+    lowest_within, read_complex, upload,
 };
 use crate::error::Error;
 use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel};
 use crate::mps::Mps;
-use crate::mps::blocks::{BlockEnv, EnvLayout, Layout, Plan, Side, SiteBlocks};
+use crate::mps::blocks::{BlockEnv, BlockOp, EnvLayout, Layout, Plan, Side, SiteBlocks};
 use crate::mps::charges::{Charges, Sectors};
 use crate::mps::mpo::{Mpo, MpoSite, left_keyed, right_keyed};
-use crate::statevector::eigen::{EigenOptions, Ritz};
+use crate::statevector::eigen::{EigenOptions, Ritz, lanczos_lowest_from};
+use crate::statevector::evolve::krylov_evolve;
 use crate::statevector::krylov::LinearOperator;
 use ash::vk;
 use num_complex::Complex64 as C64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Flop-weighted mean block width (the smaller of a product's output
-/// dimensions) from which a list of products uses 16×16 tiles.
+/// Minimum smaller output dimension of a product for 16×16 tiles (smaller
+/// products use 8×8 tiles so small symmetry blocks waste less work).
 const LARGE_BLOCK: usize = 64;
+
+/// Workgroup tile edge of `mps_bmix.comp`.
+const BMIX_TILE: usize = 8;
+
+/// Below this many FLOPs (and small environment size), a symmetric local
+/// problem downloads its tiny environments once and runs on CPU `BlockOp`
+/// instead of submitting GPU Krylov/Lanczos loops. Tests set this to 0 so
+/// unit tests exercise the GPU path at every site.
+const SMALL_BLOCK_FLOPS: usize = if cfg!(test) { 0 } else { 1 << 16 };
+const SMALL_BLOCK_ENV_LEN: usize = 4096;
 
 const CONJ_A: u32 = 1;
 const CONJ_B: u32 = 2;
@@ -85,8 +98,10 @@ impl Tables {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
-    /// The products, with their tiles split by tile size.
-    fn products(&mut self, products: &[Product]) -> Grouped {
+    /// The products, with per-product tile-size selection (8×8 vs 16×16) and
+    /// optional split-K when `split_out_len` is given, total tile count is
+    /// below `TARGET_GROUPS`, and `max_k >= MIN_SPLIT_K`.
+    fn products(&mut self, products: &[Product], split_out_len: Option<usize>) -> Grouped {
         let tasks = self.align();
         for p in products {
             for v in [
@@ -95,50 +110,95 @@ impl Tables {
                 self.u32(v);
             }
         }
-        // One tile size per list, so it is one dispatch: 8×8 unless the
-        // blocks are large. Symmetric blocks are mostly tens wide, where
-        // 16×16 tiles leave much of each tile idle (8×8 tiles made a
-        // bond-256 sweep of a lattice gauge theory 12% faster on an
-        // RX 9060 XT, and were as fast at bond 512).
-        let flops: usize = products.iter().map(Product::flops).sum();
-        let wide: usize = products.iter().map(|p| p.flops() * p.m.min(p.n)).sum();
-        let edge = if wide >= LARGE_BLOCK * flops.max(1) {
-            16
-        } else {
-            8
+        let tile_edge = |p: &Product| if p.m.min(p.n) >= LARGE_BLOCK { 16 } else { 8 };
+        let total_tiles: u32 = products
+            .iter()
+            .map(|p| {
+                let e = tile_edge(p);
+                (p.m.div_ceil(e) * p.n.div_ceil(e)) as u32
+            })
+            .sum();
+        let max_k = products.iter().map(|p| p.k).max().unwrap_or(0) as u32;
+        let splits = match split_out_len {
+            Some(out_len)
+                if out_len > 0
+                    && total_tiles > 0
+                    && total_tiles < TARGET_GROUPS
+                    && max_k >= MIN_SPLIT_K =>
+            {
+                (max_k / MIN_SPLIT_K)
+                    .min(TARGET_GROUPS.div_ceil(total_tiles))
+                    .max(1) as usize
+            }
+            _ => 1,
         };
-        let at = self.align();
-        let mut count = 0u32;
+        let mut tiles8: Vec<[usize; 4]> = Vec::new();
+        let mut tiles16: Vec<[usize; 4]> = Vec::new();
         for (index, p) in products.iter().enumerate() {
-            for row in 0..p.m.div_ceil(edge) {
-                for col in 0..p.n.div_ceil(edge) {
-                    for v in [index, row, col, 0] {
-                        self.u32(v);
+            let edge = tile_edge(p);
+            let dst = if edge == 16 {
+                &mut tiles16
+            } else {
+                &mut tiles8
+            };
+            let rows = p.m.div_ceil(edge);
+            let cols = p.n.div_ceil(edge);
+            for split in 0..splits {
+                for row in 0..rows {
+                    for col in 0..cols {
+                        dst.push([index, row, col, split]);
                     }
-                    count += 1;
                 }
             }
         }
         let mut parts = [(0u64, 0u32); 2];
-        parts[usize::from(edge == 16)] = (at, count);
-        Grouped { tasks, parts }
+        for (slot, list) in parts.iter_mut().zip([&tiles8, &tiles16]) {
+            if list.is_empty() {
+                continue;
+            }
+            let at = self.align();
+            for tile in list {
+                for &v in tile {
+                    self.u32(v);
+                }
+            }
+            *slot = (at, list.len() as u32);
+        }
+        Grouped {
+            tasks,
+            parts,
+            splits,
+            out_len: split_out_len.unwrap_or(0),
+        }
     }
 
-    /// The segments of a sparse step, empty ones left out.
+    /// The non-empty segments of a sparse step and their flat 8×8 tile list
+    /// `(seg_idx, row0, col0, 0)`.
     fn segments(&mut self, segments: &[Segment]) -> Mixing {
         let at = self.align();
-        let (mut first, mut start, mut count) = (0, 0, 0);
-        for s in segments.iter().filter(|s| s.rows * s.cols > 0) {
+        let mut first = 0usize;
+        let mut chunks_list: Vec<[usize; 4]> = Vec::new();
+        for (seg_idx, s) in segments
+            .iter()
+            .filter(|s| s.rows > 0 && s.cols > 0 && !s.entries.is_empty())
+            .enumerate()
+        {
             let last = first + s.entries.len();
-            for v in [s.z, s.z_row, s.rows, s.cols, first, last, start, 0] {
+            for v in [s.z, s.z_row, s.rows, s.cols, first, last, 0, 0] {
                 self.u32(v);
             }
+            for row0 in (0..s.rows).step_by(BMIX_TILE) {
+                for col0 in (0..s.cols).step_by(BMIX_TILE) {
+                    chunks_list.push([seg_idx, row0, col0, 0]);
+                }
+            }
             first = last;
-            start += s.rows * s.cols;
-            count += 1;
         }
         let entries = self.align();
-        for s in segments.iter().filter(|s| s.rows * s.cols > 0) {
+        for s in segments
+            .iter()
+            .filter(|s| s.rows > 0 && s.cols > 0 && !s.entries.is_empty())
+        {
             for &(f, y, y_row) in &s.entries {
                 self.0.extend_from_slice(&f.re.to_le_bytes());
                 self.0.extend_from_slice(&f.im.to_le_bytes());
@@ -147,34 +207,43 @@ impl Tables {
                 self.0.extend_from_slice(&[0; 8]);
             }
         }
+        let chunks = self.align();
+        for ch in &chunks_list {
+            for &v in ch {
+                self.u32(v);
+            }
+        }
         Mixing {
             segments: at,
             entries,
-            count,
-            total: start,
+            chunks,
+            chunk_count: chunks_list.len() as u32,
         }
     }
 }
 
 /// A grouped dispatch's tables: byte offsets of its tasks and, per tile
-/// size (8, 16), of its tiles with their count.
+/// size (8, 16), of its tiles with their count, plus optional split-K count.
 #[derive(Clone, Copy)]
 struct Grouped {
     tasks: u64,
     parts: [(u64, u32); 2],
+    splits: usize,
+    out_len: usize,
 }
 
-/// A sparse step's tables: byte offsets and sizes.
+/// A sparse step's tables: byte offsets and tile count.
 #[derive(Clone, Copy)]
 struct Mixing {
     segments: u64,
     entries: u64,
-    count: usize,
-    total: usize,
+    chunks: u64,
+    chunk_count: u32,
 }
 
 /// Record a grouped product dispatch over buffers `a`, `b` and `c`, with
-/// tables at device address `base`.
+/// tables at device address `base`. When `g.splits > 1`, partial products are
+/// written into `parts` and reduced into `c` with `mps_sum.comp`.
 fn record_products(
     ctx: &GpuContext,
     cmd: vk::CommandBuffer,
@@ -182,7 +251,15 @@ fn record_products(
     g: Grouped,
     (a, b, c): (u64, u64, u64),
     flags: u32,
+    parts: Option<u64>,
 ) {
+    let use_split = g.splits > 1 && (flags & ADD) == 0 && parts.is_some();
+    let (dst, splits, c_split) = if use_split {
+        (parts.expect("parts buffer"), g.splits as u32, g.out_len as u32)
+    } else {
+        debug_assert_eq!(g.splits, 1, "split-K requires parts buffer and !ADD");
+        (c, 1u32, 0u32)
+    };
     for (kernel, (tiles, count)) in [MpsKernel::BlockGemm8, MpsKernel::BlockGemm16]
         .into_iter()
         .zip(g.parts)
@@ -190,29 +267,44 @@ fn record_products(
         if count == 0 {
             continue;
         }
-        let mut push = Vec::with_capacity(48);
-        for addr in [a, b, c, base + g.tasks, base + tiles] {
+        let mut push = Vec::with_capacity(56);
+        for addr in [a, b, dst, base + g.tasks, base + tiles] {
             push.extend_from_slice(&addr.to_le_bytes());
         }
         push.extend_from_slice(&count.to_le_bytes());
         push.extend_from_slice(&flags.to_le_bytes());
+        push.extend_from_slice(&splits.to_le_bytes());
+        push.extend_from_slice(&c_split.to_le_bytes());
         let x = count.min(MAX_GROUPS);
         ctx.mps_dispatch(cmd, kernel, &push, [x, count.div_ceil(x), 1]);
+    }
+    if use_split {
+        compute_barrier(ctx, cmd);
+        let push = PushBytes::default()
+            .addr(dst)
+            .addr(c)
+            .u32s(&[g.out_len, g.splits, g.out_len]);
+        ctx.mps_dispatch(cmd, MpsKernel::Sum, &push.0, [groups(g.out_len), 1, 1]);
     }
 }
 
 /// Record a sparse step from `y` into `z`, with tables at `base`.
 fn record_mix(ctx: &GpuContext, cmd: vk::CommandBuffer, base: u64, m: Mixing, y: u64, z: u64) {
-    if m.total == 0 {
+    if m.chunk_count == 0 {
         return;
     }
-    let mut push = Vec::with_capacity(40);
-    for addr in [y, z, base + m.segments, base + m.entries] {
+    let mut push = Vec::with_capacity(44);
+    for addr in [y, z, base + m.segments, base + m.entries, base + m.chunks] {
         push.extend_from_slice(&addr.to_le_bytes());
     }
-    push.extend_from_slice(&(m.count as u32).to_le_bytes());
-    push.extend_from_slice(&(m.total as u32).to_le_bytes());
-    ctx.mps_dispatch(cmd, MpsKernel::BlockMix, &push, [groups(m.total), 1, 1]);
+    push.extend_from_slice(&m.chunk_count.to_le_bytes());
+    let x = m.chunk_count.min(MAX_GROUPS);
+    ctx.mps_dispatch(
+        cmd,
+        MpsKernel::BlockMix,
+        &push,
+        [x, m.chunk_count.div_ceil(x), 1],
+    );
 }
 
 /// A block-sparse environment in GPU memory.
@@ -230,6 +322,7 @@ struct BlockScratch {
     op_tables: Option<Buffer>,
     first: Option<Buffer>,
     mixed: Option<Buffer>,
+    parts: Option<Buffer>,
 }
 
 /// The GPU side of a symmetric sweep.
@@ -237,6 +330,7 @@ pub(in crate::mps) struct GpuBlockSweep {
     ctx: Arc<GpuContext>,
     left: Vec<Option<DeviceBlockEnv>>,
     right: Vec<Option<DeviceBlockEnv>>,
+    pool: BufferPool,
     scratch: Mutex<Scratch>,
     blocks: Mutex<BlockScratch>,
     error: Mutex<Option<Error>>,
@@ -262,6 +356,7 @@ impl GpuBlockSweep {
             ctx: ctx.clone(),
             left,
             right,
+            pool: BufferPool::default(),
             scratch: Mutex::default(),
             blocks: Mutex::default(),
             error: Mutex::new(None),
@@ -276,14 +371,18 @@ impl GpuBlockSweep {
     }
 
     pub(in crate::mps) fn release_left(&mut self, i: usize) {
-        if i > 0 {
-            self.left[i] = None;
+        if i > 0
+            && let Some(env) = self.left[i].take()
+        {
+            self.pool.put(env.buffer);
         }
     }
 
     pub(in crate::mps) fn release_right(&mut self, i: usize) {
-        if i + 1 < self.right.len() {
-            self.right[i] = None;
+        if i + 1 < self.right.len()
+            && let Some(env) = self.right[i].take()
+        {
+            self.pool.put(env.buffer);
         }
     }
 
@@ -308,7 +407,9 @@ impl GpuBlockSweep {
         let env = self.left_env(i);
         let out = EnvLayout::new(Side::Left, &sym.bonds[i + 1], &deltas[i + 1], &sym.charges);
         let plan = left_update(&env.layout, &out, a, &mpo.sites[i], &sym.charges, i);
+        let out_bytes = (out.len.max(1) as u64) * COMPLEX;
         let target = self.left[i + 1].take().map(|e| e.buffer);
+        let target = self.pool.take(&self.ctx, target, out_bytes)?;
         let buffer = self.run_update(&plan, &a.data, i, Side::Left, out.len, target)?;
         self.left[i + 1] = Some(DeviceBlockEnv {
             layout: out,
@@ -330,7 +431,9 @@ impl GpuBlockSweep {
         let env = self.right_env(i + 1);
         let out = EnvLayout::new(Side::Right, &sym.bonds[i + 1], &deltas[i + 1], &sym.charges);
         let plan = right_update(&env.layout, &out, a, &mpo.sites[i + 1], &sym.charges, i + 1);
+        let out_bytes = (out.len.max(1) as u64) * COMPLEX;
         let target = self.right[i].take().map(|e| e.buffer);
+        let target = self.pool.take(&self.ctx, target, out_bytes)?;
         let buffer = self.run_update(&plan, &a.data, i + 1, Side::Right, out.len, target)?;
         self.right[i] = Some(DeviceBlockEnv {
             layout: out,
@@ -342,8 +445,8 @@ impl GpuBlockSweep {
     /// Run an environment update: upload the site tensor and the plan's
     /// tables, then products from the old environment and the site, the
     /// sparse step, and two passes of products into the new environment
-    /// (zeroed first), returned in `target` if it is large enough. The old
-    /// environment is `left[i]` or `right[i]`, by `side`.
+    /// (zeroed first). The old environment is `left[i]` or `right[i]`, by
+    /// `side`.
     fn run_update(
         &self,
         plan: &UpdatePlan,
@@ -351,7 +454,7 @@ impl GpuBlockSweep {
         i: usize,
         side: Side,
         len: usize,
-        target: Option<Buffer>,
+        target: Buffer,
     ) -> Result<Buffer, Error> {
         let ctx = &self.ctx;
         let env = match side {
@@ -359,16 +462,12 @@ impl GpuBlockSweep {
             Side::Right => self.right_env(i).buffer.device_address(),
         };
         let out_bytes = (len.max(1) as u64) * COMPLEX;
-        let target = match target {
-            Some(b) if b.size >= out_bytes => b,
-            _ => Buffer::new(ctx, out_bytes, usage(), Memory::Device)?,
-        };
         let mut tables = Tables::default();
-        let first = tables.products(&plan.first);
+        let first = tables.products(&plan.first, Some(plan.first_len));
         let mixing = tables.segments(&plan.segments);
         let passes = [
-            tables.products(&plan.last[0]),
-            tables.products(&plan.last[1]),
+            tables.products(&plan.last[0], None),
+            tables.products(&plan.last[1], None),
         ];
         tables.align();
         let site_at = tables.0.len() as u64;
@@ -396,6 +495,19 @@ impl GpuBlockSweep {
             Memory::Device,
         )?
         .device_address();
+        let first_parts = if first.splits > 1 {
+            Some(
+                ensure(
+                    ctx,
+                    &mut s.parts,
+                    (first.splits * first.out_len) as u64 * COMPLEX,
+                    Memory::Device,
+                )?
+                .device_address(),
+            )
+        } else {
+            None
+        };
         let a = base + site_at;
         let out = target.device_address();
         let (first_ops, last_ops) = match side {
@@ -416,13 +528,13 @@ impl GpuBlockSweep {
                     .cmd_fill_buffer(cmd, target.buffer, 0, out_bytes, 0)
             };
             compute_barrier(ctx, cmd);
-            record_products(ctx, cmd, base, first, first_ops, first_flags);
+            record_products(ctx, cmd, base, first, first_ops, first_flags, first_parts);
             compute_barrier(ctx, cmd);
             record_mix(ctx, cmd, base, mixing, x, y);
             compute_barrier(ctx, cmd);
-            record_products(ctx, cmd, base, passes[0], last_ops, last_flags);
+            record_products(ctx, cmd, base, passes[0], last_ops, last_flags, None);
             compute_barrier(ctx, cmd);
-            record_products(ctx, cmd, base, passes[1], last_ops, last_flags);
+            record_products(ctx, cmd, base, passes[1], last_ops, last_flags, None);
         })?;
         Ok(target)
     }
@@ -444,7 +556,16 @@ impl GpuBlockSweep {
             &sym.charges,
             i,
         );
-        GpuBlockOp::new(self, left, right, plan)
+        GpuBlockOp::new(
+            self,
+            left,
+            right,
+            plan,
+            SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
+            &sym.charges,
+            i,
+            SMALL_BLOCK_FLOPS,
+        )
     }
 
     /// The effective Hamiltonian of site `i`.
@@ -457,7 +578,16 @@ impl GpuBlockSweep {
         let sym = mps.symmetry.as_ref().expect("a symmetric MPS");
         let (left, right) = (self.left_env(i), self.right_env(i));
         let plan = Plan::one_site(&left.layout, &right.layout, &mpo.sites[i], &sym.charges, i);
-        GpuBlockOp::new(self, left, right, plan)
+        GpuBlockOp::new(
+            self,
+            left,
+            right,
+            plan,
+            SmallSites::One(&mpo.sites[i]),
+            &sym.charges,
+            i,
+            SMALL_BLOCK_FLOPS,
+        )
     }
 
     /// `left[i]` copied to the CPU.
@@ -483,6 +613,58 @@ impl GpuBlockSweep {
             layout: env.layout.clone(),
             data,
         })
+    }
+
+    /// Download a pair of small environments in one submission for CPU fallback.
+    fn download_pair(
+        &self,
+        left: &DeviceBlockEnv,
+        right: &DeviceBlockEnv,
+    ) -> Result<(BlockEnv, BlockEnv), Error> {
+        let l_bytes = (left.layout.len as u64) * COMPLEX;
+        let r_bytes = (right.layout.len as u64) * COMPLEX;
+        let total = (l_bytes + r_bytes).max(COMPLEX);
+        let mut guard = self.scratch.lock().expect("GPU scratch lock");
+        let down = ensure(&self.ctx, &mut guard.down, total, Memory::Download)?;
+        let dst = down.buffer;
+        if l_bytes > 0 || r_bytes > 0 {
+            self.ctx.submit(|cmd| {
+                if l_bytes > 0 {
+                    let reg = [vk::BufferCopy::default().size(l_bytes)];
+                    // SAFETY: recording; buffers hold the copied range.
+                    unsafe {
+                        self.ctx
+                            .device
+                            .cmd_copy_buffer(cmd, left.buffer.buffer, dst, &reg)
+                    };
+                }
+                if r_bytes > 0 {
+                    let reg = [vk::BufferCopy::default().dst_offset(l_bytes).size(r_bytes)];
+                    // SAFETY: recording; buffers hold the copied range.
+                    unsafe {
+                        self.ctx
+                            .device
+                            .cmd_copy_buffer(cmd, right.buffer.buffer, dst, &reg)
+                    };
+                }
+            })?;
+        }
+        let raw = down.mapped(total as usize)?;
+        let l_data = read_complex(&raw[..l_bytes as usize], left.layout.len);
+        let r_data = read_complex(
+            &raw[l_bytes as usize..(l_bytes + r_bytes) as usize],
+            right.layout.len,
+        );
+        Ok((
+            BlockEnv {
+                layout: left.layout.clone(),
+                data: l_data,
+            },
+            BlockEnv {
+                layout: right.layout.clone(),
+                data: r_data,
+            },
+        ))
     }
 }
 
@@ -714,29 +896,76 @@ fn right_update(
     }
 }
 
-/// The block-sparse effective Hamiltonian of one or two sites on the GPU,
-/// on compact vectors (see [`Layout`]).
-pub(in crate::mps) struct GpuBlockOp<'a> {
+enum SmallSites<'a> {
+    One(&'a MpoSite),
+    Two(&'a MpoSite, &'a MpoSite),
+}
+
+enum OwnedSmallSites {
+    One(MpoSite),
+    Two(MpoSite, MpoSite),
+}
+
+struct CpuSmallOp {
+    left: BlockEnv,
+    right: BlockEnv,
+    sites: OwnedSmallSites,
+    charges: Charges,
+    q: usize,
+    layout: Layout,
+}
+
+impl CpuSmallOp {
+    fn op(&self) -> BlockOp<'_> {
+        match &self.sites {
+            OwnedSmallSites::One(w) => {
+                BlockOp::one_site(&self.left, &self.right, w, &self.charges, self.q)
+            }
+            OwnedSmallSites::Two(w1, w2) => {
+                BlockOp::two_site(&self.left, &self.right, w1, w2, &self.charges, self.q)
+            }
+        }
+    }
+}
+
+struct GpuBlockOpInner<'a> {
     sweep: &'a GpuBlockSweep,
     left: u64,
     right: u64,
     layout: Layout,
-    /// The tables' device address, and each step's place in them.
-    base: u64,
+    /// Deferred operator table bytes uploaded on first use in the same
+    /// submission as the first matvec or Krylov batch.
+    pending_tables: Mutex<Option<Vec<u8>>>,
+    tables_base: AtomicU64,
     first: Grouped,
     mixing: Mixing,
     last: Grouped,
     y_len: usize,
     z_len: usize,
+    z_needs_zero: bool,
     flops: usize,
 }
 
+enum BlockOpBackend<'a> {
+    Gpu(Box<GpuBlockOpInner<'a>>),
+    Cpu(Box<CpuSmallOp>),
+}
+
+/// The block-sparse effective Hamiltonian of one or two sites on the GPU,
+/// on compact vectors (see [`Layout`]).
+pub(in crate::mps) struct GpuBlockOp<'a>(BlockOpBackend<'a>);
+
 impl<'a> GpuBlockOp<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         sweep: &'a GpuBlockSweep,
         left: &DeviceBlockEnv,
         right: &DeviceBlockEnv,
         plan: Plan,
+        sites: SmallSites<'_>,
+        charges: &Charges,
+        q: usize,
+        cpu_flop_threshold: usize,
     ) -> Result<Self, Error> {
         let rows = &plan.layout.rows;
         let mut first = Vec::with_capacity(rows.len());
@@ -759,18 +988,30 @@ impl<'a> GpuBlockOp<'a> {
         let mut segments = Vec::new();
         let mut last = Vec::new();
         let mut z_len = 0;
+        let mut z_needs_zero = false;
         for (&(_, d, offset, width), blocks) in rows.iter().zip(&plan.out) {
             for block in blocks {
                 let stack = &right.layout.stacks[block.t];
                 let k = stack.rows;
+                // `Plan::new` emits `block.copies` in `stack.channels` order
+                // (strictly increasing `z_col`), so one linear cursor bins
+                // them in O(D + |copies|) with zero per-channel scans.
+                debug_assert!(block.copies.windows(2).all(|w| w[0].z_col <= w[1].z_col));
+                let mut copy_at = 0;
                 for entry in &stack.channels {
                     let Some((z_col, t_in)) = *entry else {
                         continue;
                     };
-                    let entries = block
-                        .copies
+                    let start = copy_at;
+                    while copy_at < block.copies.len() && block.copies[copy_at].z_col == z_col {
+                        copy_at += 1;
+                    }
+                    if start == copy_at {
+                        z_needs_zero = true;
+                        continue;
+                    }
+                    let entries = block.copies[start..copy_at]
                         .iter()
-                        .filter(|copy| copy.z_col == z_col)
                         .map(|copy| (copy.f, copy.y, copy.stride))
                         .collect();
                     segments.push(Segment {
@@ -781,6 +1022,7 @@ impl<'a> GpuBlockOp<'a> {
                         entries,
                     });
                 }
+                debug_assert_eq!(copy_at, block.copies.len());
                 last.push(Product {
                     a: z_len,
                     b: stack.offset,
@@ -798,56 +1040,76 @@ impl<'a> GpuBlockOp<'a> {
             }
         }
         let flops = first.iter().chain(&last).map(Product::flops).sum();
+        if flops < cpu_flop_threshold
+            && left.layout.len + right.layout.len <= SMALL_BLOCK_ENV_LEN
+        {
+            let (left_env, right_env) = sweep.download_pair(left, right)?;
+            let owned_sites = match sites {
+                SmallSites::One(w) => OwnedSmallSites::One(w.clone()),
+                SmallSites::Two(w1, w2) => OwnedSmallSites::Two(w1.clone(), w2.clone()),
+            };
+            return Ok(GpuBlockOp(BlockOpBackend::Cpu(Box::new(CpuSmallOp {
+                left: left_env,
+                right: right_env,
+                sites: owned_sites,
+                charges: charges.clone(),
+                q,
+                layout: plan.layout,
+            }))));
+        }
         let mut tables = Tables::default();
-        let first_g = tables.products(&first);
+        let first_g = tables.products(&first, Some(plan.y_len));
         let mixing = tables.segments(&segments);
-        let last_g = tables.products(&last);
-        let ctx = &sweep.ctx;
-        let bytes = tables.0.len() as u64;
-        let mut guard = sweep.blocks.lock().expect("GPU scratch lock");
-        let s = &mut *guard;
-        let staging = ensure(ctx, &mut s.staging, bytes, Memory::Upload)?;
-        staging.write(&tables.0);
-        let staging = staging.buffer;
-        let device = ensure(ctx, &mut s.op_tables, bytes, Memory::Device)?;
-        let (device, base) = (device.buffer, device.device_address());
-        ctx.submit(|cmd| copy(ctx, cmd, staging, device, bytes))?;
-        Ok(GpuBlockOp {
+        let last_g = tables.products(&last, Some(plan.layout.len));
+        Ok(GpuBlockOp(BlockOpBackend::Gpu(Box::new(GpuBlockOpInner {
             sweep,
             left: left.buffer.device_address(),
             right: right.buffer.device_address(),
             y_len: plan.y_len,
             layout: plan.layout,
-            base,
+            pending_tables: Mutex::new(Some(tables.0)),
+            tables_base: AtomicU64::new(0),
             first: first_g,
             mixing,
             last: last_g,
             z_len,
+            z_needs_zero,
             flops,
-        })
+        }))))
     }
 
     /// The compact layout this operator acts on.
     pub(in crate::mps) fn layout(&self) -> &Layout {
-        &self.layout
+        match &self.0 {
+            BlockOpBackend::Gpu(op) => &op.layout,
+            BlockOpBackend::Cpu(op) => &op.layout,
+        }
     }
 
-    /// `amps ← exp(-iHt) amps`, with the recurrence in GPU memory.
+    /// `amps ← exp(-iHt) amps`, with the recurrence in GPU memory (or on CPU
+    /// for tiny edge blocks).
     pub(in crate::mps) fn evolve(&self, amps: &mut [C64], time: f64) -> Result<(), Error> {
-        evolve(self, amps, time)
+        match &self.0 {
+            BlockOpBackend::Gpu(op) => evolve(&**op, amps, time),
+            BlockOpBackend::Cpu(op) => krylov_evolve(&op.op(), amps, time, true),
+        }
     }
 
-    /// The lowest Ritz pair, with the recurrence in GPU memory.
+    /// The lowest Ritz pair, with the recurrence in GPU memory (or on CPU for
+    /// tiny edge blocks).
     pub(in crate::mps) fn lowest(
         &self,
         v0: &[C64],
         options: &EigenOptions,
     ) -> Result<Ritz<C64>, Error> {
-        lowest_within(self, v0, options, LANCZOS_BYTES)
+        match &self.0 {
+            BlockOpBackend::Gpu(op) => lowest_within(&**op, v0, options, LANCZOS_BYTES),
+            BlockOpBackend::Cpu(op) => lanczos_lowest_from(&op.op(), v0, &[], options),
+        }
     }
 }
 
-impl DeviceOp for GpuBlockOp<'_> {
+impl DeviceOp for GpuBlockOpInner<'_> {
     fn ctx(&self) -> &Arc<GpuContext> {
         &self.sweep.ctx
     }
@@ -866,36 +1128,104 @@ impl DeviceOp for GpuBlockOp<'_> {
 
     fn prepare(&self, s: &mut Scratch) -> Result<ApplyScratch, Error> {
         let ctx = &self.sweep.ctx;
+        let (tables_base, preamble) = {
+            let mut pending = self.pending_tables.lock().expect("GPU tables lock");
+            if let Some(table_bytes) = pending.take() {
+                if table_bytes.is_empty() {
+                    (0, None)
+                } else {
+                    let bytes = table_bytes.len() as u64;
+                    let mut guard = self.sweep.blocks.lock().expect("GPU block scratch lock");
+                    let b = &mut *guard;
+                    let staging = ensure(ctx, &mut b.staging, bytes, Memory::Upload)?;
+                    staging.write(&table_bytes);
+                    let staging_buf = staging.buffer;
+                    let device = ensure(ctx, &mut b.op_tables, bytes, Memory::Device)?;
+                    let (device_buf, base) = (device.buffer, device.device_address());
+                    self.tables_base.store(base, Ordering::Relaxed);
+                    (base, Some((staging_buf, device_buf, bytes)))
+                }
+            } else {
+                (self.tables_base.load(Ordering::Relaxed), None)
+            }
+        };
+        let y = ensure(
+            ctx,
+            &mut s.y,
+            (self.y_len.max(1) as u64) * COMPLEX,
+            Memory::Device,
+        )?
+        .device_address();
+        let z_buffer = ensure(
+            ctx,
+            &mut s.z,
+            (self.z_len.max(1) as u64) * COMPLEX,
+            Memory::Device,
+        )?;
+        let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
+        let parts_elems = [self.first, self.last]
+            .into_iter()
+            .filter(|g| g.splits > 1)
+            .map(|g| g.splits * g.out_len)
+            .max()
+            .unwrap_or(0);
+        let parts = if parts_elems > 0 {
+            ensure(
+                ctx,
+                &mut s.parts,
+                (parts_elems as u64) * COMPLEX,
+                Memory::Device,
+            )?
+            .device_address()
+        } else {
+            0
+        };
         Ok(ApplyScratch {
-            y: ensure(
-                ctx,
-                &mut s.y,
-                (self.y_len.max(1) as u64) * COMPLEX,
-                Memory::Device,
-            )?
-            .device_address(),
-            z: ensure(
-                ctx,
-                &mut s.z,
-                (self.z_len.max(1) as u64) * COMPLEX,
-                Memory::Device,
-            )?
-            .device_address(),
-            parts: 0,
+            y,
+            z,
+            z_buf,
+            parts,
             max_splits: 1,
+            tables_base,
+            preamble,
         })
     }
 
     fn record_apply(&self, cmd: vk::CommandBuffer, x: u64, out: u64, s: ApplyScratch) {
         let ctx = &self.sweep.ctx;
+        let parts = (s.parts != 0).then_some(s.parts);
+        // Zero Z in parallel with `first` when empty segments were omitted.
+        if self.z_needs_zero && self.z_len > 0 {
+            // SAFETY: recording; `s.z_buf` holds `self.z_len * COMPLEX` bytes.
+            unsafe {
+                ctx.device
+                    .cmd_fill_buffer(cmd, s.z_buf, 0, (self.z_len as u64) * COMPLEX, 0)
+            };
+        }
         // Y_s = L_s Θ_s.
-        record_products(ctx, cmd, self.base, self.first, (self.left, x, s.y), 0);
+        record_products(
+            ctx,
+            cmd,
+            s.tables_base,
+            self.first,
+            (self.left, x, s.y),
+            0,
+            parts,
+        );
         compute_barrier(ctx, cmd);
         // Z: the MPO step.
-        record_mix(ctx, cmd, self.base, self.mixing, s.y, s.z);
+        record_mix(ctx, cmd, s.tables_base, self.mixing, s.y, s.z);
         compute_barrier(ctx, cmd);
         // out_(s, P) = Z_(s, P) R_t.
-        record_products(ctx, cmd, self.base, self.last, (s.z, self.right, out), 0);
+        record_products(
+            ctx,
+            cmd,
+            s.tables_base,
+            self.last,
+            (s.z, self.right, out),
+            0,
+            parts,
+        );
     }
 
     fn errors(&self) -> &Mutex<Option<Error>> {
@@ -903,9 +1233,18 @@ impl DeviceOp for GpuBlockOp<'_> {
     }
 }
 
-impl LinearOperator<C64> for GpuBlockOp<'_> {
+impl LinearOperator<C64> for GpuBlockOpInner<'_> {
     fn apply(&self, x: &[C64], out: &mut [C64]) {
         super::apply_on_device(self, x, out);
+    }
+}
+
+impl LinearOperator<C64> for GpuBlockOp<'_> {
+    fn apply(&self, x: &[C64], out: &mut [C64]) {
+        match &self.0 {
+            BlockOpBackend::Gpu(op) => op.apply(x, out),
+            BlockOpBackend::Cpu(op) => op.op().apply(x, out),
+        }
     }
 }
 
@@ -1091,5 +1430,115 @@ mod tests {
             want.energy,
             got.energy
         );
+    }
+
+    #[test]
+    fn bgemm_split_k_and_mixed_tiles_match_cpu() {
+        let Some(ctx) = gpu() else { return };
+        use super::{
+            COMPLEX, Memory, Product, Tables, bytes_of, compute_barrier, copy, ensure,
+            read_complex, record_products, upload,
+        };
+        // Two products in one grouped dispatch: one small (8×8 tiles) and one
+        // large (16×16 tiles), with long k so split-K activates (splits > 1).
+        let (m0, n0, k0) = (13usize, 11usize, 197usize);
+        let (m1, n1, k1) = (67usize, 65usize, 193usize);
+        let mut seed = 42u64;
+        let mut rand_vec = |len: usize| -> Vec<C64> {
+            (0..len)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let r = (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                    let i = (seed >> 20) as f64 / (1u64 << 44) as f64 - 0.5;
+                    C64::new(r, i)
+                })
+                .collect()
+        };
+        let a_data = rand_vec(m0 * k0 + m1 * k1);
+        let b_data = rand_vec(k0 * n0 + k1 * n1);
+        let out_len = m0 * n0 + m1 * n1;
+        let products = [
+            Product {
+                a: 0,
+                b: 0,
+                c: 0,
+                m: m0,
+                n: n0,
+                k: k0,
+                a_row: k0,
+                a_col: 1,
+                b_row: n0,
+                b_col: 1,
+                c_row: n0,
+            },
+            Product {
+                a: m0 * k0,
+                b: k0 * n0,
+                c: m0 * n0,
+                m: m1,
+                n: n1,
+                k: k1,
+                a_row: k1,
+                a_col: 1,
+                b_row: n1,
+                b_col: 1,
+                c_row: n1,
+            },
+        ];
+        let mut tables = Tables::default();
+        let grouped = tables.products(&products, Some(out_len));
+        assert!(grouped.splits > 1, "expected split-K to activate");
+        assert!(grouped.parts[0].1 > 0 && grouped.parts[1].1 > 0, "expected both 8×8 and 16×16 tiles");
+
+        let a_buf = upload(&ctx, bytes_of(&a_data)).unwrap();
+        let b_buf = upload(&ctx, bytes_of(&b_data)).unwrap();
+        let t_buf = upload(&ctx, &tables.0).unwrap();
+        let mut c_slot = None;
+        let mut parts_slot = None;
+        let mut down_slot = None;
+        let c_bytes = out_len as u64 * COMPLEX;
+        let c_buf = ensure(&ctx, &mut c_slot, c_bytes, Memory::Device).unwrap();
+        let (c_handle, c_addr) = (c_buf.buffer, c_buf.device_address());
+        let parts_addr = ensure(
+            &ctx,
+            &mut parts_slot,
+            (grouped.splits * out_len) as u64 * COMPLEX,
+            Memory::Device,
+        )
+        .unwrap()
+        .device_address();
+        let down_buf = ensure(&ctx, &mut down_slot, c_bytes, Memory::Download).unwrap();
+        let down_handle = down_buf.buffer;
+        ctx.submit(|cmd| {
+            record_products(
+                &ctx,
+                cmd,
+                t_buf.device_address(),
+                grouped,
+                (a_buf.device_address(), b_buf.device_address(), c_addr),
+                0,
+                Some(parts_addr),
+            );
+            compute_barrier(&ctx, cmd);
+            copy(&ctx, cmd, c_handle, down_handle, c_bytes);
+        })
+        .unwrap();
+        let got = read_complex(down_buf.mapped(c_bytes as usize).unwrap(), out_len);
+        let mut want = vec![C64::new(0.0, 0.0); out_len];
+        for p in &products {
+            for r in 0..p.m {
+                for c in 0..p.n {
+                    let mut acc = C64::new(0.0, 0.0);
+                    for kk in 0..p.k {
+                        acc += a_data[p.a + r * p.a_row + kk] * b_data[p.b + kk * p.b_row + c];
+                    }
+                    want[p.c + r * p.c_row + c] = acc;
+                }
+            }
+        }
+        let diff = max_diff(&got, &want);
+        assert!(diff < 1e-11, "split-K mixed bgemm diff: {diff}");
     }
 }

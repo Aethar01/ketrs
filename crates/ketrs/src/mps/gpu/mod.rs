@@ -59,7 +59,69 @@ pub(in crate::mps) const MIN_SPLIT_K: u32 = 64;
 /// Workgroups of a grid-stride kernel.
 const MAX_GROUPS: u32 = 65_535;
 
-fn usage() -> vk::BufferUsageFlags {
+/// Maximum recycled environment buffers kept per sweep.
+const MAX_POOL_BUFFERS: usize = 32;
+
+/// Maximum total VRAM bytes kept in a sweep's environment buffer pool.
+const MAX_POOL_BYTES: u64 = 512 << 20;
+
+/// Free-list pool of recycled device environment buffers so sweeps reuse
+/// Vulkan allocations instead of calling `vkAllocateMemory`/`vkFreeMemory`.
+#[derive(Default)]
+pub(super) struct BufferPool {
+    free: Vec<Buffer>,
+    total_bytes: u64,
+}
+
+impl BufferPool {
+    /// Return a released buffer to the pool, evicting oldest entries if over cap.
+    pub(super) fn put(&mut self, buf: Buffer) {
+        if buf.size == 0 || buf.size > MAX_POOL_BYTES {
+            return;
+        }
+        self.total_bytes += buf.size;
+        self.free.push(buf);
+        while self.free.len() > MAX_POOL_BUFFERS || self.total_bytes > MAX_POOL_BYTES {
+            let evicted = self.free.remove(0);
+            self.total_bytes -= evicted.size;
+        }
+    }
+
+    /// Reuse `old` if it fits, else the smallest pooled buffer with
+    /// `size >= bytes` (avoiding locking a huge buffer for a tiny bond),
+    /// else allocate a new device buffer.
+    pub(super) fn take(
+        &mut self,
+        ctx: &Arc<GpuContext>,
+        old: Option<Buffer>,
+        bytes: u64,
+    ) -> Result<Buffer, Error> {
+        let bytes = bytes.max(COMPLEX);
+        if let Some(b) = old {
+            if b.size >= bytes {
+                return Ok(b);
+            }
+            self.put(b);
+        }
+        let max_acceptable = bytes.saturating_mul(4).max(64 * 1024);
+        let best = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.size >= bytes && b.size <= max_acceptable)
+            .min_by_key(|(_, b)| b.size)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best {
+            let buf = self.free.swap_remove(idx);
+            self.total_bytes -= buf.size;
+            return Ok(buf);
+        }
+        let alloc_bytes = (bytes + bytes / 8).max(4096);
+        Buffer::new(ctx, alloc_bytes, usage(), Memory::Device)
+    }
+}
+
+pub(in crate::mps) fn usage() -> vk::BufferUsageFlags {
     vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
         | vk::BufferUsageFlags::TRANSFER_SRC
@@ -73,14 +135,14 @@ pub(in crate::mps) fn bytes_of(values: &[C64]) -> &[u8] {
 
 /// Little-endian push constants.
 #[derive(Default)]
-struct PushBytes(Vec<u8>);
+pub(in crate::mps) struct PushBytes(pub(in crate::mps) Vec<u8>);
 
 impl PushBytes {
-    fn addr(mut self, a: u64) -> Self {
+    pub(in crate::mps) fn addr(mut self, a: u64) -> Self {
         self.0.extend_from_slice(&a.to_le_bytes());
         self
     }
-    fn u32s(mut self, values: &[usize]) -> Self {
+    pub(in crate::mps) fn u32s(mut self, values: &[usize]) -> Self {
         for &v in values {
             let v = u32::try_from(v).expect("MPS dimensions fit in 32 bits");
             self.0.extend_from_slice(&v.to_le_bytes());
@@ -158,14 +220,14 @@ impl DeviceEnv {
 /// Device scratch, grown as needed: for one contraction, and for the
 /// Lanczos recurrence of [`GpuOperator::evolve`].
 #[derive(Default)]
-pub(super) struct Scratch {
-    x: Option<Buffer>,
-    y: Option<Buffer>,
-    z: Option<Buffer>,
-    parts: Option<Buffer>,
-    out: Option<Buffer>,
-    up: Option<Buffer>,
-    down: Option<Buffer>,
+pub(in crate::mps) struct Scratch {
+    pub(in crate::mps) x: Option<Buffer>,
+    pub(in crate::mps) y: Option<Buffer>,
+    pub(in crate::mps) z: Option<Buffer>,
+    pub(in crate::mps) parts: Option<Buffer>,
+    pub(in crate::mps) out: Option<Buffer>,
+    pub(in crate::mps) up: Option<Buffer>,
+    pub(in crate::mps) down: Option<Buffer>,
     /// The Lanczos basis `v_0, v_1, …`.
     basis: Option<Buffer>,
     /// Per-workgroup partial dot products.
@@ -209,6 +271,7 @@ pub(super) struct GpuSweep {
     by_left: Vec<Table>,
     /// Per bond `i` (sites `i`, `i + 1`): the two-site table.
     pairs: Vec<Table>,
+    pool: BufferPool,
     scratch: Mutex<Scratch>,
     /// The first error raised inside an operator application, which can't
     /// return one.
@@ -281,6 +344,7 @@ impl GpuSweep {
             by_right,
             by_left,
             pairs,
+            pool: BufferPool::default(),
             scratch: Mutex::default(),
             error: Mutex::new(None),
         };
@@ -306,17 +370,21 @@ impl GpuSweep {
         }
     }
 
-    /// Free `left[i]` unless it is the boundary.
+    /// Recycle `left[i]` into the pool unless it is the boundary.
     pub(super) fn release_left(&mut self, i: usize) {
-        if i > 0 {
-            self.left[i] = None;
+        if i > 0
+            && let Some(env) = self.left[i].take()
+        {
+            self.pool.put(env.buffer);
         }
     }
 
-    /// Free `right[i]` unless it is the boundary.
+    /// Recycle `right[i]` into the pool unless it is the boundary.
     pub(super) fn release_right(&mut self, i: usize) {
-        if i + 1 < self.right.len() {
-            self.right[i] = None;
+        if i + 1 < self.right.len()
+            && let Some(env) = self.right[i].take()
+        {
+            self.pool.put(env.buffer);
         }
     }
 
@@ -335,8 +403,10 @@ impl GpuSweep {
         let env = self.left_env(i);
         let (dl, dr) = (mpo.sites[i].left, mpo.sites[i].right);
         assert_eq!((env.blocks, env.dim), (dl, l));
-        let target = self.left[i + 1].take();
-        let target = reuse(&self.ctx, target, dr * r * r)?;
+        let target = self.left[i + 1].take().map(|e| e.buffer);
+        let target = self
+            .pool
+            .take(&self.ctx, target, (dr * r * r) as u64 * COMPLEX)?;
         let ctx = self.ctx.clone();
         let mut guard = self.scratch.lock().expect("GPU scratch lock");
         let s = &mut *guard;
@@ -442,8 +512,10 @@ impl GpuSweep {
         let (dl, dr) = (w.left, w.right);
         let env = self.right_env(i + 1);
         assert_eq!((env.blocks, env.dim), (dr, r));
-        let target = self.right[i].take();
-        let target = reuse(&self.ctx, target, dl * l * l)?;
+        let target = self.right[i].take().map(|e| e.buffer);
+        let target = self
+            .pool
+            .take(&self.ctx, target, (dl * l * l) as u64 * COMPLEX)?;
         let ctx = self.ctx.clone();
         let mut guard = self.scratch.lock().expect("GPU scratch lock");
         let s = &mut *guard;
@@ -623,15 +695,6 @@ pub(in crate::mps) fn read_complex(bytes: &[u8], len: usize) -> Vec<C64> {
         .collect()
 }
 
-/// `old` if it holds `len` complex numbers, else a new device buffer.
-fn reuse(ctx: &Arc<GpuContext>, old: Option<DeviceEnv>, len: usize) -> Result<Buffer, Error> {
-    let bytes = len as u64 * COMPLEX;
-    match old {
-        Some(env) if env.buffer.size >= bytes => Ok(env.buffer),
-        _ => Buffer::new(ctx, bytes, usage(), Memory::Device),
-    }
-}
-
 /// A device buffer holding `bytes`.
 pub(in crate::mps) fn upload(ctx: &Arc<GpuContext>, bytes: &[u8]) -> Result<Buffer, Error> {
     let size = bytes.len() as u64;
@@ -746,7 +809,7 @@ pub(in crate::mps) fn mix(ctx: &GpuContext, cmd: vk::CommandBuffer, m: Mix) {
 
 /// An operator the GPU recurrences ([`evolve`], [`lowest_within`]) can
 /// apply: it records `out = H x` into a command buffer.
-pub(super) trait DeviceOp: LinearOperator<C64> + Sync {
+pub(in crate::mps) trait DeviceOp: LinearOperator<C64> + Sync {
     fn ctx(&self) -> &Arc<GpuContext>;
     /// The scratch the recurrence's vectors live in.
     fn scratch(&self) -> &Mutex<Scratch>;
@@ -765,9 +828,12 @@ pub(super) trait DeviceOp: LinearOperator<C64> + Sync {
 /// `out = H x` for vectors on the CPU, through the device. An error is kept
 /// for the caller (see [`DeviceOp::errors`]) and leaves zeros, which end a
 /// Krylov iteration.
-fn apply_on_device<O: DeviceOp>(op: &O, x: &[C64], out: &mut [C64]) {
+pub(in crate::mps) fn apply_on_device<O: DeviceOp>(op: &O, x: &[C64], out: &mut [C64]) {
     let mut run = || -> Result<(), Error> {
         let len = op.len();
+        if len == 0 {
+            return Ok(());
+        }
         let bytes = len as u64 * COMPLEX;
         let ctx = op.ctx();
         let mut guard = op.scratch().lock().expect("GPU scratch lock");
@@ -781,6 +847,9 @@ fn apply_on_device<O: DeviceOp>(op: &O, x: &[C64], out: &mut [C64]) {
         let buffer = |b: &Option<Buffer>| b.as_ref().expect("allocated").buffer;
         let (up, xb, outb, down) = (buffer(&s.up), buffer(&s.x), buffer(&s.out), buffer(&s.down));
         ctx.submit(|cmd| {
+            if let Some((src, dst, tbytes)) = scratch.preamble {
+                copy(ctx, cmd, src, dst, tbytes);
+            }
             copy(ctx, cmd, up, xb, bytes);
             compute_barrier(ctx, cmd);
             op.record_apply(cmd, xa, outa, scratch);
@@ -811,11 +880,16 @@ pub(super) struct GpuOperator<'a> {
 
 /// Device scratch for one application of an operator.
 #[derive(Clone, Copy)]
-pub(super) struct ApplyScratch {
-    y: u64,
-    z: u64,
-    parts: u64,
-    max_splits: usize,
+pub(in crate::mps) struct ApplyScratch {
+    pub(in crate::mps) y: u64,
+    pub(in crate::mps) z: u64,
+    pub(in crate::mps) z_buf: vk::Buffer,
+    pub(in crate::mps) parts: u64,
+    pub(in crate::mps) max_splits: usize,
+    /// Device base address for operator tables (used by block-sparse ops).
+    pub(in crate::mps) tables_base: u64,
+    /// Optional staged copy `(src, dst, bytes)` fused into the first submission.
+    pub(in crate::mps) preamble: Option<(vk::Buffer, vk::Buffer, u64)>,
 }
 
 /// Indices into the Lanczos scalars buffer.
@@ -854,7 +928,7 @@ impl Vectors {
         cmd: vk::CommandBuffer,
         (a, b, c): (u64, u64, u64),
         mode: usize,
-        (slot0, slot1): (usize, usize),
+        (slot0, slot1, slot2): (usize, usize, usize),
         (m, stride, op): (usize, usize, usize),
         workgroups: u32,
     ) {
@@ -863,12 +937,23 @@ impl Vectors {
             .addr(b)
             .addr(c)
             .addr(self.scalars)
-            .u32s(&[self.n, mode, slot0, slot1, self.groups, m, stride, op]);
+            .addr(self.partials)
+            .u32s(&[
+                self.n,
+                mode,
+                slot0,
+                slot1,
+                self.groups,
+                m,
+                stride,
+                op,
+                slot2,
+            ]);
         ctx.mps_dispatch(cmd, MpsKernel::Krylov, &push.0, [workgroups, 1, 1]);
     }
 
     /// `s[slot] = re⟨a, b⟩`, or `‖a‖` with `sqrt` (and `a = b`), followed
-    /// by a barrier.
+    /// by a barrier. When `groups == 1`, mode 0 writes the scalar directly.
     fn dot(
         &self,
         ctx: &GpuContext,
@@ -878,24 +963,34 @@ impl Vectors {
         slot: usize,
         sqrt: bool,
     ) {
-        let p = self.partials;
         self.dispatch(
             ctx,
             cmd,
-            (a, b, p),
+            (a, b, 0),
             0,
-            (0, 0),
-            (0, 0, 0),
+            (slot, 0, 0),
+            (0, 0, sqrt as usize),
             self.groups as u32,
         );
         compute_barrier(ctx, cmd);
-        self.dispatch(ctx, cmd, (p, p, p), 1, (slot, 0), (0, 0, sqrt as usize), 1);
-        compute_barrier(ctx, cmd);
+        if self.groups > 1 {
+            self.dispatch(
+                ctx,
+                cmd,
+                (0, 0, 0),
+                1,
+                (slot, 0, 0),
+                (0, 0, sqrt as usize),
+                1,
+            );
+            compute_barrier(ctx, cmd);
+        }
     }
 
-    /// `c −= s[x] a + s[y] b`.
+    /// Fused `c −= s[x] a + s[y] b` and `s[norm_slot] = ‖c‖`, followed by a
+    /// barrier.
     #[allow(clippy::too_many_arguments)]
-    fn update(
+    fn update_and_norm(
         &self,
         ctx: &GpuContext,
         cmd: vk::CommandBuffer,
@@ -904,13 +999,35 @@ impl Vectors {
         b: u64,
         x: usize,
         y: usize,
+        norm_slot: usize,
     ) {
-        self.dispatch(ctx, cmd, (a, b, c), 2, (x, y), (0, 0, 0), groups(self.n));
+        self.dispatch(
+            ctx,
+            cmd,
+            (a, b, c),
+            2,
+            (x, y, norm_slot),
+            (0, 0, 0),
+            self.groups as u32,
+        );
+        compute_barrier(ctx, cmd);
+        if self.groups > 1 {
+            self.dispatch(ctx, cmd, (0, 0, 0), 1, (norm_slot, 0, 0), (0, 0, 1), 1);
+            compute_barrier(ctx, cmd);
+        }
     }
 
     /// `c = a / s[slot]`, or zero when `s[slot]` is zero.
     fn scale(&self, ctx: &GpuContext, cmd: vk::CommandBuffer, a: u64, c: u64, slot: usize) {
-        self.dispatch(ctx, cmd, (a, a, c), 3, (slot, 0), (0, 0, 0), groups(self.n));
+        self.dispatch(
+            ctx,
+            cmd,
+            (a, a, c),
+            3,
+            (slot, 0, 0),
+            (0, 0, 0),
+            groups(self.n),
+        );
     }
 
     /// `c = Σ_{k < m} coeffs[k] v_k` for vectors `v_k` stored back to back
@@ -929,7 +1046,7 @@ impl Vectors {
             cmd,
             (basis, coeffs, c),
             4,
-            (0, 0),
+            (0, 0, 0),
             (m, self.n, 0),
             groups(self.n),
         );
@@ -950,12 +1067,18 @@ impl GpuOperator<'_> {
             .min((TARGET_GROUPS as usize).div_ceil(tiles))
             .max(1);
         let y = (dl * l * phys * r) as u64 * COMPLEX;
+        let y_addr = ensure(ctx, &mut s.y, y, Memory::Device)?.device_address();
+        let z_buffer = ensure(ctx, &mut s.z, bytes * dr as u64, Memory::Device)?;
+        let (z_addr, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
         Ok(ApplyScratch {
-            y: ensure(ctx, &mut s.y, y, Memory::Device)?.device_address(),
-            z: ensure(ctx, &mut s.z, bytes * dr as u64, Memory::Device)?.device_address(),
+            y: y_addr,
+            z: z_addr,
+            z_buf,
             parts: ensure(ctx, &mut s.parts, bytes * max_splits as u64, Memory::Device)?
                 .device_address(),
             max_splits,
+            tables_base: 0,
+            preamble: None,
         })
     }
 
@@ -1082,7 +1205,7 @@ fn recurrence<'s, O: DeviceOp>(
     let w = ensure(ctx, &mut s.out, bytes, Memory::Device)?.device_address();
     let basis =
         ensure(ctx, &mut s.basis, bytes * capacity as u64, Memory::Device)?.device_address();
-    let partials = ensure(ctx, &mut s.partials, 256 * COMPLEX, Memory::Device)?.device_address();
+    let partials = ensure(ctx, &mut s.partials, 256 * 8, Memory::Device)?.device_address();
     let scalars = ensure(ctx, &mut s.scalars, SCALAR_BYTES, Memory::Device)?;
     let (scalars, scalars_buffer) = (scalars.device_address(), scalars.buffer);
     ensure(ctx, &mut s.scalars_down, SCALAR_BYTES, Memory::Download)?;
@@ -1124,19 +1247,34 @@ fn recurrence<'s, O: DeviceOp>(
 /// and only its scalars α and β come back. The step size and the small
 /// exponential `exp(-iTΔt)` are worked out on the CPU, and the new state
 /// is combined from the basis on the GPU.
-pub(super) fn evolve<O: DeviceOp>(op: &O, amps: &mut [C64], time: f64) -> Result<(), Error> {
+pub(in crate::mps) fn evolve<O: DeviceOp>(
+    op: &O,
+    amps: &mut [C64],
+    time: f64,
+) -> Result<(), Error> {
     let len = op.len();
     assert_eq!(amps.len(), len);
+    if time == 0.0 || len == 0 {
+        return Ok(());
+    }
+    let mut beta0 = amps.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+    if beta0 == 0.0 {
+        return Ok(());
+    }
+    let inv0 = 1.0 / beta0;
+    let v0: Vec<C64> = amps.iter().map(|&v| v * inv0).collect();
+
     let mut guard = op.scratch().lock().expect("GPU scratch lock");
     let s = &mut *guard;
     let rec = recurrence(op, s, KRYLOV_MAX + 1, KRYLOV_CHECK)?;
-    let mut beta0 = rec.start(s, amps, true)?;
 
     let tolerance = STEP_TOLERANCE.max(10.0 * f64::EPSILON);
     let mut remaining = time;
+    let mut first_substep = true;
     while remaining != 0.0 {
         if beta0 == 0.0 {
-            break;
+            amps.fill(C64::new(0.0, 0.0));
+            return Ok(());
         }
         // As `krylov_evolve`: grow the basis until it covers the
         // remaining time, checking every `KRYLOV_CHECK` vectors.
@@ -1147,7 +1285,12 @@ pub(super) fn evolve<O: DeviceOp>(op: &O, amps: &mut [C64], time: f64) -> Result
         let mut k = 0;
         'basis: while k < steps {
             let end = (k + rec.batch).min(steps);
-            for (alpha, beta) in rec.steps(s, k..end)? {
+            let batch_scalars = if first_substep && k == 0 {
+                rec.start_and_steps(s, &v0, 0..end)?
+            } else {
+                rec.steps(s, k..end)?
+            };
+            for (alpha, beta) in batch_scalars {
                 alphas.push(alpha);
                 betas.push(beta);
                 let m = alphas.len();
@@ -1176,12 +1319,16 @@ pub(super) fn evolve<O: DeviceOp>(op: &O, amps: &mut [C64], time: f64) -> Result
             )?,
         };
 
-        // ψ ← ‖ψ‖ Σₖ yₖ vₖ, then the next step's ‖ψ‖ and v_0.
+        // ψ ← ‖ψ‖ Σₖ yₖ vₖ; skip normalisation and fuse download on the last substep.
         let c: Vec<C64> = y.iter().map(|&yk| yk * beta0).collect();
+        if dt == remaining {
+            return rec.combine_and_download(s, &c, amps);
+        }
         beta0 = rec.combine(s, &c)?;
-        remaining = if dt == remaining { 0.0 } else { remaining - dt };
+        remaining -= dt;
+        first_substep = false;
     }
-    rec.download(s, rec.psi, amps)
+    Ok(())
 }
 
 /// The lowest Ritz pair of `H` (see [`Ritz`]), by the same Lanczos
@@ -1190,7 +1337,7 @@ pub(super) fn evolve<O: DeviceOp>(op: &O, amps: &mut [C64], time: f64) -> Result
 /// is kept there rather than replayed, so this takes half the products; if
 /// it would outgrow `budget` before converging, the solve is redone with
 /// the CPU's recurrence (still applying `H` on the GPU).
-pub(super) fn lowest_within<O: DeviceOp>(
+pub(in crate::mps) fn lowest_within<O: DeviceOp>(
     op: &O,
     v0: &[C64],
     options: &EigenOptions,
@@ -1198,25 +1345,37 @@ pub(super) fn lowest_within<O: DeviceOp>(
 ) -> Result<Ritz<C64>, Error> {
     let len = op.len();
     assert_eq!(v0.len(), len);
+    if len == 0 {
+        return Err(Error::InvalidArgument("empty operator".into()));
+    }
     let fits = (budget / (len as u64 * COMPLEX)) as usize;
     let capacity = (options.max_iterations + 1).min(fits);
     if capacity < 2 {
         return lanczos_lowest_from(op, v0, &[], options);
     }
+    let limit = options.max_iterations.min(capacity - 1);
+    if limit == 0 {
+        return Err(Error::InvalidArgument(
+            "Lanczos needs at least one iteration".into(),
+        ));
+    }
     let mut guard = op.scratch().lock().expect("GPU scratch lock");
     let s = &mut *guard;
     let rec = recurrence(op, s, capacity, LANCZOS_BATCH)?;
-    rec.start(s, v0, false)?;
 
     // As `lanczos_lowest_from`: grow the tridiagonal matrix until its
     // lowest Ritz pair converges, else keep the best one.
     let mut tracker = RitzTracker::new(options.tolerance);
     let mut ritz = None;
-    let limit = options.max_iterations.min(capacity - 1);
     let mut k = 0;
     'steps: while k < limit {
         let end = (k + rec.batch).min(limit);
-        for (alpha, beta) in rec.steps(s, k..end)? {
+        let batch_scalars = if k == 0 {
+            rec.start_and_steps(s, v0, 0..end)?
+        } else {
+            rec.steps(s, k..end)?
+        };
+        for (alpha, beta) in batch_scalars {
             ritz = tracker.step(alpha, beta);
             if ritz.is_some() {
                 break 'steps;
@@ -1232,11 +1391,17 @@ pub(super) fn lowest_within<O: DeviceOp>(
     let (value, v) = ritz
         .or_else(|| tracker.best())
         .ok_or_else(|| Error::InvalidArgument("Lanczos needs at least one iteration".into()))?;
-    // x = Σₖ vₖ eₖ, normalised (into v_0).
+    // x = Σₖ vₖ eₖ, combined + downloaded in one submission and normalised on CPU.
     let c: Vec<C64> = v.iter().map(|&x| C64::new(x, 0.0)).collect();
-    rec.combine(s, &c)?;
     let mut vector = vec![C64::new(0.0, 0.0); len];
-    rec.download(s, rec.v(0), &mut vector)?;
+    rec.combine_and_download(s, &c, &mut vector)?;
+    let nrm = vector.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt();
+    if nrm > 0.0 {
+        let inv = 1.0 / nrm;
+        for x in &mut vector {
+            *x *= inv;
+        }
+    }
     Ok(Ritz {
         value,
         vector,
@@ -1245,7 +1410,7 @@ pub(super) fn lowest_within<O: DeviceOp>(
 }
 
 /// Bytes of Lanczos basis [`GpuOperator::lowest`] keeps in GPU memory.
-const LANCZOS_BYTES: u64 = 1 << 30;
+pub(in crate::mps) const LANCZOS_BYTES: u64 = 1 << 30;
 
 /// Steps per submission in [`GpuOperator::lowest`], which checks for
 /// convergence after every step: a batch runs at most this many steps past
@@ -1311,34 +1476,67 @@ impl<O: DeviceOp> Recurrence<'_, O> {
             .collect())
     }
 
-    /// Upload `x` as ψ and set `v_0`: `ψ / ‖ψ‖` when `normalise`, else `x`
-    /// itself (a unit vector). Returns ‖ψ‖ (zero without `normalise`).
-    fn start(&self, s: &mut Scratch, x: &[C64], normalise: bool) -> Result<f64, Error> {
+    fn record_steps(&self, cmd: vk::CommandBuffer, steps: Range<usize>) {
+        let ctx = self.ctx();
+        let (vectors, w) = (self.vectors, self.w);
+        for j in steps {
+            self.op.record_apply(cmd, self.v(j), w, self.apply);
+            compute_barrier(ctx, cmd);
+            let previous = if j == 0 {
+                Slots::ZERO
+            } else {
+                Slots::beta(j - 1)
+            };
+            let v_prev = self.v(j.saturating_sub(1));
+            vectors.dot(ctx, cmd, self.v(j), w, Slots::alpha(j), false);
+            vectors.update_and_norm(
+                ctx,
+                cmd,
+                w,
+                self.v(j),
+                v_prev,
+                Slots::alpha(j),
+                previous,
+                Slots::beta(j),
+            );
+            vectors.scale(ctx, cmd, w, self.v(j + 1), Slots::beta(j));
+            compute_barrier(ctx, cmd);
+        }
+    }
+
+    /// Fuse any deferred operator table upload, initial unit vector `v0`
+    /// upload, scalar zeroing, and the first batch of Lanczos steps into one
+    /// submission.
+    fn start_and_steps(
+        &self,
+        s: &mut Scratch,
+        v0: &[C64],
+        steps: Range<usize>,
+    ) -> Result<Vec<(f64, f64)>, Error> {
         let ctx = self.ctx();
         let bytes = self.bytes();
-        s.up.as_mut().expect("allocated").write(bytes_of(x));
+        s.up.as_mut().expect("allocated").write(bytes_of(v0));
         let up = s.up.as_ref().expect("allocated").buffer;
-        let psi = s.x.as_ref().expect("allocated").buffer;
         let basis = s.basis.as_ref().expect("allocated").buffer;
+        let down = s.scalars_down.as_ref().expect("allocated").buffer;
         ctx.submit(|cmd| {
+            if let Some((src, dst, tbytes)) = self.apply.preamble {
+                copy(ctx, cmd, src, dst, tbytes);
+            }
             // SAFETY: recording; the buffer holds `SCALAR_BYTES`.
             unsafe {
                 ctx.device
                     .cmd_fill_buffer(cmd, self.scalars, 0, SCALAR_BYTES, 0)
             };
-            if normalise {
-                copy(ctx, cmd, up, psi, bytes);
-                compute_barrier(ctx, cmd);
-                self.record_normalise(cmd, s);
-            } else {
-                copy(ctx, cmd, up, basis, bytes);
-            }
+            copy(ctx, cmd, up, basis, bytes);
+            compute_barrier(ctx, cmd);
+            self.record_steps(cmd, steps.clone());
+            copy(ctx, cmd, self.scalars, down, SCALAR_BYTES);
         })?;
-        Ok(if normalise {
-            Self::read_scalars(s)?[Slots::NORM]
-        } else {
-            0.0
-        })
+        let values = Self::read_scalars(s)?;
+        Ok(steps
+            .map(|j| (values[Slots::alpha(j)], values[Slots::beta(j)]))
+            .collect())
     }
 
     /// Steps `j` in `steps` (one submission), each `w = H v_j`,
@@ -1346,25 +1544,9 @@ impl<O: DeviceOp> Recurrence<'_, O> {
     /// `v_{j+1} = w / β_j`. Returns each step's `(α_j, β_j)`.
     fn steps(&self, s: &Scratch, steps: Range<usize>) -> Result<Vec<(f64, f64)>, Error> {
         let ctx = self.ctx();
-        let (vectors, w) = (self.vectors, self.w);
         let down = s.scalars_down.as_ref().expect("allocated").buffer;
         ctx.submit(|cmd| {
-            for j in steps.clone() {
-                self.op.record_apply(cmd, self.v(j), w, self.apply);
-                compute_barrier(ctx, cmd);
-                let previous = if j == 0 {
-                    Slots::ZERO
-                } else {
-                    Slots::beta(j - 1)
-                };
-                let v_prev = self.v(j.saturating_sub(1));
-                vectors.dot(ctx, cmd, self.v(j), w, Slots::alpha(j), false);
-                vectors.update(ctx, cmd, w, self.v(j), v_prev, Slots::alpha(j), previous);
-                compute_barrier(ctx, cmd);
-                vectors.dot(ctx, cmd, w, w, Slots::beta(j), true);
-                vectors.scale(ctx, cmd, w, self.v(j + 1), Slots::beta(j));
-                compute_barrier(ctx, cmd);
-            }
+            self.record_steps(cmd, steps.clone());
             copy(ctx, cmd, self.scalars, down, SCALAR_BYTES);
         })?;
         let values = Self::read_scalars(s)?;
@@ -1387,25 +1569,27 @@ impl<O: DeviceOp> Recurrence<'_, O> {
         Ok(Self::read_scalars(s)?[Slots::NORM])
     }
 
-    /// Copy the vector at device address `from` into `out`.
-    fn download(&self, s: &Scratch, from: u64, out: &mut [C64]) -> Result<(), Error> {
+    /// Fuse `ψ = Σₖ c[k] vₖ` and download into `out` in one submission,
+    /// skipping normalisation.
+    fn combine_and_download(
+        &self,
+        s: &mut Scratch,
+        c: &[C64],
+        out: &mut [C64],
+    ) -> Result<(), Error> {
+        assert!(c.len() <= self.capacity);
+        s.coeffs.as_mut().expect("allocated").write(bytes_of(c));
         let ctx = self.ctx();
         let bytes = self.bytes();
-        let down = s.down.as_ref().expect("allocated");
-        // `from` is ψ or a basis vector: find its buffer and offset.
-        let (src, offset) = if from == self.psi {
-            (s.x.as_ref().expect("allocated").buffer, 0)
-        } else {
-            (
-                s.basis.as_ref().expect("allocated").buffer,
-                from - self.basis,
-            )
-        };
-        let region = [vk::BufferCopy::default().src_offset(offset).size(bytes)];
+        let psi_buf = s.x.as_ref().expect("allocated").buffer;
+        let down_buf = s.down.as_ref().expect("allocated").buffer;
         ctx.submit(|cmd| {
-            // SAFETY: recording; both buffers hold the copied range.
-            unsafe { ctx.device.cmd_copy_buffer(cmd, src, down.buffer, &region) }
+            self.vectors
+                .combine(ctx, cmd, self.basis, self.coeffs, c.len(), self.psi);
+            compute_barrier(ctx, cmd);
+            copy(ctx, cmd, psi_buf, down_buf, bytes);
         })?;
+        let down = s.down.as_ref().expect("allocated");
         out.copy_from_slice(&read_complex(down.mapped(bytes as usize)?, self.len));
         Ok(())
     }

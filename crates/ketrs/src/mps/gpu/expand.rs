@@ -194,11 +194,7 @@ impl GpuChain<'_> {
             return Ok(Mat::zeros(0, cols));
         }
         if !outside.on_gpu {
-            let ctx = self.sweep.ctx.clone();
             let bytes = len as u64 * COMPLEX;
-            ensure(&ctx, &mut self.s.z_down, bytes, Memory::Download)?;
-            let (z, down) = (Self::buffer(&self.s.z), Self::buffer(&self.s.z_down));
-            ctx.submit(|cmd| copy(&ctx, cmd, z, down, bytes))?;
             let raw = self
                 .s
                 .z_down
@@ -286,6 +282,15 @@ impl Chain for GpuChain<'_> {
             Memory::Download,
         )?;
         let outside = self.outside(basis, room, m);
+        let download_z = outside.as_ref().is_some_and(|o| !o.on_gpu);
+        if download_z {
+            ensure(
+                &ctx,
+                &mut self.s.z_down,
+                len as u64 * COMPLEX,
+                Memory::Download,
+            )?;
+        }
         let staged_outside = self.stage_outside(&outside, m)?;
         let env = self.s.env[self.current]
             .as_ref()
@@ -337,6 +342,15 @@ impl Chain for GpuChain<'_> {
             );
             compute_barrier(&ctx, cmd);
             self.record_norm(cmd, z, len, partials);
+            if download_z {
+                copy(
+                    &ctx,
+                    cmd,
+                    Self::buffer(&self.s.z),
+                    Self::buffer(&self.s.z_down),
+                    len as u64 * COMPLEX,
+                );
+            }
             if let Some((others, n)) = staged_outside {
                 // Kᵀ = conj(others) Cᵀ: K column-major.
                 gemm(
@@ -438,6 +452,15 @@ impl Chain for GpuChain<'_> {
             Memory::Download,
         )?;
         let outside = self.outside(basis, room, m);
+        let download_z = outside.as_ref().is_some_and(|o| !o.on_gpu);
+        if download_z {
+            ensure(
+                &ctx,
+                &mut self.s.z_down,
+                len as u64 * COMPLEX,
+                Memory::Download,
+            )?;
+        }
         let staged_outside = self.stage_outside(&outside, m)?;
         let env = self.s.env[self.current]
             .as_ref()
@@ -490,6 +513,15 @@ impl Chain for GpuChain<'_> {
             );
             compute_barrier(&ctx, cmd);
             self.record_norm(cmd, z, len, partials);
+            if download_z {
+                copy(
+                    &ctx,
+                    cmd,
+                    Self::buffer(&self.s.z),
+                    Self::buffer(&self.s.z_down),
+                    len as u64 * COMPLEX,
+                );
+            }
             if let Some((others, n)) = staged_outside {
                 // Kᵀ = conj(others) Cᵀ, with Cᵀ = z.
                 gemm(

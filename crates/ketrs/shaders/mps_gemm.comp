@@ -39,10 +39,15 @@ layout(push_constant) uniform Push {
 };
 
 const uint T = 16;
-// Each staged entry is (re, im, re + im), for the three real products of
-// the 3M method: (a + ib)(c + id) = ac − bd + i[(a + b)(c + d) − ac − bd].
-shared dvec3 as_[T][T + 1];
-shared dvec3 bs[T][T + 1];
+// SoA shared tiles of (re, im, re + im) for the three real products of the 3M
+// method: (a + ib)(c + id) = ac − bd + i[(a + b)(c + d) − ac − bd]. Splitting
+// into separate double arrays avoids 24-byte addressing and LDS bank conflicts.
+shared double as_re[T][T + 1];
+shared double as_im[T][T + 1];
+shared double as_sum[T][T + 1];
+shared double bs_re[T][T + 1];
+shared double bs_im[T][T + 1];
+shared double bs_sum[T][T + 1];
 
 void main() {
     In a = In(a_addr);
@@ -65,17 +70,20 @@ void main() {
         uint ar = gl_WorkGroupID.y * T + ty, ak = k0 + tx;
         dvec2 av = (ar < m && ak < k_end) ? a.v[a_base + ar * a_row + ak * a_col] : dvec2(0.0);
         av.y *= a_sign;
-        as_[ty][tx] = dvec3(av, av.x + av.y);
+        as_re[ty][tx] = av.x;
+        as_im[ty][tx] = av.y;
+        as_sum[ty][tx] = av.x + av.y;
         uint bk = k0 + ty, bc = gl_WorkGroupID.x * T + tx;
         dvec2 bv = (bk < k_end && bc < n) ? b.v[b_base + bk * b_row + bc * b_col] : dvec2(0.0);
         bv.y *= b_sign;
-        bs[ty][tx] = dvec3(bv, bv.x + bv.y);
+        bs_re[ty][tx] = bv.x;
+        bs_im[ty][tx] = bv.y;
+        bs_sum[ty][tx] = bv.x + bv.y;
         barrier();
         for (uint j = 0u; j < T; j++) {
-            dvec3 x = as_[ty][j], y = bs[j][tx];
-            t1 = fma(x.x, y.x, t1);
-            t2 = fma(x.y, y.y, t2);
-            t3 = fma(x.z, y.z, t3);
+            t1 = fma(as_re[ty][j], bs_re[j][tx], t1);
+            t2 = fma(as_im[ty][j], bs_im[j][tx], t2);
+            t3 = fma(as_sum[ty][j], bs_sum[j][tx], t3);
         }
         barrier();
     }
