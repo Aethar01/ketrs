@@ -11,8 +11,11 @@
 //! for memory.
 
 use super::DenseState;
-use super::hamiltonian::{CompiledPauliSum, Imaginary};
-use super::krylov::{LinearOperator, axpy, breakdown, norm, recurrence, scale};
+use super::hamiltonian::{CompiledPauliSum, GroupedPauliSum, Imaginary};
+use super::krylov::{
+    LinearOperator, RecurrenceScratch, axpy, breakdown, combine_basis, norm,
+    recurrence_with_scratch, scale,
+};
 use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::scalar::ComplexScalar;
@@ -21,7 +24,6 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::{Mat, Par};
 use num_complex::Complex64 as C64;
-use rayon::prelude::*;
 use std::ops::ControlFlow;
 
 /// Most Lanczos vectors per basis of [`krylov_evolve`].
@@ -34,7 +36,7 @@ pub(crate) const KRYLOV_CHECK: usize = 8;
 /// precision allows a few times its epsilon instead.
 pub(crate) const STEP_TOLERANCE: f64 = 1e-13;
 /// Keep the Krylov basis when it fits in this many bytes; otherwise replay.
-const BASIS_MEMORY: usize = 2 << 30;
+pub(crate) const BASIS_MEMORY: usize = 2 << 30;
 
 impl<T: ComplexScalar> DenseState<T> {
     /// Evolve by `exp(-iHt)`, to about 1e-13 per step (1e-6 in single
@@ -58,17 +60,18 @@ impl<T: ComplexScalar> DenseState<T> {
         time: f64,
         store: bool,
     ) -> Result<(), Error> {
+        let mut grouped = GroupedPauliSum::<T>::new(hamiltonian, self.n_qubits, Imaginary::Reject)?;
         let mut shift = 0.0;
-        let mut rest = PauliSum::new();
-        for (c, s) in hamiltonian.simplify(0.0).terms() {
-            if s.weight() == 0 {
+        grouped.diagonal.retain(|&(z, c)| {
+            if z == 0 {
                 shift += c;
+                false
             } else {
-                rest.add(*c, s.clone());
+                true
             }
-        }
-        let op = CompiledPauliSum::<T>::new(&rest, self.n_qubits, Imaginary::Reject, true)?;
-        if !rest.terms().is_empty() {
+        });
+        if !grouped.diagonal.is_empty() || !grouped.groups.is_empty() {
+            let op = CompiledPauliSum::<T>::from_grouped(grouped, self.n_qubits, true);
             krylov_evolve(&op, &mut self.amps, time, store)?;
         }
         apply_phase(&mut self.amps, shift * time);
@@ -86,6 +89,18 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
 ) -> Result<(), Error> {
     let tolerance = STEP_TOLERANCE.max(10.0 * T::EPSILON);
     let complex = |c: C64| T::from_complex(c).expect("complex scalar");
+    let dim = amps.len();
+    let mut v0 = vec![T::ZERO; dim];
+    let mut rec_scratch = RecurrenceScratch::new(dim);
+    let mut alphas = Vec::with_capacity(KRYLOV_MAX);
+    let mut betas = Vec::with_capacity(KRYLOV_MAX);
+    let mut basis: Vec<Vec<T>> = if store {
+        Vec::with_capacity(KRYLOV_MAX)
+    } else {
+        Vec::new()
+    };
+    let mut coeffs = Vec::with_capacity(KRYLOV_MAX);
+
     let mut remaining = time;
     while remaining != 0.0 {
         let beta0 = norm(amps);
@@ -93,29 +108,43 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
             break;
         }
         let inv = T::from_real(1.0 / beta0);
-        let mut v0 = amps.to_vec();
+        v0.copy_from_slice(amps);
         scale(&mut v0, inv);
 
-        let (mut alphas, mut betas, mut basis) = (Vec::new(), Vec::new(), Vec::new());
+        alphas.clear();
+        betas.clear();
+        let mut basis_len = 0usize;
         let mut covered = None;
-        recurrence(op, &v0, &[], KRYLOV_MAX, |_, v, alpha, beta| {
-            if store {
-                basis.push(v.to_vec());
-            }
-            alphas.push(alpha);
-            betas.push(beta);
-            let m = alphas.len();
-            // A closed Krylov space is invariant: the step is exact.
-            let closed = beta <= breakdown(&alphas);
-            if closed || m.is_multiple_of(KRYLOV_CHECK) {
-                let residual = if closed { 0.0 } else { beta };
-                covered = krylov_covers(&alphas, &betas[..m - 1], residual, remaining, tolerance);
-                if covered.is_some() {
-                    return ControlFlow::Break(());
+        recurrence_with_scratch(
+            op,
+            &v0,
+            &[],
+            KRYLOV_MAX,
+            &mut rec_scratch,
+            |_, v, alpha, beta| {
+                if store {
+                    if basis_len < basis.len() {
+                        basis[basis_len].copy_from_slice(v);
+                    } else {
+                        basis.push(v.to_vec());
+                    }
+                    basis_len += 1;
                 }
-            }
-            ControlFlow::Continue(())
-        });
+                alphas.push(alpha);
+                betas.push(beta);
+                let m = alphas.len();
+                // A closed Krylov space is invariant: the step is exact.
+                let closed = beta <= breakdown(&alphas);
+                if closed || m.is_multiple_of(KRYLOV_CHECK) {
+                    let residual = if closed { 0.0 } else { beta };
+                    covered = krylov_covers(&alphas, &betas[..m - 1], residual, remaining, tolerance);
+                    if covered.is_some() {
+                        return ControlFlow::Break(());
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        );
         let m = alphas.len();
         let (dt, y) = match covered {
             Some(y) => (remaining, y),
@@ -130,18 +159,15 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
         };
 
         // ψ ← ‖ψ‖ Σₖ yₖ vₖ.
-        scale(amps, T::ZERO);
-        let accumulate = |amps: &mut [T], k: usize, v: &[T]| {
-            let c = complex(y[k] * beta0);
-            axpy(amps, c, v);
-        };
         if store {
-            for (k, v) in basis.iter().enumerate() {
-                accumulate(amps, k, v);
-            }
+            coeffs.clear();
+            coeffs.extend(y.iter().map(|&yk| complex(yk * beta0)));
+            combine_basis(amps, &coeffs, &basis[..m]);
         } else {
-            recurrence(op, &v0, &[], m, |k, v, _, _| {
-                accumulate(amps, k, v);
+            amps.fill(T::ZERO);
+            recurrence_with_scratch(op, &v0, &[], m, &mut rec_scratch, |k, v, _, _| {
+                let c = complex(y[k] * beta0);
+                axpy(amps, c, v);
                 if k + 1 == m {
                     ControlFlow::Break(())
                 } else {
@@ -154,6 +180,79 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
     Ok(())
 }
 
+/// Eigendecomposition `T = U Λ Uᵀ` of a symmetric tridiagonal matrix, storing
+/// only what is needed to evaluate `[exp(-iTt) e₁]_{m-1}` in `O(m)` per `t`.
+struct TridiagEvd {
+    values: Vec<f64>,
+    /// `U[m - 1, j] * U[0, j]` for each eigenmode `j`.
+    last_weights: Vec<f64>,
+}
+
+impl TridiagEvd {
+    fn compute(a: &[f64], b: &[f64]) -> Option<Self> {
+        let m = a.len();
+        let tri = Mat::<f64>::from_fn(m, m, |i, j| match i.abs_diff(j) {
+            0 => a[i],
+            1 => b[i.min(j)],
+            _ => 0.0,
+        });
+        let mut values = Diag::<f64>::zeros(m);
+        let mut vectors = Mat::<f64>::zeros(m, m);
+        let params = Default::default();
+        let req = self_adjoint_evd_scratch::<f64>(m, ComputeEigenvectors::Yes, Par::Seq, params);
+        let mut buffer = MemBuffer::new(req);
+        self_adjoint_evd(
+            tri.as_ref(),
+            values.as_mut(),
+            Some(vectors.as_mut()),
+            Par::Seq,
+            MemStack::new(&mut buffer),
+            params,
+        )
+        .ok()?;
+        let col = values.column_vector();
+        let values = (0..m).map(|j| col[j]).collect();
+        let last_weights = (0..m)
+            .map(|j| vectors[(m - 1, j)] * vectors[(0, j)])
+            .collect();
+        Some(TridiagEvd {
+            values,
+            last_weights,
+        })
+    }
+
+    /// The last component of `exp(-iTt) e₁`: `Σ_j U[m−1, j] e^{−iλ_j t} U[0, j]`.
+    fn last_component(&self, t: f64) -> C64 {
+        self.values
+            .iter()
+            .zip(&self.last_weights)
+            .map(|(&lam, &w)| C64::cis(-lam * t) * w)
+            .sum()
+    }
+}
+
+fn krylov_covers_with_evd(
+    a: &[f64],
+    b: &[f64],
+    evd: Option<&TridiagEvd>,
+    residual: f64,
+    t: f64,
+    tolerance: f64,
+) -> Option<Vec<C64>> {
+    // The Taylor series below is accurate but costs about a millisecond for
+    // a wide spectrum, while most checks fail by orders of magnitude. The
+    // eigendecomposition gives the last component to about 1e-14
+    // absolutely (too coarse to accept with), enough to reject those.
+    if residual != 0.0
+        && let Some(evd) = evd
+        && residual * (evd.last_component(t).norm() - 1e-12) > tolerance
+    {
+        return None;
+    }
+    let y = tridiagonal_exp(a, b, t);
+    (residual * y[a.len() - 1].norm() <= tolerance).then_some(y)
+}
+
 /// `exp(-iTt) e₁` if a Lanczos basis with tridiagonal `T` (diagonal `a`,
 /// off-diagonal `b`) evolves by `t` within `tolerance`. `residual` is the β
 /// coupling the basis to the next vector, zero for a closed space.
@@ -164,49 +263,15 @@ pub(crate) fn krylov_covers(
     t: f64,
     tolerance: f64,
 ) -> Option<Vec<C64>> {
-    // The Taylor series below is accurate but costs about a millisecond for
-    // a wide spectrum, while most checks fail by orders of magnitude. The
-    // eigendecomposition gives the last component to about 1e-14
-    // absolutely (too coarse to accept with), enough to reject those.
-    if residual != 0.0
-        && let Some(last) = last_component(a, b, t)
-        && residual * (last.norm() - 1e-12) > tolerance
-    {
-        return None;
-    }
-    let y = tridiagonal_exp(a, b, t);
-    (residual * y[a.len() - 1].norm() <= tolerance).then_some(y)
+    let evd = (residual != 0.0)
+        .then(|| TridiagEvd::compute(a, b))
+        .flatten();
+    krylov_covers_with_evd(a, b, evd.as_ref(), residual, t, tolerance)
 }
 
-/// The last component of `exp(-iTt) e₁` from the eigendecomposition
-/// `T = U Λ Uᵀ`: `Σ_j U[m−1, j] e^{−iλ_j t} U[0, j]`.
+#[cfg(test)]
 fn last_component(a: &[f64], b: &[f64], t: f64) -> Option<C64> {
-    let m = a.len();
-    let tri = Mat::<f64>::from_fn(m, m, |i, j| match i.abs_diff(j) {
-        0 => a[i],
-        1 => b[i.min(j)],
-        _ => 0.0,
-    });
-    let mut values = Diag::<f64>::zeros(m);
-    let mut vectors = Mat::<f64>::zeros(m, m);
-    let params = Default::default();
-    let req = self_adjoint_evd_scratch::<f64>(m, ComputeEigenvectors::Yes, Par::Seq, params);
-    let mut buffer = MemBuffer::new(req);
-    self_adjoint_evd(
-        tri.as_ref(),
-        values.as_mut(),
-        Some(vectors.as_mut()),
-        Par::Seq,
-        MemStack::new(&mut buffer),
-        params,
-    )
-    .ok()?;
-    let values = values.column_vector();
-    Some(
-        (0..m)
-            .map(|j| C64::cis(-values[j] * t) * (vectors[(m - 1, j)] * vectors[(0, j)]))
-            .sum(),
-    )
+    TridiagEvd::compute(a, b).map(|evd| evd.last_component(t))
 }
 
 /// For a full basis that doesn't cover `remaining` (see [`krylov_covers`]):
@@ -220,6 +285,9 @@ pub(crate) fn krylov_partial_step(
     time: f64,
     tolerance: f64,
 ) -> Result<(f64, Vec<C64>), Error> {
+    let evd = (residual != 0.0)
+        .then(|| TridiagEvd::compute(a, b))
+        .flatten();
     let mut long = remaining;
     let (mut dt, mut y) = loop {
         let dt = long / 2.0;
@@ -228,14 +296,14 @@ pub(crate) fn krylov_partial_step(
                 "Krylov evolution step shrank to zero".into(),
             ));
         }
-        if let Some(y) = krylov_covers(a, b, residual, dt, tolerance) {
+        if let Some(y) = krylov_covers_with_evd(a, b, evd.as_ref(), residual, dt, tolerance) {
             break (dt, y);
         }
         long = dt;
     };
     for _ in 0..3 {
         let mid = 0.5 * (dt + long);
-        match krylov_covers(a, b, residual, mid, tolerance) {
+        match krylov_covers_with_evd(a, b, evd.as_ref(), residual, mid, tolerance) {
             Some(ym) => (dt, y) = (mid, ym),
             None => long = mid,
         }
@@ -247,7 +315,7 @@ pub(crate) fn krylov_partial_step(
 pub(crate) fn apply_phase<T: ComplexScalar>(amps: &mut [T], phi: f64) {
     if phi != 0.0 {
         let phase = T::from_complex(C64::cis(-phi)).expect("complex scalar");
-        amps.par_iter_mut().for_each(|a| *a *= phase);
+        scale(amps, phase);
     }
 }
 

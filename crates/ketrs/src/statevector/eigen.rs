@@ -9,9 +9,10 @@
 //! orthogonal to the states already found.
 
 use super::DenseState;
+use super::evolve::BASIS_MEMORY;
 use super::hamiltonian::{CompiledPauliSum, Imaginary, chunked_sum};
 use super::krylov::{
-    LinearOperator, axpy, breakdown, dot, norm, normalise, orthogonalise, recurrence,
+    LinearOperator, axpy, combine_basis, dot, norm, normalise, orthogonalise, recurrence,
 };
 use crate::error::Error;
 use crate::observable::PauliSum;
@@ -140,6 +141,23 @@ pub(crate) struct Ritz<T> {
     pub(crate) converged: bool,
 }
 
+/// Check every Lanczos step up to this size, then every [`RITZ_CHECK_STRIDE`]
+/// steps (always checking on breakdown or forced final checks). Checking every
+/// early step prevents un-reorthogonalised Lanczos on small/warm-started spaces
+/// (such as DMRG) from overshooting convergence into ghost copies.
+const RITZ_CHECK_INITIAL: usize = 32;
+const RITZ_CHECK_STRIDE: usize = 4;
+
+/// Reusable scratch buffers for partial-pivoted tridiagonal LU factorisation.
+#[derive(Default)]
+struct TridiagScratch {
+    diag: Vec<f64>,
+    upper: Vec<f64>,
+    upper2: Vec<f64>,
+    mult: Vec<f64>,
+    swapped: Vec<bool>,
+}
+
 /// The Lanczos convergence test, one step at a time, keeping the best Ritz
 /// pair seen in case none converges.
 ///
@@ -155,8 +173,11 @@ pub(crate) struct RitzTracker {
     tolerance: f64,
     alphas: Vec<f64>,
     betas: Vec<f64>,
+    max_alpha: f64,
+    checked_len: usize,
     /// `(estimate, value, s)` with the smallest estimate so far.
     best: Option<(f64, f64, Vec<f64>)>,
+    scratch: TridiagScratch,
 }
 
 impl RitzTracker {
@@ -165,22 +186,46 @@ impl RitzTracker {
             tolerance,
             alphas: Vec::new(),
             betas: Vec::new(),
+            max_alpha: 1.0,
+            checked_len: 0,
             best: None,
+            scratch: TridiagScratch::default(),
         }
     }
 
     /// Record a step's `α` and `β`; returns the lowest Ritz value and its
     /// coefficients `s` once converged.
     pub(crate) fn step(&mut self, alpha: f64, beta: f64) -> Option<(f64, Vec<f64>)> {
+        self.step_checked(alpha, beta, false)
+    }
+
+    /// As [`step`](Self::step), forcing a convergence check when `force_check`
+    /// is true (for example on the final allowed iteration or small spaces).
+    pub(crate) fn step_checked(
+        &mut self,
+        alpha: f64,
+        beta: f64,
+        force_check: bool,
+    ) -> Option<(f64, Vec<f64>)> {
         self.alphas.push(alpha);
-        let (value, s) = tridiagonal_lowest(&self.alphas, &self.betas);
-        let estimate = beta * s[s.len() - 1].abs();
-        let floor = breakdown(&self.alphas);
-        if estimate <= self.tolerance.max(floor) || beta <= floor {
-            return Some((value, s));
-        }
-        if self.best.as_ref().is_none_or(|b| estimate < b.0) {
-            self.best = Some((estimate, value, s));
+        self.max_alpha = self.max_alpha.max(alpha.abs());
+        let m = self.alphas.len();
+        let floor = 1e-13 * self.max_alpha;
+        let should_check = force_check
+            || beta <= floor
+            || m <= RITZ_CHECK_INITIAL
+            || m.is_multiple_of(RITZ_CHECK_STRIDE);
+        if should_check {
+            let (value, s) =
+                tridiagonal_lowest_with_scratch(&self.alphas, &self.betas, &mut self.scratch);
+            self.checked_len = m;
+            let estimate = beta * s[m - 1].abs();
+            if estimate <= self.tolerance.max(floor) || beta <= floor {
+                return Some((value, s));
+            }
+            if self.best.as_ref().is_none_or(|b| estimate < b.0) {
+                self.best = Some((estimate, value, s));
+            }
         }
         self.betas.push(beta);
         None
@@ -188,7 +233,19 @@ impl RitzTracker {
 
     /// The pair with the smallest residual estimate, for a solve that
     /// didn't converge.
-    pub(crate) fn best(self) -> Option<(f64, Vec<f64>)> {
+    pub(crate) fn best(mut self) -> Option<(f64, Vec<f64>)> {
+        let m = self.alphas.len();
+        if m > 0 && self.checked_len < m {
+            let (value, s) = tridiagonal_lowest_with_scratch(
+                &self.alphas,
+                &self.betas[..m - 1],
+                &mut self.scratch,
+            );
+            let estimate = self.betas[m - 1] * s[m - 1].abs();
+            if self.best.as_ref().is_none_or(|b| estimate < b.0) {
+                self.best = Some((estimate, value, s));
+            }
+        }
         self.best.map(|(_, value, s)| (value, s))
     }
 }
@@ -204,18 +261,36 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
     options: &EigenOptions,
 ) -> Result<Ritz<T>, Error> {
     let dim = v0.len();
+    let vec_bytes = dim.saturating_mul(std::mem::size_of::<T>());
+    let mut basis: Vec<Vec<T>> = Vec::new();
+    let mut storing = vec_bytes <= BASIS_MEMORY;
 
     // Pass 1: build the tridiagonal matrix until its lowest Ritz pair
-    // converges.
+    // converges, caching basis vectors while they fit within `BASIS_MEMORY`.
     let mut tracker = RitzTracker::new(options.tolerance);
     let mut ritz: Option<(f64, Vec<f64>)> = None;
+    let small_dim = dim <= 256;
     recurrence(
         op,
         v0,
         locked,
         options.max_iterations,
-        |_, _, alpha, beta| {
-            ritz = tracker.step(alpha, beta);
+        |k, v, alpha, beta| {
+            if storing {
+                if (basis.len() + 1).saturating_mul(vec_bytes) <= BASIS_MEMORY {
+                    basis.push(v.to_vec());
+                } else {
+                    storing = false;
+                    basis.clear();
+                    basis.shrink_to_fit();
+                }
+            }
+            let force_check = small_dim || k + 1 == options.max_iterations;
+            ritz = if force_check {
+                tracker.step_checked(alpha, beta, true)
+            } else {
+                tracker.step(alpha, beta)
+            };
             if ritz.is_some() {
                 ControlFlow::Break(())
             } else {
@@ -228,17 +303,23 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
         .or_else(|| tracker.best())
         .ok_or_else(|| Error::InvalidArgument("Lanczos needs at least one iteration".into()))?;
 
-    // Pass 2: replay the recurrence, accumulating x = Σₖ sₖ vₖ.
+    // Assemble x = Σₖ sₖ vₖ directly from the stored basis when available;
+    // otherwise replay the recurrence in Pass 2.
     let mut x = vec![T::ZERO; dim];
-    recurrence(op, v0, locked, s.len(), |k, v, _, _| {
-        let c = T::from_real(s[k]);
-        axpy(&mut x, c, v);
-        if k + 1 == s.len() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
+    if storing && basis.len() >= s.len() {
+        let coeffs: Vec<T> = s.iter().map(|&c| T::from_real(c)).collect();
+        combine_basis(&mut x, &coeffs, &basis[..s.len()]);
+    } else {
+        recurrence(op, v0, locked, s.len(), |k, v, _, _| {
+            let c = T::from_real(s[k]);
+            axpy(&mut x, c, v);
+            if k + 1 == s.len() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+    }
     orthogonalise(&mut x, locked);
     normalise(&mut x);
     Ok(Ritz {
@@ -279,8 +360,21 @@ fn start_vector<T: Scalar>(dim: usize, locked: &[&[T]], seed: u64) -> Result<Vec
 /// The lowest eigenvalue and unit eigenvector of the symmetric tridiagonal
 /// matrix with diagonal `a` and off-diagonal `b`: bisection on the Sturm
 /// sequence, then inverse iteration.
+#[allow(dead_code)]
 pub(crate) fn tridiagonal_lowest(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
+    let mut scratch = TridiagScratch::default();
+    tridiagonal_lowest_with_scratch(a, b, &mut scratch)
+}
+
+fn tridiagonal_lowest_with_scratch(
+    a: &[f64],
+    b: &[f64],
+    scratch: &mut TridiagScratch,
+) -> (f64, Vec<f64>) {
     let m = a.len();
+    if m == 1 {
+        return (a[0], vec![1.0]);
+    }
     let off = |i: usize| if i < b.len() { b[i].abs() } else { 0.0 };
     let radius = |i: usize| off(i) + if i > 0 { off(i - 1) } else { 0.0 };
     let mut lo = (0..m)
@@ -320,13 +414,12 @@ pub(crate) fn tridiagonal_lowest(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
     }
     let lambda = 0.5 * (lo + hi);
 
-    // Inverse iteration: solve (T − λ)y = y_prev with partial-pivoted
-    // tridiagonal Gaussian elimination (preventing pivot blow-up and overflow
-    // in unpivoted Thomas elimination on large/near-degenerate Krylov spaces)
-    // and overflow-safe Euclidean normalisation.
+    // Factor (T − λI) once with row partial pivoting, then run three
+    // in-place inverse-iteration solves reusing `scratch`.
+    factor_tridiag_pivoted(a, b, lambda, tiny, scratch);
     let mut y = vec![1.0 / (m as f64).sqrt(); m];
     for _ in 0..3 {
-        y = solve_tridiag_pivoted(a, b, lambda, &y, tiny);
+        solve_tridiag_factored(scratch, &mut y);
         let max_abs = y.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
         if max_abs == 0.0 || !max_abs.is_finite() {
             return tridiagonal_lowest_evd(a, b);
@@ -347,64 +440,94 @@ pub(crate) fn tridiagonal_lowest(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
     (lambda, y)
 }
 
-/// Solve `(T - lambda I) x = rhs` for symmetric tridiagonal `T(a, b)` using
-/// Gaussian elimination with row partial pivoting (LAPACK `dgttrf`/`dgttrs`).
-fn solve_tridiag_pivoted(a: &[f64], b: &[f64], lambda: f64, rhs: &[f64], tiny: f64) -> Vec<f64> {
+#[inline]
+fn clamp_tiny(val: f64, tiny: f64) -> f64 {
+    if val.abs() < tiny {
+        if val < 0.0 { -tiny } else { tiny }
+    } else {
+        val
+    }
+}
+
+/// Factor `(T - lambda I)` for symmetric tridiagonal `T(a, b)` using Gaussian
+/// elimination with row partial pivoting (LAPACK `dgttrf`) into `scratch`.
+fn factor_tridiag_pivoted(
+    a: &[f64],
+    b: &[f64],
+    lambda: f64,
+    tiny: f64,
+    scratch: &mut TridiagScratch,
+) {
     let m = a.len();
-    let mut diag: Vec<f64> = a.iter().map(|&ai| ai - lambda).collect();
-    let mut upper: Vec<f64> = b.to_vec();
-    let mut upper2 = vec![0.0; m.saturating_sub(2)];
-    let mut x = rhs.to_vec();
+    scratch.diag.clear();
+    scratch.diag.extend(a.iter().map(|&ai| ai - lambda));
+    scratch.upper.clear();
+    scratch.upper.extend_from_slice(&b[..m - 1]);
+    scratch.upper2.resize(m.saturating_sub(2), 0.0);
+    scratch.mult.resize(m - 1, 0.0);
+    scratch.swapped.resize(m - 1, false);
+
+    let diag = &mut scratch.diag;
+    let upper = &mut scratch.upper;
+    let upper2 = &mut scratch.upper2;
+    let mult = &mut scratch.mult;
+    let swapped = &mut scratch.swapped;
 
     for i in 0..m - 1 {
         let sub = b[i];
         if diag[i].abs() >= sub.abs() {
-            let piv = if diag[i].abs() < tiny {
-                if diag[i] < 0.0 { -tiny } else { tiny }
-            } else {
-                diag[i]
-            };
+            let piv = clamp_tiny(diag[i], tiny);
             diag[i] = piv;
-            let mult = sub / piv;
-            diag[i + 1] -= mult * upper[i];
-            x[i + 1] -= mult * x[i];
+            let mu = sub / piv;
+            mult[i] = mu;
+            swapped[i] = false;
+            if i + 2 < m {
+                upper2[i] = 0.0;
+            }
+            diag[i + 1] -= mu * upper[i];
         } else {
             // Swap rows i and i + 1.
-            let piv = if sub.abs() < tiny {
-                if sub < 0.0 { -tiny } else { tiny }
-            } else {
-                sub
-            };
-            let mult = diag[i] / piv;
+            let piv = clamp_tiny(sub, tiny);
+            let mu = diag[i] / piv;
+            mult[i] = mu;
+            swapped[i] = true;
             let u_i = upper[i];
             let d_next = diag[i + 1];
-            let u_next = if i + 1 < b.len() { b[i + 1] } else { 0.0 };
+            let u_next = if i + 1 < m - 1 { b[i + 1] } else { 0.0 };
             diag[i] = piv;
             upper[i] = d_next;
             if i + 2 < m {
                 upper2[i] = u_next;
             }
-            diag[i + 1] = u_i - mult * d_next;
+            diag[i + 1] = u_i - mu * d_next;
             if i + 1 < upper.len() {
-                upper[i + 1] = -mult * u_next;
+                upper[i + 1] = -mu * u_next;
             }
-            x.swap(i, i + 1);
-            x[i + 1] -= mult * x[i];
         }
     }
-    if diag[m - 1].abs() < tiny {
-        diag[m - 1] = if diag[m - 1] < 0.0 { -tiny } else { tiny };
+    diag[m - 1] = clamp_tiny(diag[m - 1], tiny);
+}
+
+/// Solve `(T - lambda I) x = rhs` in place using the factorisation from
+/// [`factor_tridiag_pivoted`] (LAPACK `dgttrs`).
+fn solve_tridiag_factored(scratch: &TridiagScratch, x: &mut [f64]) {
+    let m = x.len();
+    for i in 0..m - 1 {
+        if scratch.swapped[i] {
+            x.swap(i, i + 1);
+        }
+        x[i + 1] -= scratch.mult[i] * x[i];
     }
     // Back-substitution with overflow protection.
     for i in (0..m).rev() {
         let mut s = x[i];
         if i + 1 < m {
-            s -= upper[i] * x[i + 1];
+            s -= scratch.upper[i] * x[i + 1];
         }
         if i + 2 < m {
-            s -= upper2[i] * x[i + 2];
+            s -= scratch.upper2[i] * x[i + 2];
         }
-        x[i] = s / diag[i];
+        x[i] = s / scratch.diag[i];
         if x[i].abs() > 1e100 {
             let scale = x[i].abs();
             for v in &mut x[i..] {
@@ -412,7 +535,6 @@ fn solve_tridiag_pivoted(a: &[f64], b: &[f64], lambda: f64, rhs: &[f64], tiny: f
             }
         }
     }
-    x
 }
 
 /// Dense symmetric eigendecomposition fallback for `tridiagonal_lowest`.

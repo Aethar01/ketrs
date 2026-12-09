@@ -15,21 +15,21 @@ use std::ops::Range;
 /// Every string with X-mask `x` sends `|i⟩` to `|i ⊕ x⟩`, so terms sharing
 /// `x` form one group and `(Hψ)_j = Σₓ cₓ(j ⊕ x) ψ_{j⊕x}`, where
 /// `cₓ(i) = Σₜ cₜ iⁿʸ (-1)^|i ∧ zₜ|`. All the Z-type terms (`x = 0`) form a
-/// single diagonal. For repeated use, the diagonal and, memory permitting,
-/// every `cₓ(j ⊕ x)` can be tabulated once, so each row costs a load and a
-/// multiply per group instead of a sign sum per term: in effect a sparse
-/// matrix whose column indices are implicit.
+/// single diagonal. Each group's coefficient only depends on the bits in
+/// `z_union = ⋃ₜ zₜ`, so whenever `|z_union| ≤ 8` it compiles to a tiny
+/// per-group lookup table (at most 256 entries) instead of a full `2ⁿ`-row
+/// table.
 pub(super) struct CompiledPauliSum<T> {
     diagonal: Diagonal,
-    groups: Vec<Group<T>>,
-    /// If tabulated, `table[j·G + g] = c_{x_g}(j ⊕ x_g)` for `G` groups.
-    table: Option<Vec<T>>,
+    groups: Vec<CompiledGroup<T>>,
 }
 
-/// Most memory spent tabulating group coefficients. Past this the state no
-/// longer fits in cache and recomputing the signs costs less than loading
-/// a table.
-const TABLE_BYTES: usize = 64 << 20;
+/// Maximum bytes spent tabulating the diagonal entries.
+const DIAGONAL_TABLE_BYTES: usize = 64 << 20;
+
+/// Maximum number of distinct Z-mask bits in a group for compact LUT
+/// compilation (`2⁸ = 256` entries).
+const MAX_LUT_BITS: usize = 8;
 
 /// `H|ψ⟩` rows are expensive, so they run in parallel from this many
 /// amplitudes, much smaller than gates' `PARALLEL_THRESHOLD`...
@@ -43,6 +43,96 @@ enum Diagonal {
     Terms(Vec<(usize, f64)>),
     /// The diagonal entry for every basis state.
     Table(Vec<f64>),
+}
+
+/// Compact representation of a group's coefficient function `cₓ(i)`.
+enum GroupCoeff<T> {
+    /// `z_union == 0`: constant coefficient independent of `i`.
+    Const(T),
+    /// Single term `(z, c)`: `(-1)^|i ∧ z| · c`.
+    SingleTerm { z: usize, c: T },
+    /// `|z_union| == 1`: two-entry table indexed by `(i & mask) != 0`.
+    Bit1 { mask: usize, lut: [T; 2] },
+    /// `|z_union| == 2`: four-entry table indexed by bits `m0` and `m1`.
+    Bit2 { m0: usize, m1: usize, lut: [T; 4] },
+    /// `3 ≤ |z_union| ≤ 8`: compact LUT indexed by extracting `len` bits.
+    Lut {
+        shifts: [u8; MAX_LUT_BITS],
+        len: u8,
+        lut: Vec<T>,
+    },
+    /// `|z_union| > 8`: evaluate the term sum directly.
+    General(Vec<(usize, T)>),
+}
+
+struct CompiledGroup<T> {
+    x: usize,
+    /// Highest set bit of `x`, so `j < (j ^ x)` iff `(j & msb) == 0`.
+    msb: usize,
+    coeff: GroupCoeff<T>,
+}
+
+impl<T: Scalar> CompiledGroup<T> {
+    fn from_group(group: Group<T>) -> Self {
+        let x = group.x;
+        let msb = 1usize << (usize::BITS - 1 - x.leading_zeros());
+        let z_union = group.terms.iter().fold(0usize, |acc, &(z, _)| acc | z);
+        let coeff = if z_union == 0 {
+            let sum = group.terms.iter().map(|&(_, c)| c).sum();
+            GroupCoeff::Const(sum)
+        } else if group.terms.len() == 1 {
+            let (z, c) = group.terms[0];
+            GroupCoeff::SingleTerm { z, c }
+        } else {
+            let k = z_union.count_ones() as usize;
+            match k {
+                1 => {
+                    let mask = z_union;
+                    let lut = [group.coefficient(0), group.coefficient(mask)];
+                    GroupCoeff::Bit1 { mask, lut }
+                }
+                2 => {
+                    let m0 = 1usize << z_union.trailing_zeros();
+                    let m1 = z_union ^ m0;
+                    let lut = [
+                        group.coefficient(0),
+                        group.coefficient(m0),
+                        group.coefficient(m1),
+                        group.coefficient(m0 | m1),
+                    ];
+                    GroupCoeff::Bit2 { m0, m1, lut }
+                }
+                3..=MAX_LUT_BITS => {
+                    let mut shifts = [0u8; MAX_LUT_BITS];
+                    let mut rem = z_union;
+                    let mut pos = 0;
+                    while rem != 0 {
+                        shifts[pos] = rem.trailing_zeros() as u8;
+                        rem &= rem - 1;
+                        pos += 1;
+                    }
+                    let size = 1usize << k;
+                    let mut lut = Vec::with_capacity(size);
+                    for idx in 0..size {
+                        let mut i_masked = 0usize;
+                        for (b, &sh) in shifts[..k].iter().enumerate() {
+                            if (idx >> b) & 1 != 0 {
+                                i_masked |= 1usize << sh;
+                            }
+                        }
+                        lut.push(group.coefficient(i_masked));
+                    }
+                    GroupCoeff::Lut {
+                        shifts,
+                        len: k as u8,
+                        lut,
+                    }
+                }
+                _ => GroupCoeff::General(group.terms),
+            }
+        };
+        CompiledGroup { x, msb, coeff }
+    }
 }
 
 /// The terms sharing one X-mask.
@@ -133,80 +223,280 @@ impl<T: Scalar> CompiledPauliSum<T> {
         imaginary: Imaginary,
         tabulate: bool,
     ) -> Result<Self, Error> {
-        let GroupedPauliSum { diagonal, groups } =
-            GroupedPauliSum::new(hamiltonian, n_qubits, imaginary)?;
-        let n_groups = groups.len();
-        let table_bytes = (n_groups << n_qubits) * std::mem::size_of::<T>();
-        let table = (tabulate && n_groups > 0 && table_bytes <= TABLE_BYTES).then(|| {
-            let mut table = vec![T::ZERO; n_groups << n_qubits];
-            table
-                .par_chunks_mut(n_groups)
-                .enumerate()
-                .for_each(|(j, row)| {
-                    for (c, group) in row.iter_mut().zip(&groups) {
-                        *c = group.coefficient(j ^ group.x);
-                    }
-                });
-            table
-        });
-        let diagonal = if tabulate && diagonal.len() > 1 {
-            let mut table = vec![0.0; 1 << n_qubits];
-            table
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(j, d)| *d = diagonal_entry(&diagonal, j));
+        let grouped = GroupedPauliSum::new(hamiltonian, n_qubits, imaginary)?;
+        Ok(Self::from_grouped(grouped, n_qubits, tabulate))
+    }
+
+    pub(super) fn from_grouped(
+        grouped: GroupedPauliSum<T>,
+        n_qubits: usize,
+        tabulate: bool,
+    ) -> Self {
+        let GroupedPauliSum { diagonal, groups } = grouped;
+        let groups: Vec<CompiledGroup<T>> =
+            groups.into_iter().map(CompiledGroup::from_group).collect();
+        let dim = 1usize << n_qubits;
+        let diag_bytes = dim.saturating_mul(std::mem::size_of::<f64>());
+        let diagonal = if tabulate && diagonal.len() > 1 && diag_bytes <= DIAGONAL_TABLE_BYTES {
+            let mut table = vec![0.0; dim];
+            if dim >= ROW_PARALLEL_THRESHOLD {
+                table
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(j, d)| *d = diagonal_entry(&diagonal, j));
+            } else {
+                for (j, d) in table.iter_mut().enumerate() {
+                    *d = diagonal_entry(&diagonal, j);
+                }
+            }
             Diagonal::Table(table)
         } else {
             Diagonal::Terms(diagonal)
         };
-        Ok(CompiledPauliSum {
-            diagonal,
-            groups,
-            table,
-        })
+        CompiledPauliSum { diagonal, groups }
     }
 
-    /// `(Hψ)_j`.
-    #[inline]
-    fn row(&self, psi: &[T], j: usize) -> T {
-        let d = match &self.diagonal {
-            Diagonal::Terms(terms) => diagonal_entry(terms, j),
-            Diagonal::Table(table) => table[j],
-        };
-        let mut acc = T::from_real(d) * psi[j];
-        if let Some(table) = &self.table {
-            let n = self.groups.len();
-            for (group, &c) in self.groups.iter().zip(&table[j * n..(j + 1) * n]) {
-                acc += c * psi[j ^ group.x];
+    /// Fill `out = (Hψ)[offset..offset + out.len()]`.
+    fn apply_chunk(&self, psi: &[T], offset: usize, out: &mut [T]) {
+        match &self.diagonal {
+            Diagonal::Terms(terms) if terms.is_empty() => out.fill(T::ZERO),
+            Diagonal::Terms(terms) => {
+                for (k, o) in out.iter_mut().enumerate() {
+                    let j = offset + k;
+                    *o = T::from_real(diagonal_entry(terms, j)) * psi[j];
+                }
             }
-        } else {
-            for group in &self.groups {
-                let i = j ^ group.x;
-                acc += group.coefficient(i) * psi[i];
+            Diagonal::Table(table) => {
+                let diag = &table[offset..offset + out.len()];
+                let src = &psi[offset..offset + out.len()];
+                for ((o, &d), &p) in out.iter_mut().zip(diag).zip(src) {
+                    *o = T::from_real(d) * p;
+                }
             }
         }
-        acc
+        for group in &self.groups {
+            let x = group.x;
+            match &group.coeff {
+                GroupCoeff::Const(c) => {
+                    let c = *c;
+                    for (k, o) in out.iter_mut().enumerate() {
+                        *o += c * psi[(offset + k) ^ x];
+                    }
+                }
+                GroupCoeff::SingleTerm { z, c } => {
+                    let (z, c) = (*z, *c);
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let i = (offset + k) ^ x;
+                        let coeff = if (i & z).count_ones() & 1 != 0 { -c } else { c };
+                        *o += coeff * psi[i];
+                    }
+                }
+                GroupCoeff::Bit1 { mask, lut } => {
+                    let mask = *mask;
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let i = (offset + k) ^ x;
+                        *o += lut[((i & mask) != 0) as usize] * psi[i];
+                    }
+                }
+                GroupCoeff::Bit2 { m0, m1, lut } => {
+                    let (m0, m1) = (*m0, *m1);
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let i = (offset + k) ^ x;
+                        let idx = (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
+                        *o += lut[idx] * psi[i];
+                    }
+                }
+                GroupCoeff::Lut { shifts, len, lut } => {
+                    let sh = &shifts[..*len as usize];
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let i = (offset + k) ^ x;
+                        let mut idx = 0usize;
+                        for (b, &s) in sh.iter().enumerate() {
+                            idx |= ((i >> s) & 1) << b;
+                        }
+                        *o += lut[idx] * psi[i];
+                    }
+                }
+                GroupCoeff::General(terms) => {
+                    for (k, o) in out.iter_mut().enumerate() {
+                        let i = (offset + k) ^ x;
+                        let coeff: T = terms
+                            .iter()
+                            .map(|&(z, c)| if (i & z).count_ones() & 1 != 0 { -c } else { c })
+                            .sum();
+                        *o += coeff * psi[i];
+                    }
+                }
+            }
+        }
     }
 
     /// `out = H psi`.
     pub(super) fn apply(&self, psi: &[T], out: &mut [T]) {
         LinearOperator::apply(self, psi, out)
     }
+
+    /// Contribution to `⟨ψ|H|ψ⟩` from rows `range` (a power-of-two aligned
+    /// chunk), pairing `(j, j ^ x)` with `j < (j ^ x)` for off-diagonal terms.
+    fn expectation_chunk(&self, psi: &[T], range: Range<usize>) -> f64 {
+        let start = range.start;
+        let len = range.end - start;
+        let mut sum = 0.0f64;
+        match &self.diagonal {
+            Diagonal::Terms(terms) if terms.is_empty() => {}
+            Diagonal::Terms(terms) => {
+                for (k, &p) in psi[start..range.end].iter().enumerate() {
+                    sum += diagonal_entry(terms, start + k) * p.norm_sqr();
+                }
+            }
+            Diagonal::Table(table) => {
+                for (&d, &p) in table[start..range.end].iter().zip(&psi[start..range.end]) {
+                    sum += d * p.norm_sqr();
+                }
+            }
+        }
+        let aligned = len.is_power_of_two() && start.is_multiple_of(len);
+        let mut off_sum = 0.0f64;
+        for group in &self.groups {
+            let x = group.x;
+            let msb = group.msb;
+            if aligned && msb >= len {
+                if (start & msb) != 0 {
+                    continue;
+                }
+                off_sum += group_expectation_range(group, psi, start..range.end);
+            } else if aligned {
+                let step = msb << 1;
+                let mut base = start;
+                while base < range.end {
+                    off_sum += group_expectation_range(group, psi, base..base + msb);
+                    base += step;
+                }
+            } else {
+                for j in start..range.end {
+                    let i = j ^ x;
+                    if j < i {
+                        let c = eval_group_coeff(&group.coeff, i);
+                        off_sum += re_conj_mul(psi[j], c * psi[i]);
+                    }
+                }
+            }
+        }
+        sum + 2.0 * off_sum
+    }
+}
+
+/// `Re(conj(a) · b)`.
+#[inline]
+fn re_conj_mul<T: Scalar>(a: T, b: T) -> f64 {
+    let (ac, bc) = (a.to_complex(), b.to_complex());
+    ac.re * bc.re + ac.im * bc.im
+}
+
+#[inline]
+fn eval_group_coeff<T: Scalar>(coeff: &GroupCoeff<T>, i: usize) -> T {
+    match coeff {
+        GroupCoeff::Const(c) => *c,
+        GroupCoeff::SingleTerm { z, c } => {
+            if (i & z).count_ones() & 1 != 0 {
+                -*c
+            } else {
+                *c
+            }
+        }
+        GroupCoeff::Bit1 { mask, lut } => lut[((i & mask) != 0) as usize],
+        GroupCoeff::Bit2 { m0, m1, lut } => {
+            let idx = (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
+            lut[idx]
+        }
+        GroupCoeff::Lut { shifts, len, lut } => {
+            let mut idx = 0usize;
+            for (b, &s) in shifts[..*len as usize].iter().enumerate() {
+                idx |= ((i >> s) & 1) << b;
+            }
+            lut[idx]
+        }
+        GroupCoeff::General(terms) => terms
+            .iter()
+            .map(|&(z, c)| if (i & z).count_ones() & 1 != 0 { -c } else { c })
+            .sum(),
+    }
+}
+
+/// `Σ_{j ∈ range} Re(conj(ψ_j) · c_x(j ⊕ x) · ψ_{j ⊕ x})` for a range where
+/// every `j` satisfies `j < (j ^ x)`.
+fn group_expectation_range<T: Scalar>(
+    group: &CompiledGroup<T>,
+    psi: &[T],
+    range: Range<usize>,
+) -> f64 {
+    let x = group.x;
+    let mut acc = 0.0f64;
+    match &group.coeff {
+        GroupCoeff::Const(c) => {
+            let c = *c;
+            for j in range {
+                acc += re_conj_mul(psi[j], c * psi[j ^ x]);
+            }
+        }
+        GroupCoeff::SingleTerm { z, c } => {
+            let (z, c) = (*z, *c);
+            for j in range {
+                let i = j ^ x;
+                let coeff = if (i & z).count_ones() & 1 != 0 { -c } else { c };
+                acc += re_conj_mul(psi[j], coeff * psi[i]);
+            }
+        }
+        GroupCoeff::Bit1 { mask, lut } => {
+            let mask = *mask;
+            for j in range {
+                let i = j ^ x;
+                acc += re_conj_mul(psi[j], lut[((i & mask) != 0) as usize] * psi[i]);
+            }
+        }
+        GroupCoeff::Bit2 { m0, m1, lut } => {
+            let (m0, m1) = (*m0, *m1);
+            for j in range {
+                let i = j ^ x;
+                let idx = (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
+                acc += re_conj_mul(psi[j], lut[idx] * psi[i]);
+            }
+        }
+        GroupCoeff::Lut { shifts, len, lut } => {
+            let sh = &shifts[..*len as usize];
+            for j in range {
+                let i = j ^ x;
+                let mut idx = 0usize;
+                for (b, &s) in sh.iter().enumerate() {
+                    idx |= ((i >> s) & 1) << b;
+                }
+                acc += re_conj_mul(psi[j], lut[idx] * psi[i]);
+            }
+        }
+        GroupCoeff::General(terms) => {
+            for j in range {
+                let i = j ^ x;
+                let coeff: T = terms
+                    .iter()
+                    .map(|&(z, c)| if (i & z).count_ones() & 1 != 0 { -c } else { c })
+                    .sum();
+                acc += re_conj_mul(psi[j], coeff * psi[i]);
+            }
+        }
+    }
+    acc
 }
 
 impl<T: Scalar> LinearOperator<T> for CompiledPauliSum<T> {
     fn apply(&self, psi: &[T], out: &mut [T]) {
-        let fill = |offset: usize, chunk: &mut [T]| {
-            for (k, o) in chunk.iter_mut().enumerate() {
-                *o = self.row(psi, offset + k);
-            }
-        };
         if out.len() >= ROW_PARALLEL_THRESHOLD {
             out.par_chunks_mut(ROW_CHUNK)
                 .enumerate()
-                .for_each(|(i, chunk)| fill(i * ROW_CHUNK, chunk));
+                .for_each(|(i, chunk)| self.apply_chunk(psi, i * ROW_CHUNK, chunk));
         } else {
-            fill(0, out);
+            for (i, chunk) in out.chunks_mut(ROW_CHUNK).enumerate() {
+                self.apply_chunk(psi, i * ROW_CHUNK, chunk);
+            }
         }
     }
 }
@@ -214,11 +504,27 @@ impl<T: Scalar> LinearOperator<T> for CompiledPauliSum<T> {
 impl<T: Scalar> CompiledPauliSum<T> {
     /// `⟨ψ|H|ψ⟩` without storing `H|ψ⟩`.
     pub(super) fn expectation(&self, psi: &[T]) -> f64 {
-        chunked_sum(psi.len(), |range| {
-            range
-                .map(|j| (psi[j].conj() * self.row(psi, j)).to_complex().re)
-                .sum::<f64>()
-        })
+        let len = psi.len();
+        let n_chunks = len.div_ceil(ROW_CHUNK);
+        if len >= ROW_PARALLEL_THRESHOLD {
+            let parts: Vec<f64> = (0..n_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let start = c * ROW_CHUNK;
+                    let end = (start + ROW_CHUNK).min(len);
+                    self.expectation_chunk(psi, start..end)
+                })
+                .collect();
+            parts.into_iter().sum()
+        } else {
+            let mut sum = 0.0f64;
+            for c in 0..n_chunks {
+                let start = c * ROW_CHUNK;
+                let end = (start + ROW_CHUNK).min(len);
+                sum += self.expectation_chunk(psi, start..end);
+            }
+            sum
+        }
     }
 }
 
@@ -265,5 +571,112 @@ impl<T: Scalar> DenseState<T> {
             n_qubits: self.n_qubits,
             amps: out,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observable::{Pauli, PauliString};
+    use crate::{Circuit, RealStatevector, Statevector};
+
+    #[test]
+    fn compiled_pauli_sum_matches_grouped_reference_across_lut_sizes() {
+        // 12 qubits (dim = 4096 >= ROW_PARALLEL_THRESHOLD) so parallel paths
+        // and every GroupCoeff variant (Const, SingleTerm, Bit1, Bit2, Lut, General) run.
+        let n = 12;
+        let mut h = PauliSum::new();
+        // Diagonal terms
+        h.add(0.4, PauliString::new([(0, Pauli::Z), (5, Pauli::Z)]).unwrap());
+        h.add(-0.7, PauliString::new([(11, Pauli::Z)]).unwrap());
+        // Const: X on qubit 0, no Z bits
+        h.add(0.5, PauliString::new([(0, Pauli::X)]).unwrap());
+        // SingleTerm: Y on qubit 1, Z on qubit 9
+        h.add(-0.3, PauliString::new([(1, Pauli::Y), (9, Pauli::Z)]).unwrap());
+        // Bit1: same X-mask (q2), 2 terms with 1 Z bit
+        h.add(0.6, PauliString::new([(2, Pauli::X)]).unwrap());
+        h.add(0.25, PauliString::new([(2, Pauli::X), (3, Pauli::Z)]).unwrap());
+        // Bit2: same X-mask (q3, q4), 3 terms with 2 Z bits (includes odd/even Y)
+        h.add(0.8, PauliString::new([(3, Pauli::X), (4, Pauli::X)]).unwrap());
+        h.add(-0.4, PauliString::new([(3, Pauli::Y), (4, Pauli::Y)]).unwrap());
+        h.add(0.2, PauliString::new([(3, Pauli::Y), (4, Pauli::X)]).unwrap());
+        // Lut (k = 4): same X-mask (q5), 4 Z bits
+        h.add(0.3, PauliString::new([(5, Pauli::X), (0, Pauli::Z), (1, Pauli::Z)]).unwrap());
+        h.add(-0.2, PauliString::new([(5, Pauli::X), (6, Pauli::Z), (7, Pauli::Z)]).unwrap());
+        // General (k = 10 > MAX_LUT_BITS): same X-mask (q10), 10 distinct Z bits
+        h.add(
+            0.15,
+            PauliString::new([
+                (10, Pauli::X),
+                (0, Pauli::Z),
+                (1, Pauli::Z),
+                (2, Pauli::Z),
+                (3, Pauli::Z),
+                (4, Pauli::Z),
+            ])
+            .unwrap(),
+        );
+        h.add(
+            -0.35,
+            PauliString::new([
+                (10, Pauli::X),
+                (5, Pauli::Z),
+                (6, Pauli::Z),
+                (7, Pauli::Z),
+                (8, Pauli::Z),
+                (9, Pauli::Z),
+            ])
+            .unwrap(),
+        );
+
+        let mut circ = Circuit::new(n);
+        for q in 0..n {
+            circ.ry(0.3 + 0.13 * q as f64, q);
+            if q % 2 == 0 {
+                circ.rz(0.2 * q as f64, q);
+            }
+        }
+        for q in 0..n - 1 {
+            circ.cx(q, q + 1);
+        }
+        let psi = Statevector::from_circuit(&circ);
+        let op = CompiledPauliSum::<num_complex::Complex64>::new(&h, n, Imaginary::Reject, true)
+            .unwrap();
+        let mut h_psi = vec![num_complex::Complex64::new(0.0, 0.0); 1 << n];
+        op.apply(psi.amplitudes(), &mut h_psi);
+
+        // Compare against naive GroupedPauliSum evaluation.
+        let grouped =
+            GroupedPauliSum::<num_complex::Complex64>::new(&h, n, Imaginary::Reject).unwrap();
+        let mut ref_exp = 0.0;
+        for (j, (&got, &amp)) in h_psi.iter().zip(psi.amplitudes()).enumerate() {
+            let mut row = num_complex::Complex64::new(diagonal_entry(&grouped.diagonal, j), 0.0)
+                * amp;
+            for g in &grouped.groups {
+                let i = j ^ g.x;
+                row += g.coefficient(i) * psi.amplitudes()[i];
+            }
+            assert!((got - row).norm() < 1e-12, "row {j}");
+            ref_exp += (amp.conj() * row).re;
+        }
+        let got_exp = op.expectation(psi.amplitudes());
+        assert!((got_exp - ref_exp).abs() < 1e-11, "{got_exp} vs {ref_exp}");
+
+        // Real statevector with Imaginary::Skip.
+        let mut rcirc = Circuit::new(n);
+        for q in 0..n {
+            rcirc.ry(0.25 + 0.11 * q as f64, q);
+        }
+        for q in 0..n - 1 {
+            rcirc.cx(q, q + 1);
+        }
+        let rpsi = RealStatevector::from_circuit(&rcirc).unwrap();
+        let rpsi_c = Statevector::from_circuit(&rcirc);
+        let re_real = rpsi.expectation(&h).unwrap();
+        let re_complex = rpsi_c.expectation(&h).unwrap();
+        assert!(
+            (re_real - re_complex).abs() < 1e-11,
+            "real {re_real} vs complex {re_complex}"
+        );
     }
 }
