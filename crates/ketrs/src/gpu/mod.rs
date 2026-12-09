@@ -471,6 +471,10 @@ impl GpuStatevector {
             let mut batch_amps = 0usize;
             while range_idx < ranges.len() && batch_amps < max_amps {
                 let (base, count) = ranges[range_idx];
+                if count == 0 {
+                    range_idx += 1;
+                    continue;
+                }
                 let rem = count - range_off;
                 let take = rem.min(max_amps - batch_amps);
                 let index = base + range_off;
@@ -486,6 +490,9 @@ impl GpuStatevector {
                     range_idx += 1;
                     range_off = 0;
                 }
+            }
+            if copies.is_empty() {
+                continue;
             }
             self.ctx.submit(|cmd| {
                 for &(chunk_idx, in_chunk, dst_amp, count) in &copies {
@@ -570,6 +577,9 @@ impl GpuStatevector {
         let mut dispatches = Vec::with_capacity(groups.len());
         let mut total_partials = 0usize;
         for (x, terms) in groups {
+            if terms.is_empty() {
+                continue;
+            }
             let offset = params.len() as u32;
             let units = if *x == 0 {
                 for &(z, c) in terms {
@@ -597,6 +607,9 @@ impl GpuStatevector {
                 },
             ));
             total_partials += n_groups;
+        }
+        if dispatches.is_empty() {
+            return Ok(0.0);
         }
         let real_bytes = self.real_bytes() as usize;
         self.ensure_buffers(&params, total_partials * real_bytes)?;
@@ -1458,7 +1471,10 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
             GpuOp::Phase { z, plus, minus } => {
                 if z == 0 {
                     push_term(0, plus);
-                } else if z.count_ones() == 1 && plus.norm_sqr() > 1e-12 {
+                } else if z.count_ones() == 1
+                    && plus.norm_sqr() > 1e-12
+                    && minus.norm_sqr() > 1e-12
+                {
                     push_term(0, plus);
                     push_term(z, minus / plus);
                 } else {

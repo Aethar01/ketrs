@@ -517,9 +517,9 @@ impl GpuContext {
             subgroup
                 .supported_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
-                && subgroup
-                    .supported_operations
-                    .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+                && subgroup.supported_operations.contains(
+                    vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
+                )
                 && subgroup.subgroup_size >= 4
                 && subgroup.subgroup_size <= WORKGROUP
         };
@@ -1091,8 +1091,12 @@ impl GpuContext {
                 &[vk::SubmitInfo::default().command_buffers(&cmds)],
                 fence,
             )
-            .and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX))
-            .map_err(gpu_err("running GPU commands"))
+            .map_err(gpu_err("running GPU commands"))?;
+            if let Err(e) = d.wait_for_fences(&[fence], true, u64::MAX) {
+                let _ = d.device_wait_idle();
+                return Err(gpu_err("running GPU commands")(e));
+            }
+            Ok(())
         }
     }
 
@@ -1141,7 +1145,7 @@ impl GpuContext {
             &self.upload_staging,
             bytes,
             vk::BufferUsageFlags::TRANSFER_SRC,
-            Memory::Upload,
+            Memory::HostStaging,
         )
     }
 
@@ -1184,18 +1188,33 @@ impl GpuContext {
     ) -> Result<RawBuffer, Error> {
         use vk::MemoryPropertyFlags as F;
         let d = &self.device;
-        // Acceptable property sets, best first. For uploads, prefer host-visible
-        // device-local memory (ReBAR) so kernels reading parameters avoid PCIe.
-        let choices: &[F] = match memory {
-            Memory::Device => &[F::DEVICE_LOCAL],
+        // Acceptable `(required, forbidden)` property sets, best first.
+        // `Upload` prefers ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`)
+        // so shader-read storage buffers avoid PCIe; `HostStaging` prefers
+        // system RAM (no `DEVICE_LOCAL`) so large `TRANSFER_SRC` staging buffers
+        // never pin a small-BAR VRAM heap or force multi-threaded CPU writes
+        // into uncached WC PCIe memory, falling back to any coherent
+        // host-visible type on UMA/integrated GPUs.
+        let choices: &[(F, F)] = match memory {
+            Memory::Device => &[(F::DEVICE_LOCAL, F::empty())],
             Memory::Upload => &[
-                F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
-                F::HOST_VISIBLE | F::HOST_COHERENT,
+                (
+                    F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
+                    F::empty(),
+                ),
+                (F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL),
+            ],
+            Memory::HostStaging => &[
+                (F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL),
+                (F::HOST_VISIBLE | F::HOST_COHERENT, F::empty()),
             ],
             Memory::Download => &[
-                F::HOST_VISIBLE | F::HOST_CACHED | F::HOST_COHERENT,
-                F::HOST_VISIBLE | F::HOST_CACHED,
-                F::HOST_VISIBLE | F::HOST_COHERENT,
+                (
+                    F::HOST_VISIBLE | F::HOST_CACHED | F::HOST_COHERENT,
+                    F::empty(),
+                ),
+                (F::HOST_VISIBLE | F::HOST_CACHED, F::empty()),
+                (F::HOST_VISIBLE | F::HOST_COHERENT, F::empty()),
             ],
         };
         let host = memory != Memory::Device;
@@ -1216,12 +1235,12 @@ impl GpuContext {
 
             let mut allocated: Option<(vk::DeviceMemory, u32)> = None;
             let mut last_err: Option<Error> = None;
-            for &flags in choices {
-                let Some(kind) = self.memory_type(req.memory_type_bits, flags) else {
+            for &(required, forbidden) in choices {
+                let Some(kind) = self.memory_type(req.memory_type_bits, required, forbidden) else {
                     continue;
                 };
                 let is_rebar_upload =
-                    memory == Memory::Upload && flags.contains(F::DEVICE_LOCAL);
+                    memory == Memory::Upload && required.contains(F::DEVICE_LOCAL);
                 let heap = self.memory.memory_types[kind as usize].heap_index as usize;
                 if is_rebar_upload && self.memory.memory_heaps[heap].size < req.size {
                     // Small BAR (e.g. 256 MiB): fall through to system RAM.
@@ -1304,12 +1323,15 @@ impl GpuContext {
         }
     }
 
-    fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
+    fn memory_type(
+        &self,
+        bits: u32,
+        required: vk::MemoryPropertyFlags,
+        forbidden: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|&i| {
-            bits & (1 << i) != 0
-                && self.memory.memory_types[i as usize]
-                    .property_flags
-                    .contains(flags)
+            let props = self.memory.memory_types[i as usize].property_flags;
+            bits & (1 << i) != 0 && props.contains(required) && !props.intersects(forbidden)
         })
     }
 }
@@ -1448,8 +1470,12 @@ impl Drop for GpuContext {
 pub(crate) enum Memory {
     /// GPU memory, for the state.
     Device,
-    /// Host memory the CPU writes and the GPU reads (parameters, uploads).
+    /// Host memory the CPU writes and the GPU reads (shader parameters, small
+    /// uploads), preferring ReBAR when available.
     Upload,
+    /// Host RAM (`TRANSFER_SRC`) staging memory for bulk uploads, avoiding
+    /// `DEVICE_LOCAL` BAR heaps so large staging buffers stay in system RAM.
+    HostStaging,
     /// Host memory the GPU writes and the CPU reads: cached, because
     /// uncached reads run at a fraction of memory speed.
     Download,
