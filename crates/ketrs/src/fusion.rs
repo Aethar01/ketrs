@@ -245,8 +245,12 @@ fn matrix4(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
         Operation::PauliRotation { ref pauli, theta } => {
             return rotation(theta, |r, c| pauli_product(pauli, qubits, r, c));
         }
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
-            unreachable!("multi-controlled operations are never fused")
+        Operation::MultiControlled { .. }
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::Evolve { .. } => {
+            unreachable!("multi-controlled and qudit operations are never fused")
         }
         Operation::Controlled {
             gate,

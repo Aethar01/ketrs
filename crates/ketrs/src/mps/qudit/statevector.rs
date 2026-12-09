@@ -1,17 +1,18 @@
 //! Exact dense mixed-dimension statevector engine (`QuditStatevector`).
 //!
-//! Runs the exact same [`QuditCircuit`] and [`QuditMpo`] descriptions as
-//! [`QuditMps`](super::QuditMps), letting users prototype on exact dense
-//! simulation and scale up to MPS with a one-line backend switch.
+//! Runs the exact same unified [`Circuit`](crate::Circuit) and [`QuditMpo`]
+//! descriptions as [`QuditMps`](super::QuditMps), letting users prototype on
+//! exact dense simulation and scale up to MPS with a one-line backend switch.
 //!
 //! Basis ordering matches [`QuditMps::to_statevector`](super::QuditMps::to_statevector)
 //! and [`QuditMpo::to_dense_matrix`](super::QuditMpo::to_dense_matrix): site `0`
 //! is most significant (`index = (((p_0 * d_1 + p_1) * d_2 + p_2) …)`).
 
-use super::circuit::{QuditCircuit, QuditOp};
+use super::circuit::{QuditExecutor, dispatch_operation};
 use super::mpo::QuditMpo;
 use super::scalar::QuditScalar;
 use super::tdvp::krylov_expm;
+use crate::circuit::Circuit;
 use crate::error::Error;
 use crate::statevector::eigen::{EigenOptions, lanczos_lowest_from};
 use crate::statevector::krylov::{LinearOperator, dot, norm};
@@ -106,9 +107,10 @@ impl QuditStatevector {
         })
     }
 
-    /// Run `circuit` from its initial computational basis state.
-    pub fn from_circuit(circuit: &QuditCircuit) -> Result<Self, Error> {
-        let mut state = Self::product_state(circuit.dims(), circuit.initial_basis())?;
+    /// Run `circuit` starting from `|0, …, 0⟩`.
+    pub fn from_circuit(circuit: &Circuit) -> Result<Self, Error> {
+        let zeros = vec![0usize; circuit.n_sites()];
+        let mut state = Self::product_state(circuit.dims(), &zeros)?;
         state.run(circuit)?;
         Ok(state)
     }
@@ -170,7 +172,14 @@ impl QuditStatevector {
     }
 
     /// Apply every operation in `circuit` to this state in place.
-    pub fn run(&mut self, circuit: &QuditCircuit) -> Result<&mut Self, Error> {
+    pub fn run(&mut self, circuit: &Circuit) -> Result<&mut Self, Error> {
+        circuit.check_unitary()?;
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
         if circuit.dims() != self.dims.as_slice() {
             return Err(Error::InvalidArgument(format!(
                 "circuit dims {:?} do not match state dims {:?}",
@@ -178,20 +187,33 @@ impl QuditStatevector {
                 self.dims
             )));
         }
+        let dims = self.dims.clone();
         for op in circuit.ops() {
-            match op {
-                QuditOp::OneSite { site, matrix } => {
-                    self.apply_one_site(*site, matrix);
-                }
-                QuditOp::TwoSite { a, b, matrix } => {
-                    self.apply_two_site(*a, *b, matrix);
-                }
-                QuditOp::Evolve { mpo, time, .. } => {
-                    self.evolve(mpo, *time)?;
-                }
-            }
+            dispatch_operation(op, &dims, self)?;
+        }
+        if circuit.global_phase() != 0.0 {
+            self.scale_phase(circuit.global_phase());
         }
         Ok(self)
+    }
+
+    fn scale_phase(&mut self, phase: f64) {
+        if phase == 0.0 {
+            return;
+        }
+        let factor = C64::cis(phase);
+        if factor.im.abs() < 1e-15 {
+            match &mut self.storage {
+                SvStorage::Real(v) => v.iter_mut().for_each(|x| *x *= factor.re),
+                SvStorage::Complex(v) => v.iter_mut().for_each(|x| *x *= factor.re),
+            }
+        } else {
+            let complex: Vec<C64> = match &self.storage {
+                SvStorage::Real(v) => v.iter().map(|&x| C64::new(x, 0.0) * factor).collect(),
+                SvStorage::Complex(v) => v.iter().map(|&x| x * factor).collect(),
+            };
+            self.storage = SvStorage::Complex(complex);
+        }
     }
 
     /// Exact real-time evolution `|ψ⟩ ← exp(-i H time) |ψ⟩` via matrix-free
@@ -709,4 +731,29 @@ fn random_unit_complex(dim: usize, seed: u64) -> Vec<C64> {
         v[0] = C64::new(1.0, 0.0);
     }
     v
+}
+
+impl QuditExecutor for QuditStatevector {
+    fn exec_one_site(&mut self, site: usize, matrix: &[C64]) -> Result<(), Error> {
+        self.apply_one_site(site, matrix);
+        Ok(())
+    }
+
+    fn exec_two_site(&mut self, a: usize, b: usize, matrix: &[C64]) -> Result<(), Error> {
+        self.apply_two_site(a, b, matrix);
+        Ok(())
+    }
+
+    fn exec_phase(&mut self, phase: f64) {
+        self.scale_phase(phase);
+    }
+
+    fn exec_evolve(
+        &mut self,
+        mpo: &QuditMpo,
+        time: f64,
+        _steps: Option<usize>,
+    ) -> Result<(), Error> {
+        self.evolve(mpo, time)
+    }
 }

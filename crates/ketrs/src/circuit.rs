@@ -3,6 +3,8 @@
 use crate::classical::{Expr, Instruction};
 use crate::error::Error;
 use crate::gate::{Gate, Matrix2, Matrix4, adjoint};
+use crate::mps::qudit::QuditMpo;
+use crate::mps::qudit::circuit as qudit_gates;
 use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::parameter::{Angle, Parameter};
 use num_complex::Complex64 as C64;
@@ -70,6 +72,33 @@ pub enum Operation {
         /// The rotation angle θ.
         theta: f64,
     },
+    /// Arbitrary single-qudit unitary on `target`, stored row-major as `d × d`.
+    QuditUnitary1 {
+        /// Target site index.
+        target: usize,
+        /// Row-major `d × d` unitary matrix.
+        matrix: Vec<C64>,
+    },
+    /// Arbitrary two-qudit unitary on `sites = [a, b]` (`a != b`), stored
+    /// row-major as `(d_a · d_b) × (d_a · d_b)` in tensor basis order
+    /// `|p_a, p_b⟩` (index `p_a · d_b + p_b`).
+    QuditUnitary2 {
+        /// The two sites `[a, b]` (`a` most significant in the gate matrix).
+        sites: [usize; 2],
+        /// Row-major `(d_a · d_b) × (d_a · d_b)` unitary matrix.
+        matrix: Vec<C64>,
+    },
+    /// Continuous-time Hamiltonian evolution `exp(-i H time)` under a
+    /// [`QuditMpo`].
+    Evolve {
+        /// Hamiltonian MPO whose `dims` match the circuit.
+        mpo: QuditMpo,
+        /// Evolution time `t`.
+        time: f64,
+        /// Optional TDVP step count hint for [`QuditMps`](crate::QuditMps);
+        /// `None` chooses automatically.
+        steps: Option<usize>,
+    },
 }
 
 impl Operation {
@@ -89,7 +118,21 @@ impl Operation {
             Operation::ControlledSwap { controls, a, b } => {
                 controls.iter().copied().chain([*a, *b]).collect()
             }
+            Operation::QuditUnitary1 { target, .. } => vec![*target],
+            Operation::QuditUnitary2 { sites, .. } => sites.to_vec(),
+            Operation::Evolve { mpo, .. } => (0..mpo.n_sites()).collect(),
         }
+    }
+
+    /// Whether this operation is one of the specialized `d = 2` qubit variants
+    /// (including `Swap`, which works for any equal-dimension pair).
+    pub(crate) fn is_qubit_op(&self) -> bool {
+        !matches!(
+            self,
+            Operation::QuditUnitary1 { .. }
+                | Operation::QuditUnitary2 { .. }
+                | Operation::Evolve { .. }
+        )
     }
 
     /// Whether the operation is a multi-controlled one, which engines
@@ -247,6 +290,19 @@ impl Operation {
                 pauli: pauli.remap(map).expect("map covers every qubit"),
                 theta: *theta,
             },
+            Operation::QuditUnitary1 { target, matrix } => Operation::QuditUnitary1 {
+                target: m(target),
+                matrix: matrix.clone(),
+            },
+            Operation::QuditUnitary2 { sites, matrix } => Operation::QuditUnitary2 {
+                sites: sites.map(|q| map[q]),
+                matrix: matrix.clone(),
+            },
+            Operation::Evolve { mpo, time, steps } => Operation::Evolve {
+                mpo: mpo.clone(),
+                time: *time,
+                steps: *steps,
+            },
         }
     }
 
@@ -254,13 +310,15 @@ impl Operation {
     /// none (an identity Pauli rotation, which is a global phase).
     pub fn max_qubit(&self) -> usize {
         match self {
-            Operation::Gate { target, .. } => *target,
+            Operation::Gate { target, .. } | Operation::QuditUnitary1 { target, .. } => *target,
             Operation::Controlled {
                 control, target, ..
             } => *control.max(target),
             Operation::Swap(a, b) => *a.max(b),
             Operation::Unitary2 { qubits, .. } => qubits[0].max(qubits[1]),
+            Operation::QuditUnitary2 { sites, .. } => sites[0].max(sites[1]),
             Operation::PauliRotation { pauli, .. } => pauli.min_qubits().saturating_sub(1),
+            Operation::Evolve { mpo, .. } => mpo.n_sites().saturating_sub(1),
             Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
                 self.qubits().into_iter().max().unwrap_or(0)
             }
@@ -276,6 +334,76 @@ impl Operation {
             }
             if qubits[..i].contains(&q) {
                 return Err(Error::DuplicateQubit(q));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that every site index is valid and matches the site dimensions
+    /// `dims`.
+    pub fn validate_dims(&self, dims: &[usize]) -> Result<(), Error> {
+        self.validate(dims.len())?;
+        match self {
+            Operation::Gate { .. }
+            | Operation::Controlled { .. }
+            | Operation::MultiControlled { .. }
+            | Operation::ControlledSwap { .. }
+            | Operation::Unitary2 { .. }
+            | Operation::PauliRotation { .. } => {
+                for q in self.qubits() {
+                    if dims[q] != 2 {
+                        return Err(Error::InvalidArgument(format!(
+                            "qubit operation on site {q} requires dimension 2, got {}",
+                            dims[q]
+                        )));
+                    }
+                }
+            }
+            Operation::Swap(a, b) => {
+                if dims[*a] != dims[*b] {
+                    return Err(Error::InvalidArgument(format!(
+                        "swap requires equal site dimensions, got dims[{a}]={} and dims[{b}]={}",
+                        dims[*a], dims[*b]
+                    )));
+                }
+            }
+            Operation::QuditUnitary1 { target, matrix } => {
+                let d = dims[*target];
+                if matrix.len() != d * d {
+                    return Err(Error::InvalidArgument(format!(
+                        "single-site unitary on site {target} (d={d}) expects {} entries, got {}",
+                        d * d,
+                        matrix.len()
+                    )));
+                }
+            }
+            Operation::QuditUnitary2 { sites, matrix } => {
+                let da = dims[sites[0]];
+                let db = dims[sites[1]];
+                let n = da * db;
+                if matrix.len() != n * n {
+                    return Err(Error::InvalidArgument(format!(
+                        "two-site unitary on sites ({}, {}) (dims {da}, {db}) expects {} entries, got {}",
+                        sites[0],
+                        sites[1],
+                        n * n,
+                        matrix.len()
+                    )));
+                }
+            }
+            Operation::Evolve { mpo, time, .. } => {
+                if !time.is_finite() {
+                    return Err(Error::InvalidArgument(
+                        "evolution time must be finite".into(),
+                    ));
+                }
+                if mpo.site_dims().as_slice() != dims {
+                    return Err(Error::InvalidArgument(format!(
+                        "MPO dims {:?} do not match circuit dims {:?}",
+                        mpo.site_dims(),
+                        dims
+                    )));
+                }
             }
         }
         Ok(())
@@ -335,14 +463,55 @@ impl Operation {
                 pauli: pauli.clone(),
                 theta: -theta,
             },
+            Operation::QuditUnitary1 { target, matrix } => {
+                let d = (matrix.len() as f64).sqrt().round() as usize;
+                let mut inv = vec![C64::new(0.0, 0.0); matrix.len()];
+                for i in 0..d {
+                    for j in 0..d {
+                        inv[i * d + j] = matrix[j * d + i].conj();
+                    }
+                }
+                Operation::QuditUnitary1 {
+                    target: *target,
+                    matrix: inv,
+                }
+            }
+            Operation::QuditUnitary2 { sites, matrix } => {
+                let n = (matrix.len() as f64).sqrt().round() as usize;
+                let mut inv = vec![C64::new(0.0, 0.0); matrix.len()];
+                for i in 0..n {
+                    for j in 0..n {
+                        inv[i * n + j] = matrix[j * n + i].conj();
+                    }
+                }
+                Operation::QuditUnitary2 {
+                    sites: *sites,
+                    matrix: inv,
+                }
+            }
+            Operation::Evolve { mpo, time, steps } => Operation::Evolve {
+                mpo: mpo.clone(),
+                time: -*time,
+                steps: *steps,
+            },
         }
     }
 }
 
-/// A sequence of operations on a fixed number of qubits.
+/// A sequence of operations on a register of qubits (`d = 2`, the default) or
+/// mixed-dimension qudits (`dims = [d_0, d_1, …]`).
+///
+/// Write one circuit and run it on any compatible engine:
+/// - Pure-qubit circuits (`dims == [2; n]`) run on `Statevector`,
+///   `GpuStatevector`, `Mps`, `DensityMatrix`, `Circuit::optimize`, and
+///   OpenQASM 3 export, as well as `QuditStatevector` and `QuditMps`.
+/// - Mixed-dimension circuits run natively on `QuditStatevector` and
+///   `QuditMps`, or compile to a pure-qubit circuit via
+///   [`to_qubit_circuit`](Circuit::to_qubit_circuit) for qubit backends and
+///   hardware export.
 ///
 /// Builder methods take arguments in Qiskit's order (angle first, then
-/// control, then target) and panic on invalid qubits. Use [`Circuit::push`]
+/// control, then target) and panic on invalid sites. Use [`Circuit::push`]
 /// for a fallible version.
 ///
 /// A circuit also carries a global phase `e^{iφ}`, as in Qiskit, so that
@@ -353,7 +522,7 @@ impl Operation {
 /// before it is simulated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Circuit {
-    n_qubits: usize,
+    dims: Vec<usize>,
     ops: Vec<Operation>,
     global_phase: f64,
     n_parameters: usize,
@@ -375,21 +544,111 @@ pub(crate) struct Binding {
 }
 
 impl Circuit {
-    /// An empty circuit on `n_qubits` qubits.
+    /// An empty circuit on `n_qubits` qubits (`d = 2` on every site).
     pub fn new(n_qubits: usize) -> Self {
         Circuit {
-            n_qubits,
+            dims: vec![2; n_qubits],
             ..Default::default()
         }
     }
 
-    /// An empty circuit on `n_qubits` qubits and `n_clbits` classical bits.
+    /// An empty circuit on `n_qubits` qubits (`d = 2` on every site) and
+    /// `n_clbits` classical bits.
     pub fn with_clbits(n_qubits: usize, n_clbits: usize) -> Self {
         Circuit {
-            n_qubits,
+            dims: vec![2; n_qubits],
             n_clbits,
             ..Default::default()
         }
+    }
+
+    /// An empty circuit with per-site local Hilbert-space dimensions `dims`.
+    pub fn from_dims(dims: Vec<usize>) -> Result<Self, Error> {
+        Self::from_dims_with_clbits(dims, 0)
+    }
+
+    /// An empty circuit with per-site local dimensions `dims` and `n_clbits`
+    /// classical bits.
+    pub fn from_dims_with_clbits(dims: Vec<usize>, n_clbits: usize) -> Result<Self, Error> {
+        for (i, &d) in dims.iter().enumerate() {
+            if d == 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "site {i} has dimension 0; dimensions must be >= 1"
+                )));
+            }
+        }
+        Ok(Circuit {
+            dims,
+            n_clbits,
+            ..Default::default()
+        })
+    }
+
+    /// Per-site local Hilbert-space dimensions `[d_0, d_1, …]`.
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+
+    /// Number of sites (qubits or qudits) in the register.
+    pub fn n_sites(&self) -> usize {
+        self.dims.len()
+    }
+
+    /// Local dimension of `site`, or an error if out of range.
+    pub fn site_dim(&self, site: usize) -> Result<usize, Error> {
+        self.dims.get(site).copied().ok_or(Error::QubitOutOfRange {
+            qubit: site,
+            n_qubits: self.dims.len(),
+        })
+    }
+
+    /// Whether every site in the register is a qubit (`d = 2`).
+    pub fn is_qubit(&self) -> bool {
+        self.dims.iter().all(|&d| d == 2)
+    }
+
+    /// Check that this circuit uses only qubit (`d = 2`) sites and discrete
+    /// qubit operations, returning a descriptive error for qubit-only engines.
+    pub(crate) fn check_qubit_only(&self, engine: &str) -> Result<(), Error> {
+        if !self.is_qubit() {
+            return Err(Error::InvalidArgument(format!(
+                "{engine} requires qubit (d=2) sites, got dims {:?}; \
+                 run natively on QuditStatevector / QuditMps or lower with to_qubit_circuit()",
+                self.dims
+            )));
+        }
+        for op in &self.ops {
+            if let Operation::Evolve { .. } = op {
+                return Err(Error::InvalidArgument(format!(
+                    "{engine} does not execute continuous-time MPO evolve() operations; \
+                     run on QuditStatevector or QuditMps"
+                )));
+            }
+            if !op.is_qubit_op() {
+                return Err(Error::InvalidArgument(format!(
+                    "{engine} requires qubit operations; \
+                     run on QuditStatevector / QuditMps or lower with to_qubit_circuit()"
+                )));
+            }
+        }
+        for (_, inst) in &self.instructions {
+            match inst {
+                Instruction::IfElse {
+                    then, otherwise, ..
+                } => {
+                    then.check_qubit_only(engine)?;
+                    otherwise.check_qubit_only(engine)?;
+                }
+                Instruction::While { body, .. } => body.check_qubit_only(engine)?,
+                Instruction::For { passes } => {
+                    for p in passes {
+                        p.check_qubit_only(engine)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Number of classical bits.
@@ -425,7 +684,7 @@ impl Circuit {
     /// parameters, no instructions or global phase).
     pub(crate) fn slice(&self, from: usize, to: usize) -> Circuit {
         Circuit {
-            n_qubits: self.n_qubits,
+            dims: self.dims.clone(),
             ops: self.ops[from..to].to_vec(),
             global_phase: 0.0,
             n_parameters: self.n_parameters,
@@ -446,14 +705,12 @@ impl Circuit {
     /// Append a measurement, reset or classical control after checking its
     /// qubits and bits.
     pub fn push_instruction(&mut self, instruction: Instruction) -> Result<&mut Self, Error> {
+        let n_qubits = self.dims.len();
         let qubit_ok = |q: usize| {
-            if q < self.n_qubits {
+            if q < n_qubits {
                 Ok(())
             } else {
-                Err(Error::QubitOutOfRange {
-                    qubit: q,
-                    n_qubits: self.n_qubits,
-                })
+                Err(Error::QubitOutOfRange { qubit: q, n_qubits })
             }
         };
         let clbit_ok = |c: usize| {
@@ -501,12 +758,12 @@ impl Circuit {
         Ok(self)
     }
 
-    /// A branch or loop body must have this circuit's qubits and at most its
+    /// A branch or loop body must have this circuit's sites and at most its
     /// classical bits.
     fn check_block(&self, body: &Circuit) -> Result<(), Error> {
-        if body.n_qubits != self.n_qubits || body.n_clbits > self.n_clbits {
+        if body.dims != self.dims || body.n_clbits > self.n_clbits {
             return Err(Error::InvalidArgument(
-                "a block must have the circuit's qubits and at most its classical bits".into(),
+                "a block must have the circuit's sites and at most its classical bits".into(),
             ));
         }
         Ok(())
@@ -527,8 +784,9 @@ impl Circuit {
     /// Measure every qubit `q` into classical bit `q`, adding classical bits
     /// if there are fewer than qubits.
     pub fn measure_all(&mut self) -> &mut Self {
-        self.n_clbits = self.n_clbits.max(self.n_qubits);
-        for q in 0..self.n_qubits {
+        let n = self.dims.len();
+        self.n_clbits = self.n_clbits.max(n);
+        for q in 0..n {
             self.measure(q, q);
         }
         self
@@ -558,8 +816,11 @@ impl Circuit {
         then: Circuit,
         otherwise: Option<Circuit>,
     ) -> &mut Self {
-        let otherwise =
-            otherwise.unwrap_or_else(|| Circuit::with_clbits(self.n_qubits, self.n_clbits));
+        let otherwise = otherwise.unwrap_or_else(|| Circuit {
+            dims: self.dims.clone(),
+            n_clbits: self.n_clbits,
+            ..Default::default()
+        });
         self.add_instruction(Instruction::IfElse {
             condition: condition.into(),
             then: Box::new(then),
@@ -624,7 +885,7 @@ impl Circuit {
     /// operations.
     pub(crate) fn empty_like(&self) -> Circuit {
         Circuit {
-            n_qubits: self.n_qubits,
+            dims: self.dims.clone(),
             global_phase: self.global_phase,
             n_parameters: self.n_parameters,
             n_clbits: self.n_clbits,
@@ -634,8 +895,8 @@ impl Circuit {
 
     /// Append a valid operation, keeping its parameter binding if any.
     pub(crate) fn push_with_binding(&mut self, op: Operation, binding: Option<Binding>) {
-        op.validate(self.n_qubits)
-            .expect("operation uses the circuit's qubits");
+        op.validate_dims(&self.dims)
+            .expect("operation uses the circuit's sites");
         if let Some(b) = binding {
             self.bindings.push(Binding {
                 op: self.ops.len(),
@@ -689,7 +950,7 @@ impl Circuit {
             })
             .collect::<Result<_, Error>>()?;
         Ok(Circuit {
-            n_qubits: self.n_qubits,
+            dims: self.dims.clone(),
             ops,
             global_phase: self.global_phase,
             n_parameters: 0,
@@ -699,9 +960,9 @@ impl Circuit {
         })
     }
 
-    /// Number of qubits.
+    /// Number of sites (qubits or qudits).
     pub fn n_qubits(&self) -> usize {
-        self.n_qubits
+        self.dims.len()
     }
 
     /// The operations, in order.
@@ -730,20 +991,27 @@ impl Circuit {
         self.ops.is_empty()
     }
 
-    /// Append an operation after checking its qubits.
+    /// Append an operation after checking its sites and dimensions.
     pub fn push(&mut self, op: Operation) -> Result<&mut Self, Error> {
-        op.validate(self.n_qubits)?;
+        op.validate_dims(&self.dims)?;
         self.ops.push(op);
         Ok(self)
     }
 
-    /// Append every operation of `other`, which must have the same width.
+    /// Append every operation of `other`, which must have the same site
+    /// dimensions.
     pub fn extend(&mut self, other: &Circuit) -> Result<&mut Self, Error> {
-        if other.n_qubits != self.n_qubits {
+        if other.dims.len() != self.dims.len() {
             return Err(Error::QubitCountMismatch {
-                expected: self.n_qubits,
-                found: other.n_qubits,
+                expected: self.dims.len(),
+                found: other.dims.len(),
             });
+        }
+        if other.dims != self.dims {
+            return Err(Error::InvalidArgument(format!(
+                "cannot extend circuit with dims {:?} by circuit with dims {:?}",
+                self.dims, other.dims
+            )));
         }
         let start = self.ops.len();
         self.n_clbits = self.n_clbits.max(other.n_clbits);
@@ -773,7 +1041,7 @@ impl Circuit {
         assert!(self.is_unitary(), "only unitary circuits can be inverted");
         let last = self.ops.len().saturating_sub(1);
         Circuit {
-            n_qubits: self.n_qubits,
+            dims: self.dims.clone(),
             ops: self.ops.iter().rev().map(Operation::inverse).collect(),
             global_phase: -self.global_phase,
             n_parameters: self.n_parameters,
@@ -808,13 +1076,12 @@ impl Circuit {
     /// Fails for circuits with measurements or classical control, and for
     /// controls the circuit acts on or out of range.
     pub fn control(&self, controls: &[usize]) -> Result<Circuit, Error> {
+        self.check_qubit_only("Circuit::control")?;
         self.check_unitary()?;
+        let n_qubits = self.dims.len();
         for (i, &c) in controls.iter().enumerate() {
-            if c >= self.n_qubits {
-                return Err(Error::QubitOutOfRange {
-                    qubit: c,
-                    n_qubits: self.n_qubits,
-                });
+            if c >= n_qubits {
+                return Err(Error::QubitOutOfRange { qubit: c, n_qubits });
             }
             if controls[..i].contains(&c) {
                 return Err(Error::DuplicateQubit(c));
@@ -823,7 +1090,7 @@ impl Circuit {
         let Some((&last, rest)) = controls.split_last() else {
             return Ok(self.clone());
         };
-        let mut out = Circuit::with_clbits(self.n_qubits, self.n_clbits);
+        let mut out = Circuit::with_clbits(n_qubits, self.n_clbits);
         out.n_parameters = self.n_parameters;
         let with =
             |extra: &[usize]| -> Vec<usize> { controls.iter().chain(extra).copied().collect() };
@@ -902,9 +1169,14 @@ impl Circuit {
                     }
                 }
                 Operation::Unitary2 { matrix, qubits } => {
-                    let mut parts = Circuit::new(self.n_qubits);
+                    let mut parts = Circuit::new(n_qubits);
                     parts.ops = decompose_unitary2(matrix, *qubits);
                     out.ops.extend(parts.control(controls)?.ops);
+                }
+                Operation::QuditUnitary1 { .. }
+                | Operation::QuditUnitary2 { .. }
+                | Operation::Evolve { .. } => {
+                    unreachable!("rejected by check_qubit_only")
                 }
             }
         }
@@ -928,8 +1200,8 @@ impl Circuit {
         Ok(out)
     }
 
-    fn add(&mut self, op: Operation) -> &mut Self {
-        if let Err(e) = op.validate(self.n_qubits) {
+    pub(crate) fn add(&mut self, op: Operation) -> &mut Self {
+        if let Err(e) = op.validate_dims(&self.dims) {
             panic!("invalid operation {op:?}: {e}");
         }
         self.ops.push(op);
@@ -1045,21 +1317,34 @@ impl Circuit {
         })
     }
 
-    /// Hadamard.
+    /// Hadamard (for `d = 2`) or single-qudit discrete Fourier transform
+    /// `F_{jk} = exp(2πi j k / d) / √d`.
     pub fn h(&mut self, q: usize) -> &mut Self {
-        self.gate(Gate::H, q)
+        if self.dims.get(q) == Some(&2) {
+            self.gate(Gate::H, q)
+        } else {
+            self.dft(q)
+        }
     }
-    /// Pauli X.
+    /// Pauli X (for `d = 2`) or cyclic shift `|j⟩ → |(j + 1) mod d⟩`.
     pub fn x(&mut self, q: usize) -> &mut Self {
-        self.gate(Gate::X, q)
+        if self.dims.get(q) == Some(&2) {
+            self.gate(Gate::X, q)
+        } else {
+            self.shift(q, 1)
+        }
     }
     /// Pauli Y.
     pub fn y(&mut self, q: usize) -> &mut Self {
         self.gate(Gate::Y, q)
     }
-    /// Pauli Z.
+    /// Pauli Z (for `d = 2`) or clock gate `|j⟩ → exp(2πi j / d) |j⟩`.
     pub fn z(&mut self, q: usize) -> &mut Self {
-        self.gate(Gate::Z, q)
+        if self.dims.get(q) == Some(&2) {
+            self.gate(Gate::Z, q)
+        } else {
+            self.clock(q, 1)
+        }
     }
     /// S gate.
     pub fn s(&mut self, q: usize) -> &mut Self {
@@ -1077,21 +1362,73 @@ impl Circuit {
     pub fn tdg(&mut self, q: usize) -> &mut Self {
         self.gate(Gate::Tdg, q)
     }
-    /// X rotation.
+    /// X rotation `exp(-i θ S_x)` (`s = (d - 1)/2`, matching `RX(θ)` for `d = 2`).
     pub fn rx(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        self.gate_rotation(theta, q, Gate::Rx)
+        let angle = theta.into();
+        if self.dims.get(q) == Some(&2) {
+            self.gate_rotation(angle, q, Gate::Rx)
+        } else {
+            let v = match angle {
+                Angle::Value(v) => v,
+                Angle::Linear { .. } => {
+                    panic!("parametric rotations are only supported on qubit (d=2) sites")
+                }
+            };
+            let d = self.site_dim(q).expect("site out of range");
+            let matrix = qudit_gates::spin_rx_matrix(d, v).expect("invalid angle");
+            self.add(Operation::QuditUnitary1 { target: q, matrix })
+        }
     }
-    /// Y rotation.
+    /// Y rotation `exp(-i θ S_y)` (`s = (d - 1)/2`, matching `RY(θ)` for `d = 2`).
     pub fn ry(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        self.gate_rotation(theta, q, Gate::Ry)
+        let angle = theta.into();
+        if self.dims.get(q) == Some(&2) {
+            self.gate_rotation(angle, q, Gate::Ry)
+        } else {
+            let v = match angle {
+                Angle::Value(v) => v,
+                Angle::Linear { .. } => {
+                    panic!("parametric rotations are only supported on qubit (d=2) sites")
+                }
+            };
+            let d = self.site_dim(q).expect("site out of range");
+            let matrix = qudit_gates::spin_ry_matrix(d, v).expect("invalid angle");
+            self.add(Operation::QuditUnitary1 { target: q, matrix })
+        }
     }
-    /// Z rotation.
+    /// Z rotation `exp(-i θ S_z)` (`s = (d - 1)/2`, matching `RZ(θ)` for `d = 2`).
     pub fn rz(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        self.gate_rotation(theta, q, Gate::Rz)
+        let angle = theta.into();
+        if self.dims.get(q) == Some(&2) {
+            self.gate_rotation(angle, q, Gate::Rz)
+        } else {
+            let v = match angle {
+                Angle::Value(v) => v,
+                Angle::Linear { .. } => {
+                    panic!("parametric rotations are only supported on qubit (d=2) sites")
+                }
+            };
+            let d = self.site_dim(q).expect("site out of range");
+            let matrix = qudit_gates::spin_rz_matrix(d, v).expect("invalid angle");
+            self.add(Operation::QuditUnitary1 { target: q, matrix })
+        }
     }
-    /// Phase gate.
+    /// Phase gate `|j⟩ → exp(i λ j) |j⟩` (matches `P(λ)` for `d = 2`).
     pub fn p(&mut self, lambda: impl Into<Angle>, q: usize) -> &mut Self {
-        self.gate_rotation(lambda, q, Gate::Phase)
+        let angle = lambda.into();
+        if self.dims.get(q) == Some(&2) {
+            self.gate_rotation(angle, q, Gate::Phase)
+        } else {
+            let v = match angle {
+                Angle::Value(v) => v,
+                Angle::Linear { .. } => {
+                    panic!("parametric rotations are only supported on qubit (d=2) sites")
+                }
+            };
+            let d = self.site_dim(q).expect("site out of range");
+            let matrix = qudit_gates::phase_matrix(d, v).expect("invalid angle");
+            self.add(Operation::QuditUnitary1 { target: q, matrix })
+        }
     }
     /// Generic single-qubit rotation.
     pub fn u(&mut self, theta: f64, phi: f64, lambda: f64, q: usize) -> &mut Self {
@@ -1102,21 +1439,54 @@ impl Circuit {
         self.gate(Gate::Unitary(matrix), q)
     }
 
-    /// Controlled X (CNOT).
+    /// Controlled X / CNOT (for `d = 2`) or controlled cyclic shift
+    /// `|a, b⟩ → |a, (b + a) mod d_target⟩`.
     pub fn cx(&mut self, control: usize, target: usize) -> &mut Self {
-        self.controlled(Gate::X, control, target)
+        if self.dims.get(control) == Some(&2) && self.dims.get(target) == Some(&2) {
+            self.controlled(Gate::X, control, target)
+        } else {
+            self.cshift(control, target, 1)
+        }
     }
     /// Controlled Y.
     pub fn cy(&mut self, control: usize, target: usize) -> &mut Self {
         self.controlled(Gate::Y, control, target)
     }
-    /// Controlled Z.
+    /// Controlled Z (for `d = 2`) or generalized `CZ`
+    /// `|a, b⟩ → exp(2πi a b / max(d_a, d_b)) |a, b⟩`.
     pub fn cz(&mut self, control: usize, target: usize) -> &mut Self {
-        self.controlled(Gate::Z, control, target)
+        if self.dims.get(control) == Some(&2) && self.dims.get(target) == Some(&2) {
+            self.controlled(Gate::Z, control, target)
+        } else {
+            let da = self.site_dim(control).expect("control out of range");
+            let db = self.site_dim(target).expect("target out of range");
+            let matrix = qudit_gates::cz_matrix(da, db);
+            self.add(Operation::QuditUnitary2 {
+                sites: [control, target],
+                matrix,
+            })
+        }
     }
-    /// Controlled phase.
+    /// Controlled phase `|a, b⟩ → exp(i λ a b) |a, b⟩` (matches `CP(λ)` for `d = 2`).
     pub fn cp(&mut self, lambda: impl Into<Angle>, control: usize, target: usize) -> &mut Self {
-        self.controlled_rotation(lambda, control, target, Gate::Phase)
+        let angle = lambda.into();
+        if self.dims.get(control) == Some(&2) && self.dims.get(target) == Some(&2) {
+            self.controlled_rotation(angle, control, target, Gate::Phase)
+        } else {
+            let v = match angle {
+                Angle::Value(v) => v,
+                Angle::Linear { .. } => {
+                    panic!("parametric rotations are only supported on qubit (d=2) sites")
+                }
+            };
+            let da = self.site_dim(control).expect("control out of range");
+            let db = self.site_dim(target).expect("target out of range");
+            let matrix = qudit_gates::cphase_matrix(da, db, v).expect("invalid angle");
+            self.add(Operation::QuditUnitary2 {
+                sites: [control, target],
+                matrix,
+            })
+        }
     }
     /// Controlled X rotation.
     pub fn crx(&mut self, theta: impl Into<Angle>, control: usize, target: usize) -> &mut Self {
@@ -1207,17 +1577,21 @@ impl Circuit {
                 "Trotter steps must be at least 1".into(),
             ));
         }
+        let n_qubits = self.dims.len();
         for (_, string) in hamiltonian.terms() {
             for q in string.qubits() {
-                if q >= self.n_qubits {
-                    return Err(Error::QubitOutOfRange {
-                        qubit: q,
-                        n_qubits: self.n_qubits,
-                    });
+                if q >= n_qubits {
+                    return Err(Error::QubitOutOfRange { qubit: q, n_qubits });
+                }
+                if self.dims[q] != 2 {
+                    return Err(Error::InvalidArgument(format!(
+                        "pauli_evolution requires qubit (d=2) sites, got dims[{q}]={}",
+                        self.dims[q]
+                    )));
                 }
             }
         }
-        let terms = commuting_layers(hamiltonian.terms(), self.n_qubits);
+        let terms = commuting_layers(hamiltonian.terms(), n_qubits);
         let dt = time / steps as f64;
         for _ in 0..steps {
             self.product_formula(&terms, dt, order);

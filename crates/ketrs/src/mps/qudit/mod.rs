@@ -13,7 +13,7 @@
 //! - 2-site and GSE-1-site DMRG ([`QuditMps::dmrg`]),
 //! - 2-site and GSE-1-site TDVP ([`QuditMps::tdvp_step`], [`QuditMps::tdvp`]).
 
-mod circuit;
+pub(crate) mod circuit;
 mod dmrg;
 mod effective;
 mod mpo;
@@ -21,12 +21,12 @@ mod scalar;
 mod statevector;
 mod tdvp;
 
-pub use circuit::{QuditCircuit, QuditOp};
 pub use dmrg::{QuditDmrgOptions, QuditDmrgResult};
 pub use mpo::{LocalChain, QuditMpo, QuditMpoDenseSite, QuditMpoEntry, QuditMpoRealSite};
 pub use statevector::QuditStatevector;
 pub use tdvp::{QuditTdvpOptions, QuditTdvpStepOptions};
 
+use crate::circuit::Circuit;
 use crate::error::Error;
 use effective::{HasScratch, expectation_raw};
 use faer::{Mat, MatMut, MatRef, Par};
@@ -158,14 +158,9 @@ impl QuditMps {
         })
     }
 
-    /// Execute `circuit` from its initial computational basis state, keeping at
-    /// most `max_bond` singular values per bond and discarding weight below
-    /// `cutoff`.
-    pub fn from_circuit(
-        circuit: &QuditCircuit,
-        max_bond: usize,
-        cutoff: f64,
-    ) -> Result<Self, Error> {
+    /// Execute `circuit` starting from `|0, …, 0⟩`, keeping at most `max_bond`
+    /// singular values per bond and discarding weight below `cutoff`.
+    pub fn from_circuit(circuit: &Circuit, max_bond: usize, cutoff: f64) -> Result<Self, Error> {
         if max_bond == 0 {
             return Err(Error::InvalidArgument("max_bond must be at least 1".into()));
         }
@@ -174,7 +169,8 @@ impl QuditMps {
                 "cutoff must be finite and non-negative".into(),
             ));
         }
-        let mut mps = Self::product_state(circuit.dims(), circuit.initial_basis())?;
+        let zeros = vec![0usize; circuit.n_sites()];
+        let mut mps = Self::product_state(circuit.dims(), &zeros)?;
         mps.max_bond_cap = max_bond;
         mps.cutoff = cutoff;
         mps.run(circuit)?;
@@ -186,8 +182,16 @@ impl QuditMps {
     ///
     /// Non-adjacent two-qudit gates are routed automatically with exact
     /// mixed-dimension SWAPs (even across sites with differing local
-    /// dimensions), and `QuditOp::Evolve` runs auto-configured TDVP.
-    pub fn run(&mut self, circuit: &QuditCircuit) -> Result<&mut Self, Error> {
+    /// dimensions), and [`Operation::Evolve`](crate::Operation::Evolve) runs
+    /// auto-configured TDVP.
+    pub fn run(&mut self, circuit: &Circuit) -> Result<&mut Self, Error> {
+        circuit.check_unitary()?;
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
         if circuit.dims() != self.dims().as_slice() {
             return Err(Error::InvalidArgument(format!(
                 "circuit dims {:?} do not match MPS dims {:?}",
@@ -195,32 +199,36 @@ impl QuditMps {
                 self.dims()
             )));
         }
-        let max_bond = self.max_bond_cap;
-        let cutoff = self.cutoff;
+        let dims = self.dims();
         for op in circuit.ops() {
-            match op {
-                QuditOp::OneSite { site, matrix } => {
-                    self.apply_one_site_gate(*site, matrix)?;
-                }
-                QuditOp::TwoSite { a, b, matrix } => {
-                    self.apply_two_site_gate(*a, *b, matrix, max_bond, cutoff)?;
-                }
-                QuditOp::Evolve { mpo, time, steps } => {
-                    if *time == 0.0 {
-                        continue;
-                    }
-                    let n_steps =
-                        steps.unwrap_or_else(|| ((time.abs() / 0.05).ceil() as usize).max(1));
-                    let tdvp_opts = QuditTdvpOptions {
-                        max_bond,
-                        cutoff,
-                        ..QuditTdvpOptions::default()
-                    };
-                    self.tdvp(mpo, *time, n_steps, &tdvp_opts)?;
-                }
-            }
+            circuit::dispatch_operation(op, &dims, self)?;
+        }
+        if circuit.global_phase() != 0.0 {
+            self.scale_phase(circuit.global_phase());
         }
         Ok(self)
+    }
+
+    fn scale_phase(&mut self, phase: f64) {
+        if phase == 0.0 {
+            return;
+        }
+        let factor = C64::cis(phase);
+        if factor.im.abs() < 1e-15 {
+            match &mut self.storage {
+                QuditStorage::Real(sites) => {
+                    sites[0].data.iter_mut().for_each(|x| *x *= factor.re);
+                }
+                QuditStorage::Complex(sites) => {
+                    sites[0].data.iter_mut().for_each(|x| *x *= factor.re);
+                }
+            }
+        } else {
+            self.promote_to_complex();
+            if let QuditStorage::Complex(sites) = &mut self.storage {
+                sites[0].data.iter_mut().for_each(|x| *x *= factor);
+            }
+        }
     }
 
     /// Configure the state-level default truncation settings (`max_bond`, `cutoff`)
@@ -1882,5 +1890,39 @@ fn apply_two_site_routed<T: QuditScalar>(
     apply_adjacent_two_site(sites, center, lo, u, max_bond, cutoff);
     for k in lo + 1..hi {
         swap_adjacent_sites(sites, center, k, max_bond, cutoff);
+    }
+}
+
+impl circuit::QuditExecutor for QuditMps {
+    fn exec_one_site(&mut self, site: usize, matrix: &[C64]) -> Result<(), Error> {
+        self.apply_one_site_gate(site, matrix)
+    }
+
+    fn exec_two_site(&mut self, a: usize, b: usize, matrix: &[C64]) -> Result<(), Error> {
+        let max_bond = self.max_bond_cap;
+        let cutoff = self.cutoff;
+        self.apply_two_site_gate(a, b, matrix, max_bond, cutoff)
+    }
+
+    fn exec_phase(&mut self, phase: f64) {
+        self.scale_phase(phase);
+    }
+
+    fn exec_evolve(
+        &mut self,
+        mpo: &QuditMpo,
+        time: f64,
+        steps: Option<usize>,
+    ) -> Result<(), Error> {
+        if time == 0.0 {
+            return Ok(());
+        }
+        let n_steps = steps.unwrap_or_else(|| ((time.abs() / 0.05).ceil() as usize).max(1));
+        let tdvp_opts = QuditTdvpOptions {
+            max_bond: self.max_bond_cap,
+            cutoff: self.cutoff,
+            ..QuditTdvpOptions::default()
+        };
+        self.tdvp(mpo, time, n_steps, &tdvp_opts)
     }
 }

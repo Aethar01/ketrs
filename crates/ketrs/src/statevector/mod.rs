@@ -169,6 +169,7 @@ impl<T: Scalar> DenseState<T> {
     /// Apply every operation in `circuit`, which must have the same width.
     /// Nothing is applied if an operation can't be represented in `T`.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        circuit.check_qubit_only("Statevector")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {

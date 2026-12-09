@@ -1,9 +1,9 @@
 //! Python bindings for mixed-dimension `QuditMps` and `QuditMpo`.
 
-use super::to_py_err;
+use super::{PyCircuit, to_py_err};
 use ketrs::{
-    Complex64 as C64, LocalChain, QuditCircuit, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite,
-    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions,
+    Complex64 as C64, LocalChain, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite, QuditMpoRealSite,
+    QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions,
     QuditTdvpStepOptions,
 };
 use numpy::{
@@ -31,7 +31,7 @@ impl ScalarArg {
 }
 
 /// Extract a 2D NumPy array (`float64` or `complex128`) as row-major `Vec<C64>`.
-fn extract_2d_c64(obj: &Bound<'_, PyAny>, expected_d: usize) -> PyResult<Vec<C64>> {
+pub(crate) fn extract_2d_c64(obj: &Bound<'_, PyAny>, expected_d: usize) -> PyResult<Vec<C64>> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         let shape = arr.shape();
         if shape[0] != expected_d || shape[1] != expected_d {
@@ -502,7 +502,7 @@ fn parse_local_chain(item: &Bound<'_, PyAny>, dims: &[usize]) -> PyResult<LocalC
 #[pyclass(name = "QuditMpo", module = "ketrs", frozen)]
 #[derive(Clone)]
 pub(crate) struct PyQuditMpo {
-    inner: QuditMpo,
+    pub(crate) inner: QuditMpo,
 }
 
 #[pymethods]
@@ -718,12 +718,12 @@ impl PyQuditMps {
         Ok(PyQuditMps { inner })
     }
 
-    /// Run `circuit` from its initial computational-basis state on the MPS engine.
+    /// Run `circuit` starting from `|0, …, 0⟩` on the MPS engine.
     #[staticmethod]
     #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-12))]
     fn from_circuit(
         py: Python<'_>,
-        circuit: PyRef<'_, PyQuditCircuit>,
+        circuit: PyRef<'_, PyCircuit>,
         max_bond: usize,
         cutoff: f64,
     ) -> PyResult<Self> {
@@ -738,7 +738,7 @@ impl PyQuditMps {
     fn run<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
-        circuit: PyRef<'_, PyQuditCircuit>,
+        circuit: PyRef<'_, PyCircuit>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let circ = &circuit.inner;
         let mps = &mut slf.inner;
@@ -1082,249 +1082,7 @@ impl PyQuditMps {
     }
 }
 
-/// A mixed-dimension qudit quantum circuit runnable on any qudit engine
-/// (`QuditStatevector` or `QuditMps`). Builder methods return `self` so calls
-/// chain.
-#[pyclass(name = "QuditCircuit", module = "ketrs", from_py_object)]
-#[derive(Clone)]
-pub(crate) struct PyQuditCircuit {
-    inner: QuditCircuit,
-}
-
-#[pymethods]
-impl PyQuditCircuit {
-    /// Create a circuit on sites with per-site local dimensions `dims`.
-    #[new]
-    fn new(dims: Vec<usize>) -> PyResult<Self> {
-        Ok(PyQuditCircuit {
-            inner: QuditCircuit::new(dims).map_err(to_py_err)?,
-        })
-    }
-
-    #[getter]
-    fn n_sites(&self) -> usize {
-        self.inner.n_sites()
-    }
-
-    #[getter]
-    fn dims(&self) -> Vec<usize> {
-        self.inner.dims().to_vec()
-    }
-
-    /// Set the initial computational-basis state `|indices[0], …, indices[n-1]⟩`.
-    fn set_basis(mut slf: PyRefMut<'_, Self>, indices: Vec<usize>) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.set_basis(indices).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized Pauli-X / cyclic shift gate `X^k |j⟩ = |(j + k) mod d⟩`.
-    #[pyo3(signature = (site, k=1))]
-    fn shift(mut slf: PyRefMut<'_, Self>, site: usize, k: isize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.shift(site, k).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized Pauli-X (`shift(site, 1)`).
-    fn x(mut slf: PyRefMut<'_, Self>, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.x(site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized Pauli-Z / clock gate `Z^k |j⟩ = exp(2πi k j / d) |j⟩`.
-    #[pyo3(signature = (site, k=1))]
-    fn clock(mut slf: PyRefMut<'_, Self>, site: usize, k: isize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.clock(site, k).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized Pauli-Z (`clock(site, 1)`).
-    fn z(mut slf: PyRefMut<'_, Self>, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.z(site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Single-qudit discrete Fourier transform (reduces to Hadamard for `d = 2`).
-    fn dft(mut slf: PyRefMut<'_, Self>, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.dft(site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized Hadamard (`dft(site)`).
-    fn h(mut slf: PyRefMut<'_, Self>, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.h(site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Spin-`s` rotation `exp(-i θ S_x)` (matches qubit `RX(θ)` for `d = 2`).
-    fn rx(mut slf: PyRefMut<'_, Self>, theta: f64, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rx(theta, site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Spin-`s` rotation `exp(-i θ S_y)` (real orthogonal; matches qubit `RY(θ)` for `d = 2`).
-    fn ry(mut slf: PyRefMut<'_, Self>, theta: f64, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.ry(theta, site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Spin-`s` rotation `exp(-i θ S_z)` (matches qubit `RZ(θ)` for `d = 2`).
-    fn rz(mut slf: PyRefMut<'_, Self>, theta: f64, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rz(theta, site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Diagonal phase gate `diag(e^{i phases[0]}, …, e^{i phases[d-1]})`.
-    fn phase(
-        mut slf: PyRefMut<'_, Self>,
-        phases: Vec<f64>,
-        site: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.phase(&phases, site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Arbitrary single-qudit unitary `matrix` (`d_site × d_site`).
-    fn unitary<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        matrix: &Bound<'py, PyAny>,
-        site: usize,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let d = *slf
-            .inner
-            .dims()
-            .get(site)
-            .ok_or_else(|| PyValueError::new_err(format!("site {site} out of range")))?;
-        let data = extract_2d_c64(matrix, d)?;
-        slf.inner.unitary(data, site).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized controlled-shift `|c, t⟩ → |c, (t + k·c) mod d_t⟩`.
-    #[pyo3(signature = (control, target, k=1))]
-    fn cshift(
-        mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
-        k: isize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cshift(control, target, k).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized controlled-X (`cshift(control, target, 1)`).
-    fn cx(
-        mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx(control, target).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Generalized controlled-Z `|c, t⟩ → exp(2πi c t / d_t) |c, t⟩`.
-    fn cz(
-        mut slf: PyRefMut<'_, Self>,
-        control: usize,
-        target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz(control, target).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Controlled phase `|c, t⟩ → exp(i θ c t) |c, t⟩`.
-    fn cphase(
-        mut slf: PyRefMut<'_, Self>,
-        theta: f64,
-        control: usize,
-        target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner
-            .cphase(theta, control, target)
-            .map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Swap two sites of equal local dimension (`d_a == d_b`).
-    fn swap(mut slf: PyRefMut<'_, Self>, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.swap(a, b).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Arbitrary two-qudit unitary on `(a, b)` of shape `(d_a * d_b, d_a * d_b)`.
-    fn two_site_unitary<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        matrix: &Bound<'py, PyAny>,
-        a: usize,
-        b: usize,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let dims = slf.inner.dims();
-        let da = *dims
-            .get(a)
-            .ok_or_else(|| PyValueError::new_err(format!("site {a} out of range")))?;
-        let db = *dims
-            .get(b)
-            .ok_or_else(|| PyValueError::new_err(format!("site {b} out of range")))?;
-        let data = extract_2d_c64(matrix, da * db)?;
-        slf.inner.two_site_unitary(data, a, b).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Continuous-time Hamiltonian evolution `exp(-i H time)` under `mpo`.
-    #[pyo3(signature = (mpo, time, steps=None))]
-    fn evolve<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        mpo: PyRef<'_, PyQuditMpo>,
-        time: f64,
-        steps: Option<usize>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.inner
-            .evolve(mpo.inner.clone(), time, steps)
-            .map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Append every operation of `other` (must have the same `dims`).
-    fn extend<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        other: PyRef<'_, PyQuditCircuit>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.inner.extend(&other.inner).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    /// Return the adjoint (inverse) circuit.
-    fn inverse(&self) -> Self {
-        PyQuditCircuit {
-            inner: self.inner.inverse(),
-        }
-    }
-
-    fn copy(&self) -> Self {
-        self.clone()
-    }
-
-    fn __copy__(&self) -> Self {
-        self.clone()
-    }
-
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.clone()
-    }
-
-    fn __len__(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "QuditCircuit(dims={:?}, ops={})",
-            self.inner.dims(),
-            self.inner.len()
-        )
-    }
-}
-
-/// Exact dense mixed-dimension statevector engine sharing `QuditCircuit` and
+/// Exact dense mixed-dimension statevector engine sharing `Circuit` and
 /// `QuditMpo` with `QuditMps`.
 #[pyclass(name = "QuditStatevector", module = "ketrs")]
 #[derive(Clone)]
@@ -1336,7 +1094,7 @@ pub(crate) struct PyQuditStatevector {
 impl PyQuditStatevector {
     /// Run `circuit` on the exact dense mixed-dimension statevector engine.
     #[staticmethod]
-    fn from_circuit(py: Python<'_>, circuit: PyRef<'_, PyQuditCircuit>) -> PyResult<Self> {
+    fn from_circuit(py: Python<'_>, circuit: PyRef<'_, PyCircuit>) -> PyResult<Self> {
         let circ = &circuit.inner;
         let inner = py
             .detach(|| QuditStatevector::from_circuit(circ))
@@ -1399,7 +1157,7 @@ impl PyQuditStatevector {
     fn run<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
-        circuit: PyRef<'_, PyQuditCircuit>,
+        circuit: PyRef<'_, PyCircuit>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let circ = &circuit.inner;
         let sv = &mut slf.inner;
@@ -1533,7 +1291,6 @@ impl PyQuditStatevector {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyQuditCircuit>()?;
     m.add_class::<PyQuditMpo>()?;
     m.add_class::<PyQuditMps>()?;
     m.add_class::<PyQuditStatevector>()

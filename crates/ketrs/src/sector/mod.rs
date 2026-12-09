@@ -171,6 +171,7 @@ impl<T: Scalar> SectorState<T> {
     /// then checked; nothing is applied if any operation would leave the
     /// sector ([`Error::BreaksSymmetry`]) or isn't representable in `T`.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        circuit.check_qubit_only("SectorStatevector")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits() {
             return Err(Error::QubitCountMismatch {

@@ -74,7 +74,7 @@ pub struct LocalChain {
 ///
 /// Keyed by `(out_bond, p_out)`, listing only keys with at least one nonzero
 /// entry in `active`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CsrTable {
     /// `(out_bond, p_out, start, end)` for every non-empty key.
     pub(crate) active: Vec<(u32, u32, usize, usize)>,
@@ -144,7 +144,7 @@ impl CsrTable {
 
 /// One site of a [`QuditMpo`], storing sparse nonzero entries and pre-indexed
 /// CSR tables for left-to-right and right-to-left contractions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QuditMpoSite {
     pub(crate) left: usize,
     pub(crate) right: usize,
@@ -194,7 +194,7 @@ impl QuditMpoSite {
 /// Each site `i` acts on a local Hilbert space of dimension `d_i` (which may
 /// vary arbitrarily across the chain). Internally stores only nonzero entries
 /// so effective Hamiltonian matvecs skip zero MPO blocks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuditMpo {
     pub(crate) sites: Vec<QuditMpoSite>,
     is_real: bool,

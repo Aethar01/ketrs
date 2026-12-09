@@ -266,11 +266,20 @@ impl AngleArg {
     }
 }
 
-/// A quantum circuit. Builder methods return the circuit, so calls chain.
+/// Constructor spec for `Circuit`: either an `int` qubit count (`d = 2` default)
+/// or a sequence of per-site local dimensions `dims`.
+#[derive(FromPyObject)]
+enum CircuitSpec {
+    Count(usize),
+    Dims(Vec<usize>),
+}
+
+/// A quantum circuit on qubits (`d = 2`, default) or mixed-dimension qudits
+/// (`dims = [d_0, d_1, ...]`). Builder methods return the circuit, so calls chain.
 #[pyclass(name = "Circuit", module = "ketrs", from_py_object)]
 #[derive(Clone)]
-struct PyCircuit {
-    inner: Circuit,
+pub(crate) struct PyCircuit {
+    pub(crate) inner: Circuit,
 }
 
 impl PyCircuit {
@@ -305,9 +314,11 @@ impl PyCircuit {
         mut slf: PyRefMut<'py, Self>,
         angle: &AngleArg,
         qubits: &[usize],
+        allow_qudit: bool,
         build: impl FnOnce(&mut Circuit, Angle),
     ) -> PyResult<PyRefMut<'py, Self>> {
         let n_qubits = slf.inner.n_qubits();
+        let mut all_qubit = true;
         for (i, &q) in qubits.iter().enumerate() {
             if q >= n_qubits {
                 return Err(to_py_err(Error::QubitOutOfRange { qubit: q, n_qubits }));
@@ -315,14 +326,33 @@ impl PyCircuit {
             if qubits[..i].contains(&q) {
                 return Err(to_py_err(Error::DuplicateQubit(q)));
             }
+            if slf.inner.dims()[q] != 2 {
+                all_qubit = false;
+                if !allow_qudit {
+                    return Err(PyValueError::new_err(format!(
+                        "operation on site {q} requires qubit dimension 2, got {}",
+                        slf.inner.dims()[q]
+                    )));
+                }
+            }
         }
         let angle = angle.angle();
-        if let Angle::Linear { parameter, .. } = angle
-            && parameter.index() >= slf.inner.n_parameters()
+        if let Angle::Linear { parameter, .. } = angle {
+            if !all_qubit {
+                return Err(PyValueError::new_err(
+                    "parametric angles are only supported on qubit (d=2) sites",
+                ));
+            }
+            if parameter.index() >= slf.inner.n_parameters() {
+                return Err(PyValueError::new_err(
+                    "parameter does not belong to this circuit",
+                ));
+            }
+        } else if let Angle::Value(v) = angle
+            && !all_qubit
+            && !v.is_finite()
         {
-            return Err(PyValueError::new_err(
-                "parameter does not belong to this circuit",
-            ));
+            return Err(PyValueError::new_err("rotation angle must be finite"));
         }
         build(&mut slf.inner, angle);
         Ok(slf)
@@ -331,13 +361,73 @@ impl PyCircuit {
 
 #[pymethods]
 impl PyCircuit {
-    /// A circuit on `n_qubits` qubits and `n_clbits` classical bits.
+    /// A circuit on `n_qubits` qubits (default `d = 2` per site) or mixed-dimension
+    /// sites `dims`, with optional `n_clbits` classical bits.
     #[new]
-    #[pyo3(signature = (n_qubits, n_clbits=0))]
-    fn new(n_qubits: usize, n_clbits: usize) -> Self {
-        PyCircuit {
-            inner: Circuit::with_clbits(n_qubits, n_clbits),
-        }
+    #[pyo3(signature = (n_qubits=None, n_clbits=0, *, dims=None))]
+    fn new(
+        n_qubits: Option<CircuitSpec>,
+        n_clbits: usize,
+        dims: Option<Vec<usize>>,
+    ) -> PyResult<Self> {
+        let inner = match (n_qubits, dims) {
+            (Some(CircuitSpec::Count(n)), None) => Circuit::with_clbits(n, n_clbits),
+            (Some(CircuitSpec::Dims(d)), None) | (None, Some(d)) => {
+                Circuit::from_dims_with_clbits(d, n_clbits).map_err(to_py_err)?
+            }
+            (None, None) => {
+                return Err(PyValueError::new_err(
+                    "Circuit requires either n_qubits (int) or dims (sequence of ints)",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "pass either positional n_qubits/dims or keyword dims=, not both",
+                ));
+            }
+        };
+        Ok(PyCircuit { inner })
+    }
+
+    /// Create an empty mixed-dimension circuit with per-site local dimensions `dims`.
+    #[staticmethod]
+    #[pyo3(signature = (dims, n_clbits=0))]
+    fn from_dims(dims: Vec<usize>, n_clbits: usize) -> PyResult<Self> {
+        Ok(PyCircuit {
+            inner: Circuit::from_dims_with_clbits(dims, n_clbits).map_err(to_py_err)?,
+        })
+    }
+
+    /// Number of sites (alias of `n_qubits`).
+    #[getter]
+    fn n_sites(&self) -> usize {
+        self.inner.n_sites()
+    }
+
+    /// Per-site local Hilbert-space dimensions `[d_0, d_1, ...]`.
+    #[getter]
+    fn dims(&self) -> Vec<usize> {
+        self.inner.dims().to_vec()
+    }
+
+    /// Whether every site is a qubit (`d = 2`).
+    #[getter]
+    fn is_qubit(&self) -> bool {
+        self.inner.is_qubit()
+    }
+
+    /// Qubit indices assigned to each site by `to_qubit_circuit()`.
+    fn qubit_layout(&self) -> Vec<Vec<usize>> {
+        self.inner.qubit_layout()
+    }
+
+    /// Compile this mixed-dimension circuit into an exact pure-qubit (`d = 2`)
+    /// `Circuit` via binary encoding for qubit engines, optimization, and
+    /// OpenQASM 3 / hardware export.
+    fn to_qubit_circuit(&self) -> PyResult<Self> {
+        Ok(PyCircuit {
+            inner: self.inner.to_qubit_circuit().map_err(to_py_err)?,
+        })
     }
 
     #[getter]
@@ -512,18 +602,38 @@ impl PyCircuit {
         self.inner.set_global_phase(phase);
     }
 
+    fn copy(&self) -> Self {
+        self.clone()
+    }
+
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "Circuit(n_qubits={}, n_clbits={}, ops={}, instructions={})",
-            self.inner.n_qubits(),
-            self.inner.n_clbits(),
-            self.inner.len(),
-            self.inner.instructions().len()
-        )
+        if self.inner.is_qubit() {
+            format!(
+                "Circuit(n_qubits={}, n_clbits={}, ops={}, instructions={})",
+                self.inner.n_qubits(),
+                self.inner.n_clbits(),
+                self.inner.len(),
+                self.inner.instructions().len()
+            )
+        } else {
+            format!(
+                "Circuit(dims={:?}, ops={})",
+                self.inner.dims(),
+                self.inner.len()
+            )
+        }
     }
 
     /// Create a new parameter, usable as any rotation angle (also as
@@ -660,17 +770,48 @@ impl PyCircuit {
         Ok(slf)
     }
 
-    fn h(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::gate(slf, Gate::H, qubit)
+    fn h(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(qubit).map_err(to_py_err)?;
+        slf.inner.h(qubit);
+        Ok(slf)
     }
-    fn x(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::gate(slf, Gate::X, qubit)
+    fn x(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(qubit).map_err(to_py_err)?;
+        slf.inner.x(qubit);
+        Ok(slf)
     }
     fn y(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
         Self::gate(slf, Gate::Y, qubit)
     }
-    fn z(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::gate(slf, Gate::Z, qubit)
+    fn z(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(qubit).map_err(to_py_err)?;
+        slf.inner.z(qubit);
+        Ok(slf)
+    }
+    /// Generalized Pauli-X / cyclic shift `X^k |j⟩ = |(j + k) mod d⟩`.
+    #[pyo3(signature = (site, k=1))]
+    fn shift(mut slf: PyRefMut<'_, Self>, site: usize, k: isize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(site).map_err(to_py_err)?;
+        slf.inner.shift(site, k);
+        Ok(slf)
+    }
+    /// Generalized Pauli-Z / clock gate `Z^k |j⟩ = exp(2πi k j / d) |j⟩`.
+    #[pyo3(signature = (site, k=1))]
+    fn clock(mut slf: PyRefMut<'_, Self>, site: usize, k: isize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(site).map_err(to_py_err)?;
+        slf.inner.clock(site, k);
+        Ok(slf)
+    }
+    /// Single-site discrete Fourier transform (reduces to Hadamard for `d = 2`).
+    fn dft(mut slf: PyRefMut<'_, Self>, site: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(site).map_err(to_py_err)?;
+        slf.inner.dft(site);
+        Ok(slf)
+    }
+    /// Prepare computational basis state `|indices[0], …, indices[n-1]⟩` from `|0…0⟩`.
+    fn set_basis(mut slf: PyRefMut<'_, Self>, indices: Vec<usize>) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.set_basis(&indices).map_err(to_py_err)?;
+        Ok(slf)
     }
     fn s(slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
         Self::gate(slf, Gate::S, qubit)
@@ -685,24 +826,28 @@ impl PyCircuit {
         Self::gate(slf, Gate::Tdg, qubit)
     }
     fn rx(slf: PyRefMut<'_, Self>, theta: AngleArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[qubit], |c, a| {
+        Self::rotation(slf, &theta, &[qubit], true, |c, a| {
             c.rx(a, qubit);
         })
     }
     fn ry(slf: PyRefMut<'_, Self>, theta: AngleArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[qubit], |c, a| {
+        Self::rotation(slf, &theta, &[qubit], true, |c, a| {
             c.ry(a, qubit);
         })
     }
     fn rz(slf: PyRefMut<'_, Self>, theta: AngleArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[qubit], |c, a| {
+        Self::rotation(slf, &theta, &[qubit], true, |c, a| {
             c.rz(a, qubit);
         })
     }
     fn p(slf: PyRefMut<'_, Self>, lam: AngleArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &lam, &[qubit], |c, a| {
+        Self::rotation(slf, &lam, &[qubit], true, |c, a| {
             c.p(a, qubit);
         })
+    }
+    /// Alias for `p(lam, site)`.
+    fn phase(slf: PyRefMut<'_, Self>, lam: AngleArg, site: usize) -> PyResult<PyRefMut<'_, Self>> {
+        Self::p(slf, lam, site)
     }
     fn u(
         slf: PyRefMut<'_, Self>,
@@ -718,23 +863,67 @@ impl PyCircuit {
         };
         Self::gate(slf, gate, qubit)
     }
-    /// Arbitrary single-qubit unitary, given as a 2×2 nested sequence.
-    fn unitary(
-        slf: PyRefMut<'_, Self>,
-        matrix: Matrix2,
+    /// Arbitrary single-site unitary (`d × d` array or nested sequence).
+    fn unitary<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        matrix: &Bound<'py, PyAny>,
         qubit: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::gate(slf, Gate::Unitary(matrix), qubit)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let d = slf.inner.site_dim(qubit).map_err(to_py_err)?;
+        if d == 2
+            && let Ok(m2) = matrix.extract::<Matrix2>()
+        {
+            return Self::gate(slf, Gate::Unitary(m2), qubit);
+        }
+        let data = qudit::extract_2d_c64(matrix, d)?;
+        slf.inner.qudit_unitary(data, qubit).map_err(to_py_err)?;
+        Ok(slf)
     }
 
-    fn cx(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::controlled(slf, Gate::X, control, target)
+    fn cx(
+        mut slf: PyRefMut<'_, Self>,
+        control: usize,
+        target: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(control).map_err(to_py_err)?;
+        slf.inner.site_dim(target).map_err(to_py_err)?;
+        if control == target {
+            return Err(to_py_err(Error::DuplicateQubit(control)));
+        }
+        slf.inner.cx(control, target);
+        Ok(slf)
+    }
+    /// Generalized controlled cyclic shift `|c, t⟩ → |c, (t + k·c) mod d_t⟩`.
+    #[pyo3(signature = (control, target, k=1))]
+    fn cshift(
+        mut slf: PyRefMut<'_, Self>,
+        control: usize,
+        target: usize,
+        k: isize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(control).map_err(to_py_err)?;
+        slf.inner.site_dim(target).map_err(to_py_err)?;
+        if control == target {
+            return Err(to_py_err(Error::DuplicateQubit(control)));
+        }
+        slf.inner.cshift(control, target, k);
+        Ok(slf)
     }
     fn cy(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
         Self::controlled(slf, Gate::Y, control, target)
     }
-    fn cz(slf: PyRefMut<'_, Self>, control: usize, target: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::controlled(slf, Gate::Z, control, target)
+    fn cz(
+        mut slf: PyRefMut<'_, Self>,
+        control: usize,
+        target: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.site_dim(control).map_err(to_py_err)?;
+        slf.inner.site_dim(target).map_err(to_py_err)?;
+        if control == target {
+            return Err(to_py_err(Error::DuplicateQubit(control)));
+        }
+        slf.inner.cz(control, target);
+        Ok(slf)
     }
     fn cp(
         slf: PyRefMut<'_, Self>,
@@ -742,9 +931,18 @@ impl PyCircuit {
         control: usize,
         target: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &lam, &[control, target], |c, a| {
+        Self::rotation(slf, &lam, &[control, target], true, |c, a| {
             c.cp(a, control, target);
         })
+    }
+    /// Alias for `cp(lam, control, target)`.
+    fn cphase(
+        slf: PyRefMut<'_, Self>,
+        lam: AngleArg,
+        control: usize,
+        target: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        Self::cp(slf, lam, control, target)
     }
     fn crx(
         slf: PyRefMut<'_, Self>,
@@ -752,7 +950,7 @@ impl PyCircuit {
         control: usize,
         target: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[control, target], |c, a| {
+        Self::rotation(slf, &theta, &[control, target], false, |c, a| {
             c.crx(a, control, target);
         })
     }
@@ -762,7 +960,7 @@ impl PyCircuit {
         control: usize,
         target: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[control, target], |c, a| {
+        Self::rotation(slf, &theta, &[control, target], false, |c, a| {
             c.cry(a, control, target);
         })
     }
@@ -772,7 +970,7 @@ impl PyCircuit {
         control: usize,
         target: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::rotation(slf, &theta, &[control, target], |c, a| {
+        Self::rotation(slf, &theta, &[control, target], false, |c, a| {
             c.crz(a, control, target);
         })
     }
@@ -869,7 +1067,7 @@ impl PyCircuit {
             pauli = pauli.remap(&map).map_err(to_py_err)?;
         }
         let qubits: Vec<usize> = pauli.qubits().collect();
-        Self::rotation(slf, &theta, &qubits, |c, a| {
+        Self::rotation(slf, &theta, &qubits, false, |c, a| {
             c.pauli_rotation(a, pauli);
         })
     }
@@ -944,6 +1142,35 @@ impl PyCircuit {
                 qubits: [q0, q1],
             },
         )
+    }
+
+    /// Arbitrary two-site unitary on `(a, b)` of shape `(d_a * d_b, d_a * d_b)`
+    /// in tensor basis order `|p_a, p_b⟩`.
+    fn two_site_unitary<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        matrix: &Bound<'py, PyAny>,
+        a: usize,
+        b: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let da = slf.inner.site_dim(a).map_err(to_py_err)?;
+        let db = slf.inner.site_dim(b).map_err(to_py_err)?;
+        let data = qudit::extract_2d_c64(matrix, da * db)?;
+        slf.inner.two_site_unitary(data, a, b).map_err(to_py_err)?;
+        Ok(slf)
+    }
+
+    /// Append continuous-time Hamiltonian evolution `exp(-i H time)` under a `QuditMpo`.
+    #[pyo3(signature = (mpo, time, steps=None))]
+    fn evolve<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        mpo: PyRef<'_, qudit::PyQuditMpo>,
+        time: f64,
+        steps: Option<usize>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner
+            .evolve(mpo.inner.clone(), time, steps)
+            .map_err(to_py_err)?;
+        Ok(slf)
     }
 }
 

@@ -2,8 +2,9 @@
 
 use faer::Mat;
 use ketrs::{
-    Complex64 as C64, LocalChain, QuditCircuit, QuditDmrgOptions, QuditMpo, QuditMpoDenseSite,
-    QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
+    Circuit, Complex64 as C64, LocalChain, Mps, MpsOptions, QuditDmrgOptions, QuditMpo,
+    QuditMpoDenseSite, QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
+    Statevector,
 };
 
 fn zero_mat(d: usize) -> Vec<C64> {
@@ -741,28 +742,19 @@ fn write_one_circuit_run_on_statevector_and_mps_with_zero_tuning() {
     let dims = [2, 3, 4, 2, 3]; // mixed dims, total dim = 144
     let mpo = build_mixed_real_hamiltonian(&dims);
 
-    // Write ONE circuit using standard gates, non-adjacent mixed-dim 2-site gates
-    // (both a < b and a > b), and continuous-time MPO evolution.
-    let mut circ = QuditCircuit::new(dims.to_vec()).unwrap();
-    circ.set_basis(vec![0, 1, 2, 0, 1]).unwrap();
+    // Write ONE unified Circuit using standard gates, non-adjacent mixed-dim
+    // 2-site gates (both a < b and a > b), and continuous-time MPO evolution.
+    let mut circ = Circuit::from_dims(dims.to_vec()).unwrap();
+    circ.set_basis(&[0, 1, 2, 0, 1]).unwrap();
     circ.h(0)
-        .unwrap()
         .ry(0.7, 1)
-        .unwrap()
         .rx(0.4, 2)
-        .unwrap()
         .rz(-0.5, 3)
-        .unwrap()
         .dft(4)
-        .unwrap()
         .cshift(0, 2, 1) // non-adjacent, a < b, across d=3
-        .unwrap()
-        .cphase(0.6, 4, 1) // non-adjacent, a > b, across d=2,4
-        .unwrap()
+        .cp(0.6, 4, 1) // non-adjacent, a > b, across d=2,4
         .cz(1, 3)
-        .unwrap()
         .swap(0, 3) // equal dims (d=2) non-adjacent swap
-        .unwrap()
         .evolve(mpo.clone(), 0.2, None)
         .unwrap();
 
@@ -771,7 +763,7 @@ fn write_one_circuit_run_on_statevector_and_mps_with_zero_tuning() {
     let mps = QuditMps::from_circuit(&circ, 64, 1e-12).unwrap();
 
     let err = vec_diff(&sv.amplitudes(), &mps.to_statevector().unwrap());
-    assert!(err < 1e-6, "QuditCircuit SV vs MPS mismatch: {err}");
+    assert!(err < 1e-6, "unified Circuit SV vs MPS mismatch: {err}");
     assert!((sv.expectation(&mpo).unwrap() - mps.expectation(&mpo).unwrap()).abs() < 1e-7);
 
     // Local probabilities match across both engines.
@@ -783,12 +775,12 @@ fn write_one_circuit_run_on_statevector_and_mps_with_zero_tuning() {
         }
     }
 
-    // Circuit inverse returns to the initial computational basis state.
+    // Circuit inverse returns to |0, …, 0⟩.
     let mut rt = circ.clone();
     rt.extend(&circ.inverse()).unwrap();
     let sv_rt = QuditStatevector::from_circuit(&rt).unwrap();
-    let sv_init = QuditStatevector::product_state(&dims, &[0, 1, 2, 0, 1]).unwrap();
-    assert!(vec_diff(&sv_rt.amplitudes(), &sv_init.amplitudes()) < 1e-10);
+    let sv_zero = QuditStatevector::product_state(&dims, &[0; 5]).unwrap();
+    assert!(vec_diff(&sv_rt.amplitudes(), &sv_zero.amplitudes()) < 1e-10);
 
     // Zero-config ground state: QuditStatevector::ground_state vs QuditMps::dmrg(default).
     let (e_sv, gs_sv) = QuditStatevector::ground_state(&mpo, 1e-12, 500, 0).unwrap();
@@ -830,4 +822,109 @@ fn write_one_circuit_run_on_statevector_and_mps_with_zero_tuning() {
     }
     let ramp_err = vec_diff(&sv_ev.amplitudes(), &mps_ev.to_statevector().unwrap());
     assert!(ramp_err < 1e-4, "auto-GSE tdvp_step error: {ramp_err}");
+}
+
+#[test]
+fn unified_default_qubit_circuit_and_qudit_to_qubit_hardware_lowering() {
+    // 1. Default Circuit::new(3) has dims = [2, 2, 2] and runs identically on
+    //    Statevector, Mps, QuditStatevector, and QuditMps.
+    let mut q_circ = Circuit::new(3);
+    assert!(q_circ.is_qubit());
+    assert_eq!(q_circ.dims(), &[2, 2, 2]);
+    q_circ
+        .h(0)
+        .ry(0.7, 1)
+        .cx(0, 2)
+        .rzz(0.4, 1, 2)
+        .ccx(0, 1, 2)
+        .p(0.3, 1);
+
+    let sv_std = Statevector::from_circuit(&q_circ);
+    let mps_std = Mps::from_circuit(&q_circ, MpsOptions::default()).unwrap();
+    let sv_q = QuditStatevector::from_circuit(&q_circ).unwrap();
+    let mps_q = QuditMps::from_circuit(&q_circ, 16, 1e-12).unwrap();
+
+    // Map QuditStatevector (big-endian site 0..n-1) to Qiskit little-endian Statevector.
+    let q_amps = sv_q.amplitudes();
+    let m_amps = mps_q.to_statevector().unwrap();
+    assert!(vec_diff(&q_amps, &m_amps) < 1e-12);
+    for b0 in 0..2 {
+        for b1 in 0..2 {
+            for b2 in 0..2 {
+                let le = b0 | (b1 << 1) | (b2 << 2);
+                let be = ((b0 * 2) + b1) * 2 + b2;
+                assert!((sv_std.amplitudes()[le] - q_amps[be]).norm() < 1e-12);
+                assert!((mps_std.to_amplitudes()[le] - q_amps[be]).norm() < 1e-12);
+            }
+        }
+    }
+
+    // 2. Mixed-dimension circuit [2, 3, 5] lowers to 1 + 2 + 3 = 6 qubits via
+    //    to_qubit_circuit(), matching native QuditStatevector & QuditMps to 1e-11,
+    //    keeping all padded states at 0, optimizing cleanly, and round-tripping
+    //    through OpenQASM 3!
+    let dims = [2, 3, 5];
+    let mut mixed = Circuit::from_dims(dims.to_vec()).unwrap();
+    assert!(!mixed.is_qubit());
+    mixed.set_basis(&[1, 1, 2]).unwrap();
+    mixed
+        .h(0)
+        .ry(0.6, 1) // 2-qubit Unitary2 path (d = 3)
+        .rx(0.5, 2) // 3-qubit Givens path (d = 5)
+        .p(0.4, 2)
+        .cx(0, 1) // 3-qubit Givens path (2 x 3)
+        .cz(1, 2) // 5-qubit Givens path (3 x 5)
+        .cp(0.3, 0, 2); // 4-qubit Givens path (2 x 5)
+
+    // Qubit-only engines reject mixed-dimension circuits with a helpful error.
+    assert!(Statevector::try_from_circuit(&mixed).is_err());
+    assert!(Mps::from_circuit(&mixed, MpsOptions::default()).is_err());
+    assert!(mixed.to_qasm().is_err());
+
+    let sv_native = QuditStatevector::from_circuit(&mixed).unwrap();
+    let mps_native = QuditMps::from_circuit(&mixed, 32, 1e-12).unwrap();
+    assert!(
+        vec_diff(
+            &sv_native.amplitudes(),
+            &mps_native.to_statevector().unwrap()
+        ) < 1e-12
+    );
+
+    let layout = mixed.qubit_layout();
+    assert_eq!(layout, vec![vec![0], vec![1, 2], vec![3, 4, 5]]);
+
+    let lowered = mixed.to_qubit_circuit().unwrap();
+    assert!(lowered.is_qubit());
+    assert_eq!(lowered.n_qubits(), 6);
+
+    let sv_lowered = Statevector::from_circuit(&lowered);
+    let sv_opt = Statevector::from_circuit(&lowered.optimize());
+    let qasm_src = lowered.to_qasm().unwrap();
+    let qasm_parsed = ketrs::qasm::parse(&qasm_src).unwrap();
+    let sv_qasm = Statevector::from_circuit(&qasm_parsed);
+
+    let native_amps = sv_native.amplitudes();
+    let mut padded_weight = 0.0;
+    for q_idx in 0..(1usize << 6) {
+        let p0 = q_idx & 1;
+        let p1 = (q_idx >> 1) & 3;
+        let p2 = (q_idx >> 3) & 7;
+        if p0 < dims[0] && p1 < dims[1] && p2 < dims[2] {
+            let be = (p0 * dims[1] + p1) * dims[2] + p2;
+            assert!(
+                (sv_lowered.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11,
+                "lowered mismatch at ({p0},{p1},{p2}): {:?} vs {:?}",
+                sv_lowered.amplitudes()[q_idx],
+                native_amps[be]
+            );
+            assert!((sv_opt.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11);
+            assert!((sv_qasm.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11);
+        } else {
+            padded_weight += sv_lowered.amplitudes()[q_idx].norm_sqr();
+        }
+    }
+    assert!(
+        padded_weight < 1e-24,
+        "leaked into padded subspace: {padded_weight}"
+    );
 }

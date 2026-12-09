@@ -171,7 +171,8 @@ impl Circuit {
     /// Return a losslessly optimized equivalent circuit with custom
     /// [`OptimizeOptions`].
     pub fn optimize_with(&self, options: &OptimizeOptions) -> Circuit {
-        if options.level == OptimizationLevel::Level0 {
+        if options.level == OptimizationLevel::Level0 || self.check_qubit_only("optimize").is_err()
+        {
             return self.clone();
         }
         let tol = options.tolerance.max(1e-15);
@@ -692,5 +693,8 @@ fn op_name(op: &Operation) -> &'static str {
             [(_, Pauli::Z), (_, Pauli::X)] | [(_, Pauli::X), (_, Pauli::Z)] => "rzx",
             _ => "pauli_rotation",
         },
+        Operation::QuditUnitary1 { .. } => "qudit_unitary1",
+        Operation::QuditUnitary2 { .. } => "qudit_unitary2",
+        Operation::Evolve { .. } => "evolve",
     }
 }

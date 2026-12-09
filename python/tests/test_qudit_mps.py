@@ -290,9 +290,9 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     dims = [2, 3, 4, 2, 3]
     mpo = build_mixed_mpo(dims)
 
-    # Write ONE circuit once, run on both QuditStatevector and QuditMps.
+    # Write ONE unified Circuit once, run on both QuditStatevector and QuditMps.
     circ = (
-        ketrs.QuditCircuit(dims)
+        ketrs.Circuit(dims)
         .set_basis([0, 1, 2, 0, 1])
         .h(0)
         .ry(0.7, 1)
@@ -306,7 +306,8 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
         .evolve(mpo, 0.2)
     )
     assert circ.dims == dims
-    assert len(circ) == 10
+    assert not circ.is_qubit
+    assert len(circ) == 13  # 3 non-zero basis shifts + 10 gates/evolve
 
     sv = ketrs.QuditStatevector.from_circuit(circ)
     mps = ketrs.QuditMps.from_circuit(circ)
@@ -322,11 +323,11 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     assert s_sv.shape == s_mps.shape == (10_000, len(dims))
     assert s_sv.dtype == s_mps.dtype == np.int64
 
-    # Inverse cancels circuit back to initial basis state.
+    # Inverse cancels circuit back to |0, …, 0⟩.
     rt = circ.copy().extend(circ.inverse())
     sv_rt = ketrs.QuditStatevector.from_circuit(rt)
-    sv_init = ketrs.QuditStatevector.product_state(dims, [0, 1, 2, 0, 1])
-    np.testing.assert_allclose(sv_rt.amplitudes(), sv_init.amplitudes(), atol=1e-10)
+    sv_zero = ketrs.QuditStatevector.product_state(dims, [0] * len(dims))
+    np.testing.assert_allclose(sv_rt.amplitudes(), sv_zero.amplitudes(), atol=1e-10)
 
     # Zero-config ground state on high-d chain (auto picks GSE-1-site for d > 4).
     high_dims = [5, 6, 5]
@@ -344,6 +345,69 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
         sv_ev.evolve(high_mpo, 0.0125)
         mps_ev.tdvp_step(high_mpo, 0.0125)
     np.testing.assert_allclose(mps_ev.to_statevector(), sv_ev.amplitudes(), atol=1e-4)
+
+
+def test_unified_default_qubit_circuit_and_hardware_lowering():
+    # Default Circuit(3) is d=2 qubits and runs across Statevector, MPS,
+    # QuditStatevector, and QuditMps.
+    qc = ketrs.Circuit(3).h(0).ry(0.7, 1).cx(0, 2).rzz(0.4, 1, 2).ccx(0, 1, 2)
+    assert qc.is_qubit
+    assert qc.dims == [2, 2, 2]
+
+    sv_std = ketrs.Statevector.from_circuit(qc).amplitudes()
+    sv_q = ketrs.QuditStatevector.from_circuit(qc).amplitudes()
+    mps_q = ketrs.QuditMps.from_circuit(qc).to_statevector()
+    np.testing.assert_allclose(mps_q, sv_q, atol=1e-12)
+    for b0 in range(2):
+        for b1 in range(2):
+            for b2 in range(2):
+                le = b0 | (b1 << 1) | (b2 << 2)
+                be = ((b0 * 2) + b1) * 2 + b2
+                assert abs(sv_std[le] - sv_q[be]) < 1e-12
+
+    # Mixed-dim Circuit(dims=[2, 3, 5]) lowers to 6 qubits, optimizes, and
+    # round-trips cleanly through OpenQASM 3 for hardware execution.
+    dims = [2, 3, 5]
+    mixed = (
+        ketrs.Circuit(dims=dims)
+        .set_basis([1, 1, 2])
+        .h(0)
+        .ry(0.6, 1)
+        .rx(0.5, 2)
+        .p(0.4, 2)
+        .cx(0, 1)
+        .cz(1, 2)
+        .cp(0.3, 0, 2)
+    )
+    assert mixed.qubit_layout() == [[0], [1, 2], [3, 4, 5]]
+    with pytest.raises(ValueError):
+        ketrs.Statevector.from_circuit(mixed)
+    with pytest.raises(ValueError):
+        mixed.to_qasm()
+
+    sv_native = ketrs.QuditStatevector.from_circuit(mixed).amplitudes()
+    lowered = mixed.to_qubit_circuit()
+    assert lowered.is_qubit
+    assert lowered.n_qubits == 6
+
+    sv_low = ketrs.Statevector.from_circuit(lowered).amplitudes()
+    sv_opt = ketrs.Statevector.from_circuit(lowered.optimize()).amplitudes()
+    qasm = lowered.to_qasm()
+    sv_qasm = ketrs.Statevector.from_circuit(ketrs.from_qasm(qasm)).amplitudes()
+
+    padded_weight = 0.0
+    for q_idx in range(1 << 6):
+        p0 = q_idx & 1
+        p1 = (q_idx >> 1) & 3
+        p2 = (q_idx >> 3) & 7
+        if p0 < dims[0] and p1 < dims[1] and p2 < dims[2]:
+            be = (p0 * dims[1] + p1) * dims[2] + p2
+            assert abs(sv_low[q_idx] - sv_native[be]) < 1e-11
+            assert abs(sv_opt[q_idx] - sv_native[be]) < 1e-11
+            assert abs(sv_qasm[q_idx] - sv_native[be]) < 1e-11
+        else:
+            padded_weight += abs(sv_low[q_idx]) ** 2
+    assert padded_weight < 1e-24
 
 
 def test_validation_errors():
