@@ -13,7 +13,7 @@
 use super::DenseState;
 use super::hamiltonian::{CompiledPauliSum, GroupedPauliSum, Imaginary};
 use super::krylov::{
-    LinearOperator, RecurrenceScratch, axpy, breakdown, combine_basis, norm,
+    LinearOperator, RecurrenceScratch, axpy, breakdown, combine_basis, copy_slice, norm,
     recurrence_with_scratch, scale,
 };
 use crate::error::Error;
@@ -36,7 +36,10 @@ pub(crate) const KRYLOV_CHECK: usize = 8;
 /// precision allows a few times its epsilon instead.
 pub(crate) const STEP_TOLERANCE: f64 = 1e-13;
 /// Keep the Krylov basis when it fits in this many bytes; otherwise replay.
-pub(crate) const BASIS_MEMORY: usize = 2 << 30;
+/// Above ~512 MiB (e.g. ≥20-qubit complex states), allocating and writing
+/// dozens of basis vectors evicts L3 and incurs page-fault overhead that
+/// outweighs replaying the matrix-free recurrence.
+pub(crate) const BASIS_MEMORY: usize = 512 << 20;
 
 impl<T: ComplexScalar> DenseState<T> {
     /// Evolve by `exp(-iHt)`, to about 1e-13 per step (1e-6 in single
@@ -108,7 +111,7 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
             break;
         }
         let inv = T::from_real(1.0 / beta0);
-        v0.copy_from_slice(amps);
+        copy_slice(&mut v0, amps);
         scale(&mut v0, inv);
 
         alphas.clear();
@@ -124,7 +127,7 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
             |_, v, alpha, beta| {
                 if store {
                     if basis_len < basis.len() {
-                        basis[basis_len].copy_from_slice(v);
+                        copy_slice(&mut basis[basis_len], v);
                     } else {
                         basis.push(v.to_vec());
                     }

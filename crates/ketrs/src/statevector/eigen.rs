@@ -145,7 +145,7 @@ pub(crate) struct Ritz<T> {
 /// States whose expected Krylov basis would exceed this budget skip caching up
 /// front and replay the recurrence in Pass 2 instead of allocating and dropping
 /// hundreds of megabytes mid-solve.
-const EIGEN_BASIS_MEMORY: usize = BASIS_MEMORY / 4;
+const EIGEN_BASIS_MEMORY: usize = BASIS_MEMORY;
 
 /// Reusable scratch buffers for partial-pivoted tridiagonal LU factorisation.
 #[derive(Default)]

@@ -60,7 +60,7 @@ pub(crate) fn recurrence_with_scratch<T: Scalar>(
 ) {
     let dim = v0.len();
     debug_assert_eq!(scratch.v.len(), dim);
-    scratch.v.copy_from_slice(v0);
+    copy_slice(&mut scratch.v, v0);
     let mut beta_prev = 0.0;
     for k in 0..max_steps {
         op.apply(&scratch.v, &mut scratch.w);
@@ -173,51 +173,68 @@ pub(crate) fn orthogonalise<T: Scalar>(w: &mut [T], locked: &[&[T]]) {
     }
 }
 
-/// `out ← Σₖ coeffs[k] · basis[k]`, processed in panels of at most `PANEL`
-/// vectors so large states do not thrash the DTLB across dozens of streams.
+/// `out ← Σₖ coeffs[k] · basis[k]`.
+///
+/// For large vectors (`out.len() >= PARALLEL_THRESHOLD`), streams one basis
+/// vector at a time across threads to keep hardware prefetchers and the DTLB
+/// saturated without multi-stream contention; for small cache-resident vectors,
+/// accumulates in chunks so `out` stays in L1.
 pub(crate) fn combine_basis<T: Scalar>(out: &mut [T], coeffs: &[T], basis: &[Vec<T>]) {
-    const PANEL: usize = 8;
-    const CHUNK: usize = 1024;
     let n = coeffs.len().min(basis.len());
     if n == 0 {
         out.fill(T::ZERO);
         return;
     }
-    for (p, (c_panel, b_panel)) in coeffs[..n]
-        .chunks(PANEL)
-        .zip(basis[..n].chunks(PANEL))
-        .enumerate()
-    {
-        let first = p == 0;
-        let accumulate = |offset: usize, dst: &mut [T]| {
-            let len = dst.len();
-            if first {
-                let c0 = c_panel[0];
-                for (o, &s) in dst.iter_mut().zip(&b_panel[0][offset..offset + len]) {
+    if out.len() >= PARALLEL_THRESHOLD {
+        let c0 = coeffs[0];
+        out.par_chunks_mut(BLOCK)
+            .zip(basis[0].par_chunks(BLOCK))
+            .for_each(|(dst, src)| {
+                for (o, &s) in dst.iter_mut().zip(src) {
                     *o = c0 * s;
                 }
-                for (&c, v) in c_panel[1..].iter().zip(&b_panel[1..]) {
-                    for (o, &s) in dst.iter_mut().zip(&v[offset..offset + len]) {
-                        *o += c * s;
-                    }
-                }
-            } else {
-                for (&c, v) in c_panel.iter().zip(b_panel) {
-                    for (o, &s) in dst.iter_mut().zip(&v[offset..offset + len]) {
-                        *o += c * s;
-                    }
-                }
+            });
+        for (&c, v) in coeffs[1..n].iter().zip(&basis[1..n]) {
+            if c == T::ZERO {
+                continue;
             }
-        };
-        if out.len() >= PARALLEL_THRESHOLD {
-            out.par_chunks_mut(CHUNK)
-                .enumerate()
-                .for_each(|(i, chunk)| accumulate(i * CHUNK, chunk));
-        } else {
-            for (i, chunk) in out.chunks_mut(CHUNK).enumerate() {
-                accumulate(i * CHUNK, chunk);
+            out.par_chunks_mut(BLOCK)
+                .zip(v.par_chunks(BLOCK))
+                .for_each(|(dst, src)| {
+                    for (o, &s) in dst.iter_mut().zip(src) {
+                        *o += c * s;
+                    }
+                });
+        }
+    } else {
+        const CHUNK: usize = 1024;
+        for (i, dst) in out.chunks_mut(CHUNK).enumerate() {
+            let offset = i * CHUNK;
+            let len = dst.len();
+            let c0 = coeffs[0];
+            for (o, &s) in dst.iter_mut().zip(&basis[0][offset..offset + len]) {
+                *o = c0 * s;
+            }
+            for (&c, v) in coeffs[1..n].iter().zip(&basis[1..n]) {
+                if c == T::ZERO {
+                    continue;
+                }
+                for (o, &s) in dst.iter_mut().zip(&v[offset..offset + len]) {
+                    *o += c * s;
+                }
             }
         }
+    }
+}
+
+/// Copy `src` into `dst`, parallelising across chunks for large slices.
+pub(crate) fn copy_slice<T: Scalar>(dst: &mut [T], src: &[T]) {
+    if dst.len() >= PARALLEL_THRESHOLD {
+        dst.par_chunks_mut(BLOCK)
+            .zip(src.par_chunks(BLOCK))
+            .for_each(|(d, s)| d.copy_from_slice(s));
+    } else {
+        dst.copy_from_slice(src);
     }
 }
 

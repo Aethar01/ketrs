@@ -255,9 +255,46 @@ impl<T: Scalar> CompiledPauliSum<T> {
         };
         CompiledPauliSum { diagonal, groups }
     }
+}
 
-    /// Fill `out = (Hψ)[offset..offset + out.len()]`.
+/// Add `c * src[k]` into `out[k]` over equal-length contiguous slices.
+#[inline]
+fn axpy_slice<T: Scalar>(out: &mut [T], c: T, src: &[T]) {
+    if c == T::ZERO {
+        return;
+    }
+    for (o, &p) in out.iter_mut().zip(src) {
+        *o += c * p;
+    }
+}
+
+/// Add `c * psi[(offset + k) ^ x]` into `out[k]`.
+#[inline]
+fn axpy_xor<T: Scalar>(out: &mut [T], c: T, psi: &[T], offset: usize, x: usize, low_mask: usize) {
+    if c == T::ZERO {
+        return;
+    }
+    if (x & low_mask) == 0 {
+        let base = offset ^ x;
+        axpy_slice(out, c, &psi[base..base + out.len()]);
+    } else if x <= low_mask {
+        let src = &psi[offset..offset + out.len()];
+        for (k, o) in out.iter_mut().enumerate() {
+            *o += c * src[k ^ x];
+        }
+    } else {
+        for (k, o) in out.iter_mut().enumerate() {
+            *o += c * psi[(offset + k) ^ x];
+        }
+    }
+}
+
+/// Fill `out = (Hψ)[offset..offset + out.len()]`.
+impl<T: Scalar> CompiledPauliSum<T> {
     fn apply_chunk(&self, psi: &[T], offset: usize, out: &mut [T]) {
+        let len = out.len();
+        let aligned = len.is_power_of_two() && offset.is_multiple_of(len);
+        let low_mask = if aligned { len - 1 } else { usize::MAX };
         match &self.diagonal {
             Diagonal::Terms(terms) if terms.is_empty() => out.fill(T::ZERO),
             Diagonal::Terms(terms) => {
@@ -267,8 +304,8 @@ impl<T: Scalar> CompiledPauliSum<T> {
                 }
             }
             Diagonal::Table(table) => {
-                let diag = &table[offset..offset + out.len()];
-                let src = &psi[offset..offset + out.len()];
+                let diag = &table[offset..offset + len];
+                let src = &psi[offset..offset + len];
                 for ((o, &d), &p) in out.iter_mut().zip(diag).zip(src) {
                     *o = T::from_real(d) * p;
                 }
@@ -276,45 +313,140 @@ impl<T: Scalar> CompiledPauliSum<T> {
         }
         for group in &self.groups {
             let x = group.x;
+            let base_i = offset ^ x;
             match &group.coeff {
                 GroupCoeff::Const(c) => {
-                    let c = *c;
-                    for (k, o) in out.iter_mut().enumerate() {
-                        *o += c * psi[(offset + k) ^ x];
-                    }
+                    axpy_xor(out, *c, psi, offset, x, low_mask);
                 }
                 GroupCoeff::SingleTerm { z, c } => {
                     let (z, c) = (*z, *c);
-                    for (k, o) in out.iter_mut().enumerate() {
-                        let i = (offset + k) ^ x;
-                        let coeff = if (i & z).count_ones() & 1 != 0 { -c } else { c };
-                        *o += coeff * psi[i];
+                    if aligned && (z & low_mask) == 0 {
+                        let coeff = if (base_i & z).count_ones() & 1 != 0 { -c } else { c };
+                        axpy_xor(out, coeff, psi, offset, x, low_mask);
+                    } else if aligned && x <= low_mask {
+                        let src = &psi[offset..offset + len];
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let ki = k ^ x;
+                            let i = offset | ki;
+                            let coeff = if (i & z).count_ones() & 1 != 0 { -c } else { c };
+                            *o += coeff * src[ki];
+                        }
+                    } else {
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let i = (offset + k) ^ x;
+                            let coeff = if (i & z).count_ones() & 1 != 0 { -c } else { c };
+                            *o += coeff * psi[i];
+                        }
                     }
                 }
                 GroupCoeff::Bit1 { mask, lut } => {
                     let mask = *mask;
-                    for (k, o) in out.iter_mut().enumerate() {
-                        let i = (offset + k) ^ x;
-                        *o += lut[((i & mask) != 0) as usize] * psi[i];
+                    if aligned && (mask & low_mask) == 0 {
+                        let coeff = lut[((base_i & mask) != 0) as usize];
+                        axpy_xor(out, coeff, psi, offset, x, low_mask);
+                    } else if aligned && x <= low_mask {
+                        let src = &psi[offset..offset + len];
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let ki = k ^ x;
+                            *o += lut[(((offset | ki) & mask) != 0) as usize] * src[ki];
+                        }
+                    } else {
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let i = (offset + k) ^ x;
+                            *o += lut[((i & mask) != 0) as usize] * psi[i];
+                        }
                     }
                 }
                 GroupCoeff::Bit2 { m0, m1, lut } => {
                     let (m0, m1) = (*m0, *m1);
-                    for (k, o) in out.iter_mut().enumerate() {
-                        let i = (offset + k) ^ x;
-                        let idx = (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
-                        *o += lut[idx] * psi[i];
+                    if aligned && ((m0 | m1) & low_mask) == 0 {
+                        let idx = (((base_i & m0) != 0) as usize)
+                            | ((((base_i & m1) != 0) as usize) << 1);
+                        axpy_xor(out, lut[idx], psi, offset, x, low_mask);
+                    } else if aligned && (m1 & low_mask) == 0 {
+                        // `m1` is constant across the chunk while `m0` splits
+                        // the chunk into blocks of length `m0`.
+                        let hi = (((base_i & m1) != 0) as usize) << 1;
+                        let c0 = lut[hi];
+                        let c1 = lut[hi | 1];
+                        if c0 == T::ZERO && c1 == T::ZERO {
+                            continue;
+                        }
+                        let flip0 = (x & m0) != 0;
+                        let (lo_c, hi_c) = if flip0 { (c1, c0) } else { (c0, c1) };
+                        let step = m0 << 1;
+                        let sub_mask = m0 - 1;
+                        let mut b = 0;
+                        while b < len {
+                            if lo_c != T::ZERO {
+                                axpy_xor(
+                                    &mut out[b..b + m0],
+                                    lo_c,
+                                    psi,
+                                    offset + b,
+                                    x,
+                                    sub_mask,
+                                );
+                            }
+                            if hi_c != T::ZERO {
+                                axpy_xor(
+                                    &mut out[b + m0..b + step],
+                                    hi_c,
+                                    psi,
+                                    offset + b + m0,
+                                    x,
+                                    sub_mask,
+                                );
+                            }
+                            b += step;
+                        }
+                    } else if aligned && x <= low_mask {
+                        let src = &psi[offset..offset + len];
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let ki = k ^ x;
+                            let i = offset | ki;
+                            let idx = (((i & m0) != 0) as usize)
+                                | ((((i & m1) != 0) as usize) << 1);
+                            *o += lut[idx] * src[ki];
+                        }
+                    } else {
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let i = (offset + k) ^ x;
+                            let idx = (((i & m0) != 0) as usize)
+                                | ((((i & m1) != 0) as usize) << 1);
+                            *o += lut[idx] * psi[i];
+                        }
                     }
                 }
-                GroupCoeff::Lut { shifts, len, lut } => {
-                    let sh = &shifts[..*len as usize];
-                    for (k, o) in out.iter_mut().enumerate() {
-                        let i = (offset + k) ^ x;
+                GroupCoeff::Lut { shifts, len: n_sh, lut } => {
+                    let sh = &shifts[..*n_sh as usize];
+                    let all_high = aligned && sh.iter().all(|&s| ((1usize << s) & low_mask) == 0);
+                    if all_high {
                         let mut idx = 0usize;
                         for (b, &s) in sh.iter().enumerate() {
-                            idx |= ((i >> s) & 1) << b;
+                            idx |= ((base_i >> s) & 1) << b;
                         }
-                        *o += lut[idx] * psi[i];
+                        axpy_xor(out, lut[idx], psi, offset, x, low_mask);
+                    } else if aligned && x <= low_mask {
+                        let src = &psi[offset..offset + len];
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let ki = k ^ x;
+                            let i = offset | ki;
+                            let mut idx = 0usize;
+                            for (b, &s) in sh.iter().enumerate() {
+                                idx |= ((i >> s) & 1) << b;
+                            }
+                            *o += lut[idx] * src[ki];
+                        }
+                    } else {
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let i = (offset + k) ^ x;
+                            let mut idx = 0usize;
+                            for (b, &s) in sh.iter().enumerate() {
+                                idx |= ((i >> s) & 1) << b;
+                            }
+                            *o += lut[idx] * psi[i];
+                        }
                     }
                 }
                 GroupCoeff::General(terms) => {
@@ -330,6 +462,9 @@ impl<T: Scalar> CompiledPauliSum<T> {
             }
         }
     }
+}
+
+impl<T: Scalar> CompiledPauliSum<T> {
 
     /// `out = H psi`.
     pub(super) fn apply(&self, psi: &[T], out: &mut [T]) {
