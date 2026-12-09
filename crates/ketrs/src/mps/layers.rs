@@ -11,7 +11,7 @@
 //! them runs in parallel. Right-orthonormal tensors are already mixed
 //! canonical with the centre at site 0, so leaving the form is free.
 
-use super::linalg::{matmul, thin_svd};
+use super::linalg::{matmul, matmul_seq, right_svd, right_svd_seq};
 use super::{Mps, Tensor, ZERO, swap_matrix};
 use crate::circuit::{Operation, decompose_pauli_rotation};
 use crate::fusion::local_matrix;
@@ -154,10 +154,6 @@ impl Mps {
             })
             .collect();
         let one = [1.0];
-        let update = |&(i, m): &(usize, &[[C64; 4]; 4])| {
-            let before: &[f64] = if i == 0 { &one } else { &lambda[i - 1] };
-            self.update_bond(i, m, before)
-        };
         // Bond updates are small dense SVDs; only spread them over threads
         // when there's enough work.
         let work: usize = bonds
@@ -168,9 +164,21 @@ impl Mps {
             })
             .sum();
         let updated: Vec<Updated> = if bonds.len() > 1 && work >= PARALLEL_WORK {
-            bonds.par_iter().map(update).collect()
+            bonds
+                .par_iter()
+                .map(|&(i, m)| {
+                    let before: &[f64] = if i == 0 { &one } else { &lambda[i - 1] };
+                    self.update_bond(i, m, before, true)
+                })
+                .collect()
         } else {
-            bonds.iter().map(update).collect()
+            bonds
+                .iter()
+                .map(|&(i, m)| {
+                    let before: &[f64] = if i == 0 { &one } else { &lambda[i - 1] };
+                    self.update_bond(i, m, before, false)
+                })
+                .collect()
         };
         for u in updated {
             self.tensors[u.bond] = u.left;
@@ -187,13 +195,21 @@ impl Mps {
 
     /// Hastings' update of bond `i` by `m`, given the singular values
     /// `before` of bond `i - 1` (`[1]` for the first bond).
-    fn update_bond(&self, i: usize, m: &[[C64; 4]; 4], before: &[f64]) -> Updated {
+    fn update_bond(&self, i: usize, m: &[[C64; 4]; 4], before: &[f64], seq: bool) -> Updated {
         let (a, b) = (&self.tensors[i], &self.tensors[i + 1]);
         let (left, right) = (a.left, b.right);
-        let theta = matmul(a.as_left_matrix(), b.as_right_matrix());
+        let theta = if seq {
+            matmul_seq(a.as_left_matrix(), b.as_right_matrix())
+        } else {
+            matmul(a.as_left_matrix(), b.as_right_matrix())
+        };
         let g = apply_bond_matrix(&theta, m, right);
         let weighted = Mat::<C64>::from_fn(g.nrows(), g.ncols(), |r, c| g[(r, c)] * before[r / 2]);
-        let (_, s, z) = thin_svd(weighted.as_ref());
+        let (s, z) = if seq {
+            right_svd_seq(weighted.as_ref())
+        } else {
+            right_svd(weighted.as_ref())
+        };
         let total: f64 = s.iter().map(|x| x * x).sum();
         let keep = self.bond_to_keep(&s, total);
         let kept: f64 = s[..keep].iter().map(|x| x * x).sum();
@@ -203,7 +219,11 @@ impl Mps {
             1.0
         };
         let z = z.subcols(0, keep);
-        let new_left = matmul(g.as_ref(), z);
+        let new_left = if seq {
+            matmul_seq(g.as_ref(), z)
+        } else {
+            matmul(g.as_ref(), z)
+        };
         let new_left =
             Mat::<C64>::from_fn(new_left.nrows(), keep, |r, c| new_left[(r, c)] * rescale);
         let new_right = z.adjoint().to_owned();
@@ -234,7 +254,7 @@ impl Mps {
             let weighted = Mat::<C64>::from_fn(t.left * 2, right, |r, c| {
                 t.data[r * right + c] * before[r / 2]
             });
-            let (_, s, v) = thin_svd(weighted.as_ref());
+            let (s, v) = right_svd(weighted.as_ref());
             // Directions with no weight carry nothing; drop them.
             let keep = s.iter().take_while(|&&x| x > s[0] * 1e-15).count().max(1);
             let v = v.subcols(0, keep);

@@ -24,9 +24,9 @@ use super::transfer::{
 };
 use crate::error::Error;
 use crate::mps::charges::Charges;
-use crate::mps::dmrg::{Env, update_left, update_right};
+use crate::mps::dmrg::{Env, update_left, update_left_seq, update_right, update_right_seq};
 use crate::mps::linalg::{hermitian_evd, matmul, thin_qr};
-use crate::mps::mpo::{Local, Mpo, Rows, op_entry, pair_keyed, right_keyed};
+use crate::mps::mpo::{Local, Mpo, MpoSite, Rows, op_entry, pair_keyed, right_keyed};
 use crate::mps::{ONE, Tensor, ZERO};
 use crate::observable::PauliSum;
 use crate::statevector::krylov::LinearOperator;
@@ -320,6 +320,26 @@ enum CrossEnvKind<'a> {
     },
 }
 
+fn update_env_left_batch(prev: &[Env], a: &Tensor, w_site: &MpoSite) -> Vec<Env> {
+    if prev.len() <= 1 {
+        prev.iter().map(|e| update_left(e, a, w_site)).collect()
+    } else {
+        prev.par_iter()
+            .map(|e| update_left_seq(e, a, w_site))
+            .collect()
+    }
+}
+
+fn update_env_right_batch(prev: &[Env], a: &Tensor, w_site: &MpoSite) -> Vec<Env> {
+    if prev.len() <= 1 {
+        prev.iter().map(|e| update_right(e, a, w_site)).collect()
+    } else {
+        prev.par_iter()
+            .map(|e| update_right_seq(e, a, w_site))
+            .collect()
+    }
+}
+
 impl<'a> WindowEnvs<'a> {
     /// Compress the complement `opp` once and initialize boundary environments
     /// at `left[0]` and `right[L - 1]`.
@@ -476,8 +496,7 @@ impl<'a> WindowEnvs<'a> {
         if let Some(mpo) = &self.mpo_w {
             let prev = self.hw_left[pos].as_ref().expect("hw_left built");
             let w_site = &mpo.sites[pos];
-            self.hw_left[pos + 1] =
-                Some(prev.par_iter().map(|e| update_left(e, a, w_site)).collect());
+            self.hw_left[pos + 1] = Some(update_env_left_batch(prev, a, w_site));
         }
         let prev_h = self.hopp_left[pos].as_ref().expect("hopp_left built");
         self.hopp_left[pos + 1] = Some(batch_mats_right(prev_h, a, Local::I));
@@ -491,8 +510,7 @@ impl<'a> WindowEnvs<'a> {
                 CrossEnvKind::Mpo { mpo, left, .. } => {
                     let w_site = &mpo.sites[pos];
                     let prev = left[pos].as_ref().expect("cross mpo left built");
-                    left[pos + 1] =
-                        Some(prev.par_iter().map(|e| update_left(e, a, w_site)).collect());
+                    left[pos + 1] = Some(update_env_left_batch(prev, a, w_site));
                 }
             }
         }
@@ -506,11 +524,7 @@ impl<'a> WindowEnvs<'a> {
         if let Some(mpo) = &self.mpo_w {
             let prev = self.hw_right[pos + 1].as_ref().expect("hw_right built");
             let w_site = &mpo.sites[pos + 1];
-            self.hw_right[pos] = Some(
-                prev.par_iter()
-                    .map(|e| update_right(e, a, w_site))
-                    .collect(),
-            );
+            self.hw_right[pos] = Some(update_env_right_batch(prev, a, w_site));
         }
         let prev_h = self.hopp_right[pos + 1].as_ref().expect("hopp_right built");
         self.hopp_right[pos] = Some(batch_mats_left(prev_h, a, Local::I));
@@ -524,11 +538,7 @@ impl<'a> WindowEnvs<'a> {
                 CrossEnvKind::Mpo { mpo, right, .. } => {
                     let w_site = &mpo.sites[pos + 1];
                     let prev = right[pos + 1].as_ref().expect("cross mpo right built");
-                    right[pos] = Some(
-                        prev.par_iter()
-                            .map(|e| update_right(e, a, w_site))
-                            .collect(),
-                    );
+                    right[pos] = Some(update_env_right_batch(prev, a, w_site));
                 }
             }
         }

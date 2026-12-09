@@ -15,7 +15,10 @@ use super::blocks::SiteBlocks;
 use super::charges::{Charges, Label, Sectors, group_cols, group_rows};
 use super::dmrg::noise_room;
 use super::expand::EXPAND_TOLERANCE;
-use super::linalg::{complement_rows, matmul, qr_r, right_svd, thin_svd};
+use super::linalg::{
+    complement_rows_seq, hermitian_psd_evd_desc_seq, matmul, matmul_seq, qr_r_seq, right_svd_seq,
+    thin_svd_seq,
+};
 use super::mpo::Mpo;
 use super::mpo::{left_keyed, right_keyed};
 use super::symmetric::{BlockSvd, Keep};
@@ -89,18 +92,18 @@ fn complement_sectors(parts: &[Part], room: usize, scale: f64) -> Vec<Mat<C64>> 
             let others = if p.basis.nrows() == 0 {
                 Mat::<C64>::identity(n, n)
             } else {
-                complement_rows(p.basis.as_ref())
+                complement_rows_seq(p.basis.as_ref())
             };
             if others.nrows() == 0 || p.rows.nrows() == 0 || room == 0 {
                 return (Vec::new(), Mat::zeros(0, 0), others);
             }
-            let outside = matmul(p.rows.as_ref(), others.adjoint());
+            let outside = matmul_seq(p.rows.as_ref(), others.adjoint());
             let compact = if outside.nrows() > outside.ncols() {
-                qr_r(outside.as_ref())
+                qr_r_seq(outside.as_ref())
             } else {
                 outside
             };
-            let (s, v) = right_svd(compact.as_ref());
+            let (s, v) = right_svd_seq(compact.as_ref());
             (s, v, others)
         })
         .collect();
@@ -283,7 +286,7 @@ pub(super) fn chain_step(
             let e = Mat::<C64>::from_fn(range.len(), part.cols.len(), |x, y| {
                 grown[(range.start + x, part.cols[y])]
             });
-            let g = matmul(part.rows.as_ref(), e.adjoint());
+            let g = matmul_seq(part.rows.as_ref(), e.adjoint());
             let mut at = 0;
             let out: Vec<_> = blocks
                 .iter()
@@ -627,15 +630,14 @@ impl Mps {
                         }
                         at += b.ncols();
                     }
-                    let rho = matmul(stacked.as_ref(), stacked.adjoint());
+                    let rho = matmul_seq(stacked.as_ref(), stacked.adjoint());
                     let project = |m: MatRef<'_, C64>| -> Mat<C64> {
                         let mut out = m.to_owned();
-                        out -= matmul(own.as_ref(), matmul(own.adjoint(), m).as_ref());
+                        out -= matmul_seq(own.as_ref(), matmul_seq(own.adjoint(), m).as_ref());
                         out
                     };
                     let rho = project(project(rho.as_ref()).adjoint().to_owned().as_ref());
-                    let (vectors, weights, _) = thin_svd(rho.as_ref());
-                    (vectors, weights)
+                    hermitian_psd_evd_desc_seq(rho.as_ref())
                 })
                 .collect();
             let mut ranked: Vec<(f64, usize, usize)> = found
@@ -659,8 +661,8 @@ impl Mps {
                     }
                     // Orthonormalise again against θ's basis, for rounding.
                     let mut c = vectors.as_ref().subcols(0, k).to_owned();
-                    c -= matmul(own.as_ref(), matmul(own.adjoint(), c.as_ref()).as_ref());
-                    let (q, sv, _) = thin_svd(c.as_ref());
+                    c -= matmul_seq(own.as_ref(), matmul_seq(own.adjoint(), c.as_ref()).as_ref());
+                    let (q, sv, _) = thin_svd_seq(c.as_ref());
                     let count = sv.iter().take_while(|&&x| x > 0.5).count();
                     q.as_ref().subcols(0, count).to_owned()
                 })

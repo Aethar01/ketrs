@@ -34,7 +34,7 @@ mod symmetric;
 mod symmetric_expand;
 mod tdvp;
 
-use linalg::{matmul, thin_svd};
+use linalg::{matmul, thin_qr, thin_svd};
 
 pub use charges::Charge;
 pub use dmrg::{DmrgOptions, DmrgResult};
@@ -110,6 +110,18 @@ impl Tensor {
         for i in 0..m.nrows() {
             for j in 0..m.ncols() {
                 data.push(m[(i, j)]);
+            }
+        }
+        Tensor { left, right, data }
+    }
+
+    fn from_adjoint_matrix(m: MatRef<'_, C64>, left: usize, right: usize) -> Tensor {
+        debug_assert_eq!(m.nrows() * m.ncols(), left * 2 * right);
+        let (rows, cols) = (m.ncols(), m.nrows());
+        let mut data = Vec::with_capacity(rows * cols);
+        for i in 0..rows {
+            for j in 0..cols {
+                data.push(m[(j, i)].conj());
             }
         }
         Tensor { left, right, data }
@@ -482,29 +494,27 @@ impl Mps {
         while self.center < target {
             let i = self.center;
             let left = self.tensors[i].left;
-            // A = U (S V†): keep U, carry S V† right.
-            let (u, s, v) = thin_svd(self.tensors[i].as_left_matrix());
-            let k = s.len();
-            let carry =
-                Mat::<C64>::from_fn(k, v.nrows(), |r, c| C64::new(s[r], 0.0) * v[(c, r)].conj());
-            self.tensors[i] = Tensor::from_matrix(u.as_ref(), left, k);
+            // A = Q R: keep Q, carry R right.
+            let (q, r) = thin_qr(self.tensors[i].as_left_matrix());
+            let k = q.ncols();
+            self.tensors[i] = Tensor::from_matrix(q.as_ref(), left, k);
             let next = &self.tensors[i + 1];
             let next_right = next.right;
-            let merged = matmul(carry.as_ref(), next.as_right_matrix());
+            let merged = matmul(r.as_ref(), next.as_right_matrix());
             self.tensors[i + 1] = Tensor::from_matrix(merged.as_ref(), k, next_right);
             self.center += 1;
         }
         while self.center > target {
             let i = self.center;
             let right = self.tensors[i].right;
-            // A = (U S) V†: keep V†, carry U S left.
-            let (u, s, v) = thin_svd(self.tensors[i].as_right_matrix());
-            let k = s.len();
-            let carry = Mat::<C64>::from_fn(u.nrows(), k, |r, c| u[(r, c)] * C64::new(s[c], 0.0));
-            self.tensors[i] = Tensor::from_matrix(v.adjoint().to_owned().as_ref(), k, right);
+            // A† = Q R => A = R† Q†: keep Q†, carry R† left.
+            let adj = self.tensors[i].as_right_matrix().adjoint().to_owned();
+            let (q_adj, r_adj) = thin_qr(adj.as_ref());
+            let k = q_adj.ncols();
+            self.tensors[i] = Tensor::from_adjoint_matrix(q_adj.as_ref(), k, right);
             let prev = &self.tensors[i - 1];
             let prev_left = prev.left;
-            let merged = matmul(prev.as_left_matrix(), carry.as_ref());
+            let merged = matmul(prev.as_left_matrix(), r_adj.adjoint());
             self.tensors[i - 1] = Tensor::from_matrix(merged.as_ref(), prev_left, k);
             self.center -= 1;
         }

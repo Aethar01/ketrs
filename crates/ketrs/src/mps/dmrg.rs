@@ -21,7 +21,7 @@
 //! once it stops helping.
 
 use super::envs::Envs;
-use super::linalg::{matmul, thin_svd};
+use super::linalg::{hermitian_psd_evd_desc, matmul, matmul_seq, thin_svd};
 use super::mpo::{Mpo, MpoSite, left_keyed, right_keyed};
 use super::{Absorb, Mps, MpsOptions, Tensor};
 use crate::error::Error;
@@ -319,7 +319,7 @@ impl Mps {
                 out
             };
             let rho = project(project(rho.as_ref()).adjoint().to_owned().as_ref());
-            let (vectors, weights, _) = thin_svd(rho.as_ref());
+            let (vectors, weights) = hermitian_psd_evd_desc(rho.as_ref());
             let count = weights
                 .iter()
                 .take_while(|&&w| w > self.options.cutoff * total)
@@ -470,8 +470,42 @@ pub(super) fn update_left(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
     let y = left_operator(env, a, w);
     let bra = a.as_left_matrix().adjoint();
     Env {
-        blocks: y.par_iter().map(|yb| matmul(bra, yb.as_ref())).collect(),
+        blocks: y
+            .par_iter()
+            .map(|yb| matmul_seq(bra, yb.as_ref()))
+            .collect(),
     }
+}
+
+/// Sequential [`update_left`] for callers already inside a Rayon parallel loop.
+pub(super) fn update_left_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
+    let r = a.right;
+    let l = env.blocks[0].nrows();
+    let x: Vec<Mat<C64>> = env
+        .blocks
+        .iter()
+        .map(|e| matmul_seq(e.as_ref(), a.as_right_matrix()))
+        .collect();
+    let rows = right_keyed(w);
+    let bra = a.as_left_matrix().adjoint();
+    let blocks = (0..w.right)
+        .map(|b| {
+            let mut y = Mat::<C64>::zeros(l * 2, r);
+            for p_out in 0..2 {
+                for &(a_idx, p_in, f) in &rows[b * 2 + p_out] {
+                    for col in 0..r {
+                        let x_col = x[a_idx].col_as_slice(p_in * r + col);
+                        let y_col = y.col_as_slice_mut(col);
+                        for (row, &v) in x_col.iter().enumerate() {
+                            y_col[2 * row + p_out] += f * v;
+                        }
+                    }
+                }
+            }
+            matmul_seq(bra, y.as_ref())
+        })
+        .collect();
+    Env { blocks }
 }
 
 /// The mirror of [`right_operator`]: the MPO site `w` applied to `ket` and
@@ -485,7 +519,7 @@ pub(super) fn left_operator(env: &Env, ket: &Tensor, w: &MpoSite) -> Vec<Mat<C64
     let x: Vec<Mat<C64>> = env
         .blocks
         .par_iter()
-        .map(|e| matmul(e.as_ref(), ket.as_right_matrix()))
+        .map(|e| matmul_seq(e.as_ref(), ket.as_right_matrix()))
         .collect();
     let rows = right_keyed(w);
     (0..w.right)
@@ -514,8 +548,42 @@ pub(super) fn update_right(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
     let y = right_operator(env, a, w);
     let bra = a.as_right_matrix().conjugate();
     Env {
-        blocks: y.par_iter().map(|ya| matmul(bra, ya.transpose())).collect(),
+        blocks: y
+            .par_iter()
+            .map(|ya| matmul_seq(bra, ya.transpose()))
+            .collect(),
     }
+}
+
+/// Sequential [`update_right`] for callers already inside a Rayon parallel loop.
+pub(super) fn update_right_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
+    let l = a.left;
+    let r = env.blocks[0].nrows();
+    let x: Vec<Mat<C64>> = env
+        .blocks
+        .iter()
+        .map(|e| matmul_seq(a.as_left_matrix(), e.transpose()))
+        .collect();
+    let rows = left_keyed(w);
+    let bra = a.as_right_matrix().conjugate();
+    let blocks = (0..w.left)
+        .map(|a_idx| {
+            let mut y = Mat::<C64>::zeros(l, 2 * r);
+            for p_out in 0..2 {
+                for &(c, p_in, f) in &rows[a_idx * 2 + p_out] {
+                    for col in 0..r {
+                        let x_col = x[c].col_as_slice(col);
+                        let y_col = y.col_as_slice_mut(p_out * r + col);
+                        for (row, v) in y_col.iter_mut().enumerate() {
+                            *v += f * x_col[2 * row + p_in];
+                        }
+                    }
+                }
+            }
+            matmul_seq(bra, y.transpose())
+        })
+        .collect();
+    Env { blocks }
 }
 
 /// The MPO site `w` applied to `ket` and contracted with a right
@@ -530,7 +598,7 @@ pub(super) fn right_operator(env: &Env, ket: &Tensor, w: &MpoSite) -> Vec<Mat<C6
     let x: Vec<Mat<C64>> = env
         .blocks
         .par_iter()
-        .map(|e| matmul(ket.as_left_matrix(), e.transpose()))
+        .map(|e| matmul_seq(ket.as_left_matrix(), e.transpose()))
         .collect();
     let rows = left_keyed(w);
     (0..w.left)

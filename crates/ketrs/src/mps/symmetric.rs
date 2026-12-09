@@ -11,7 +11,7 @@
 //! (DMRG, TDVP) keep their environments block-sparse as well.
 
 use super::charges::{Charge, Charges, Groups, Label, Sectors, group_bond, group_cols, group_rows};
-use super::linalg::{matmul, thin_svd};
+use super::linalg::{matmul, thin_qr_seq, thin_svd_seq};
 use super::mpo::Mpo;
 use super::{Absorb, Mps, MpsOptions, Tensor, ZERO, keep_count};
 use crate::error::Error;
@@ -79,7 +79,7 @@ impl BlockSvd {
             .par_iter()
             .map(|(_, r, c)| {
                 let block = Mat::<C64>::from_fn(r.len(), c.len(), |a, b| m[(r[a], c[b])]);
-                thin_svd(block.as_ref())
+                thin_svd_seq(block.as_ref())
             })
             .collect();
         let (mut u, mut s, mut v) = (Vec::new(), Vec::new(), Vec::new());
@@ -195,6 +195,97 @@ impl BlockSvd {
         }
         out
     }
+}
+
+/// Match row and column groups that share the same charge label.
+fn match_groups(rows: Groups, cols: Groups) -> Vec<(Label, Vec<usize>, Vec<usize>)> {
+    let mut matched = Vec::new();
+    let mut col_iter = cols.into_iter().peekable();
+    for (label, r) in rows {
+        while col_iter.next_if(|(l, _)| *l < label).is_some() {}
+        if let Some((_, c)) = col_iter.next_if(|(l, _)| *l == label) {
+            matched.push((label, r, c));
+        }
+    }
+    matched
+}
+
+/// Block-wise thin QR `A = Q R` for a block-diagonal matrix, returning
+/// `(Q, R, new_mid_sectors)` with `Q† Q = I`.
+pub(super) fn block_qr_left(
+    a: MatRef<'_, C64>,
+    rows: Groups,
+    cols: Groups,
+) -> (Mat<C64>, Mat<C64>, Sectors) {
+    let matched = match_groups(rows, cols);
+    let factors: Vec<_> = matched
+        .par_iter()
+        .map(|(_, r, c)| {
+            let block = Mat::<C64>::from_fn(r.len(), c.len(), |x, y| a[(r[x], c[y])]);
+            thin_qr_seq(block.as_ref())
+        })
+        .collect();
+    let width: usize = factors.iter().map(|(q, _)| q.ncols()).sum();
+    let mut q_mat = Mat::<C64>::zeros(a.nrows(), width);
+    let mut r_mat = Mat::<C64>::zeros(width, a.ncols());
+    let mut entries = Vec::with_capacity(matched.len());
+    let mut at = 0;
+    for ((label, r, c), (qb, rb)) in matched.into_iter().zip(factors) {
+        let k = qb.ncols();
+        if k == 0 {
+            continue;
+        }
+        for j in 0..k {
+            for (x, &row) in r.iter().enumerate() {
+                q_mat[(row, at + j)] = qb[(x, j)];
+            }
+            for (y, &col) in c.iter().enumerate() {
+                r_mat[(at + j, col)] = rb[(j, y)];
+            }
+        }
+        entries.push((label, k));
+        at += k;
+    }
+    (q_mat, r_mat, Sectors::new(entries))
+}
+
+/// Block-wise thin LQ `B = L Q` for a block-diagonal matrix, returning
+/// `(L, Q, new_mid_sectors)` with `Q Q† = I`.
+pub(super) fn block_qr_right(
+    b: MatRef<'_, C64>,
+    rows: Groups,
+    cols: Groups,
+) -> (Mat<C64>, Mat<C64>, Sectors) {
+    let matched = match_groups(rows, cols);
+    let factors: Vec<_> = matched
+        .par_iter()
+        .map(|(_, r, c)| {
+            let block_adj = Mat::<C64>::from_fn(c.len(), r.len(), |y, x| b[(r[x], c[y])].conj());
+            thin_qr_seq(block_adj.as_ref())
+        })
+        .collect();
+    let height: usize = factors.iter().map(|(q, _)| q.ncols()).sum();
+    let mut l_mat = Mat::<C64>::zeros(b.nrows(), height);
+    let mut q_mat = Mat::<C64>::zeros(height, b.ncols());
+    let mut entries = Vec::with_capacity(matched.len());
+    let mut at = 0;
+    for ((label, r, c), (q_adj, r_adj)) in matched.into_iter().zip(factors) {
+        let k = q_adj.ncols();
+        if k == 0 {
+            continue;
+        }
+        for j in 0..k {
+            for (x, &row) in r.iter().enumerate() {
+                l_mat[(row, at + j)] = r_adj[(j, x)].conj();
+            }
+            for (y, &col) in c.iter().enumerate() {
+                q_mat[(at + j, col)] = q_adj[(y, j)].conj();
+            }
+        }
+        entries.push((label, k));
+        at += k;
+    }
+    (l_mat, q_mat, Sectors::new(entries))
 }
 
 impl Mps {
@@ -392,16 +483,13 @@ impl Mps {
         let a = self.tensors[i].as_left_matrix();
         let rows = group_rows(&sym.bonds[i], &sym.charges, i);
         let cols = group_bond(&sym.bonds[i + 1]);
-        let svd = BlockSvd::new(a, rows, cols);
-        let counts = svd.counts(Keep::All, &self.options);
-        let basis = svd.left(&counts, None);
-        let carry = svd.right(&counts, Some(1.0));
+        let (basis, carry, sectors) = block_qr_left(a, rows, cols);
         let (left, width) = (self.tensors[i].left, basis.ncols());
         self.tensors[i] = Tensor::from_matrix(basis.as_ref(), left, width);
         let next = &self.tensors[i + 1];
         let merged = matmul(carry.as_ref(), next.as_right_matrix());
         self.tensors[i + 1] = Tensor::from_matrix(merged.as_ref(), width, next.right);
-        self.symmetry.as_mut().unwrap().bonds[i + 1] = svd.sectors(&counts);
+        self.symmetry.as_mut().unwrap().bonds[i + 1] = sectors;
         self.center += 1;
     }
 
@@ -413,25 +501,34 @@ impl Mps {
         let a = self.tensors[i].as_right_matrix();
         let rows = group_bond(&sym.bonds[i]);
         let cols = group_cols(&sym.bonds[i + 1], &sym.charges, i);
-        let svd = BlockSvd::new(a, rows, cols);
-        let counts = svd.counts(keep, &self.options);
-        let (total, kept) = (svd.weight(), svd.kept_weight(&counts));
-        if total > 0.0 && kept < total {
-            self.truncation_error += (total - kept) / total;
-        }
-        let rescale = if kept > 0.0 {
-            (total / kept).sqrt()
-        } else {
-            1.0
+        let (basis, carry, sectors) = match keep {
+            Keep::All => {
+                let (carry, basis, sectors) = block_qr_right(a, rows, cols);
+                (basis, carry, sectors)
+            }
+            Keep::Truncate { .. } => {
+                let svd = BlockSvd::new(a, rows, cols);
+                let counts = svd.counts(keep, &self.options);
+                let (total, kept) = (svd.weight(), svd.kept_weight(&counts));
+                if total > 0.0 && kept < total {
+                    self.truncation_error += (total - kept) / total;
+                }
+                let rescale = if kept > 0.0 {
+                    (total / kept).sqrt()
+                } else {
+                    1.0
+                };
+                let basis = svd.right(&counts, None);
+                let carry = svd.left(&counts, Some(rescale));
+                (basis, carry, svd.sectors(&counts))
+            }
         };
-        let basis = svd.right(&counts, None);
-        let carry = svd.left(&counts, Some(rescale));
         let (right, width) = (self.tensors[i].right, basis.nrows());
         self.tensors[i] = Tensor::from_matrix(basis.as_ref(), width, right);
         let prev = &self.tensors[i - 1];
         let merged = matmul(prev.as_left_matrix(), carry.as_ref());
         self.tensors[i - 1] = Tensor::from_matrix(merged.as_ref(), prev.left, width);
-        self.symmetry.as_mut().unwrap().bonds[i] = svd.sectors(&counts);
+        self.symmetry.as_mut().unwrap().bonds[i] = sectors;
         self.center -= 1;
     }
 

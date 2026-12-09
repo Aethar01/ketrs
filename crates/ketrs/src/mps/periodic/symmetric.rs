@@ -13,7 +13,7 @@ use super::PeriodicMps;
 use crate::error::Error;
 use crate::mps::charges::{Charge, Charges, Groups, Label, Sectors};
 use crate::mps::linalg::{hermitian_evd, matmul};
-use crate::mps::symmetric::{BlockSvd, Keep, MAX_CHARGE_LEAK};
+use crate::mps::symmetric::{BlockSvd, Keep, MAX_CHARGE_LEAK, block_qr_left, block_qr_right};
 use crate::mps::{Absorb, MpsOptions, Tensor, ZERO};
 use faer::{Mat, MatRef};
 use num_complex::Complex64 as C64;
@@ -174,30 +174,7 @@ pub(super) fn qr_left_symmetric(
 ) -> (Mat<C64>, Mat<C64>, Sectors) {
     let rows = sym.group_rows(left, q);
     let cols = crate::mps::charges::group_bond(mid);
-    let svd = BlockSvd::new(a, rows, cols);
-    let counts = svd.counts(Keep::All, &MpsOptions::default());
-    let width: usize = counts.iter().sum();
-    let mut q_mat = Mat::<C64>::zeros(a.nrows(), width);
-    let mut r_mat = Mat::<C64>::zeros(width, a.ncols());
-    let mut at = 0;
-    let mut entries = Vec::new();
-    for (b, &k) in counts.iter().enumerate() {
-        if k == 0 {
-            continue;
-        }
-        for j in 0..k {
-            for (r_idx, &row) in svd.rows[b].iter().enumerate() {
-                q_mat[(row, at + j)] = svd.u[b][(r_idx, j)];
-            }
-            let s_val = svd.s[b][j];
-            for (c_idx, &col) in svd.cols[b].iter().enumerate() {
-                r_mat[(at + j, col)] = svd.v[b][(c_idx, j)].conj() * s_val;
-            }
-        }
-        entries.push((svd.labels[b].clone(), k));
-        at += k;
-    }
-    (q_mat, r_mat, Sectors::new(entries))
+    block_qr_left(a, rows, cols)
 }
 
 /// Block-sparse right orthonormalization of a right matrix `B` of shape
@@ -213,30 +190,7 @@ pub(super) fn qr_right_symmetric(
 ) -> (Mat<C64>, Mat<C64>, Sectors) {
     let rows = crate::mps::charges::group_bond(mid);
     let cols = sym.group_cols(right, q);
-    let svd = BlockSvd::new(b, rows, cols);
-    let counts = svd.counts(Keep::All, &MpsOptions::default());
-    let height: usize = counts.iter().sum();
-    let mut l_mat = Mat::<C64>::zeros(b.nrows(), height);
-    let mut q_mat = Mat::<C64>::zeros(height, b.ncols());
-    let mut at = 0;
-    let mut entries = Vec::new();
-    for (blk, &k) in counts.iter().enumerate() {
-        if k == 0 {
-            continue;
-        }
-        for j in 0..k {
-            let s_val = svd.s[blk][j];
-            for (r_idx, &row) in svd.rows[blk].iter().enumerate() {
-                l_mat[(row, at + j)] = svd.u[blk][(r_idx, j)] * s_val;
-            }
-            for (c_idx, &col) in svd.cols[blk].iter().enumerate() {
-                q_mat[(at + j, col)] = svd.v[blk][(c_idx, j)].conj();
-            }
-        }
-        entries.push((svd.labels[blk].clone(), k));
-        at += k;
-    }
-    (l_mat, q_mat, Sectors::new(entries))
+    block_qr_right(b, rows, cols)
 }
 
 /// Compact layout of a 1-site or 2-site tensor in a symmetric [`PeriodicMps`].

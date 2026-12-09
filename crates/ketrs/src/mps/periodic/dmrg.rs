@@ -22,7 +22,7 @@ use super::symmetric::{qr_left_symmetric, qr_right_symmetric, split_metric_symme
 use super::window::{WindowEnvs, split_hamiltonian_on_window};
 use crate::error::Error;
 use crate::mps::dmrg::{DmrgOptions, DmrgResult, noise_room};
-use crate::mps::linalg::{matmul, thin_qr, thin_svd};
+use crate::mps::linalg::{hermitian_psd_evd_desc, matmul, thin_qr, thin_svd};
 use crate::mps::{Absorb, MpsOptions, Tensor, keep_count};
 use crate::observable::PauliSum;
 use crate::statevector::eigen::EigenOptions;
@@ -788,7 +788,7 @@ impl PeriodicMps {
                     o
                 };
                 let rho = project(project(rho.as_ref()).adjoint().to_owned().as_ref());
-                let (vecs, wts, _) = thin_svd(rho.as_ref());
+                let (vecs, wts) = hermitian_psd_evd_desc(rho.as_ref());
                 for (j, &w) in wts.iter().enumerate() {
                     if w > self.options.cutoff * total {
                         ranked.push((w, g, j));
@@ -900,7 +900,7 @@ impl PeriodicMps {
             o
         };
         let rho = project(project(rho.as_ref()).adjoint().to_owned().as_ref());
-        let (vecs, wts, _) = thin_svd(rho.as_ref());
+        let (vecs, wts) = hermitian_psd_evd_desc(rho.as_ref());
         let cnt = wts
             .iter()
             .take_while(|&&w| w > self.options.cutoff * total)
