@@ -19,6 +19,7 @@ use crate::error::Error;
 use crate::gate::{Gate, Matrix2, Matrix4, adjoint};
 use crate::mps::linalg::{hermitian_evd, symmetric_evd_f64};
 use crate::observable::Pauli;
+use crate::operator::Encoding;
 use faer::Mat;
 use num_complex::Complex64 as C64;
 use std::f64::consts::TAU;
@@ -396,12 +397,22 @@ impl Circuit {
     }
 
     /// Compile this mixed-dimension circuit into an exact pure-qubit
-    /// (`d = 2`) [`Circuit`] via binary encoding.
+    /// (`d = 2`) [`Circuit`] via binary encoding (`Encoding::Binary`).
     ///
-    /// Each site `i` of dimension `d_i` is binary-encoded into
-    /// `k_i = ceil(log2(d_i))` qubits (see [`qubit_layout`](Self::qubit_layout)).
-    /// Unused basis states `d_i ≤ j < 2^{k_i}` are padded with identity so the
-    /// physical subspace is strictly invariant.
+    /// See [`to_qubit_circuit_with`](Self::to_qubit_circuit_with) to choose
+    /// between [`Encoding::Binary`] and [`Encoding::Gray`].
+    pub fn to_qubit_circuit(&self) -> Result<Circuit, Error> {
+        self.to_qubit_circuit_with(Encoding::Binary)
+    }
+
+    /// Compile this mixed-dimension circuit into an exact pure-qubit
+    /// (`d = 2`) [`Circuit`] using `encoding` (`Encoding::Binary` or
+    /// `Encoding::Gray`).
+    ///
+    /// Each site `i` of dimension `d_i` is encoded into `k_i = ceil(log2(d_i))`
+    /// qubits (see [`qubit_layout`](Self::qubit_layout)), mapping basis state
+    /// `|j⟩` to bitstring `encoding.encode(j)` (LSB first). Unused basis states
+    /// are padded with identity so the physical subspace is strictly invariant.
     ///
     /// The resulting pure-qubit circuit can be optimized with
     /// [`Circuit::optimize`], exported to OpenQASM 3 with [`Circuit::to_qasm`]
@@ -409,9 +420,11 @@ impl Circuit {
     /// `Mps`, and `DensityMatrix`.
     ///
     /// Fails if the circuit contains continuous-time [`Operation::Evolve`]
-    /// blocks (which must first be Trotterized into local gates) or
-    /// measurements/resets on non-qubit sites.
-    pub fn to_qubit_circuit(&self) -> Result<Circuit, Error> {
+    /// blocks (use [`Circuit::trotter_evolution`] or
+    /// [`Operator::trotter_qubit_circuit`](crate::Operator::trotter_qubit_circuit)
+    /// to discretize Hamiltonian evolution first) or measurements/resets on
+    /// non-qubit sites.
+    pub fn to_qubit_circuit_with(&self, encoding: Encoding) -> Result<Circuit, Error> {
         if self.is_qubit() && self.ops().iter().all(Operation::is_qubit_op) {
             return Ok(self.clone());
         }
@@ -464,7 +477,7 @@ impl Circuit {
                 }
                 Operation::QuditUnitary1 { target, matrix } => {
                     let d = self.dims()[*target];
-                    let phys: Vec<usize> = (0..d).collect();
+                    let phys: Vec<usize> = (0..d).map(|j| encoding.encode(j)).collect();
                     let phase = lower_subspace_unitary(&mut out, &layout[*target], &phys, matrix)?;
                     if phase != 0.0 {
                         let gp = out.global_phase() + phase;
@@ -483,8 +496,9 @@ impl Circuit {
                     qs.extend_from_slice(&layout[*a]);
                     let mut phys = Vec::with_capacity(da * db);
                     for pa in 0..da {
+                        let ea = encoding.encode(pa);
                         for pb in 0..db {
-                            phys.push((pa << kb) | pb);
+                            phys.push((ea << kb) | encoding.encode(pb));
                         }
                     }
                     let phase = lower_subspace_unitary(&mut out, &qs, &phys, matrix)?;
@@ -496,8 +510,7 @@ impl Circuit {
                 Operation::Evolve { .. } => {
                     return Err(Error::InvalidArgument(
                         "cannot lower continuous-time MPO evolve() directly to discrete qubit \
-                         gates; decompose the Hamiltonian evolution into local gates / Trotter \
-                         steps first"
+                         gates; use trotter_evolution or Operator::trotter_qubit_circuit"
                             .into(),
                     ));
                 }
