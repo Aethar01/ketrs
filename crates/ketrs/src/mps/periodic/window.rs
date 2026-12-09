@@ -1202,7 +1202,7 @@ impl LocalProblem {
                     u
                 };
                 let ritz = gpu.lowest(&u0, options)?;
-                return Ok((ritz, Some(f64::INFINITY)));
+                return Ok((ritz, None));
             }
             if self.short_ring || dim <= 16 {
                 let (ritz, init_e) = super::solver::solve_generalized_lowest(
@@ -1214,7 +1214,7 @@ impl LocalProblem {
                     options,
                     null_tol,
                 )?;
-                return Ok((ritz, Some(init_e)));
+                return Ok((ritz, init_e));
             }
             let nrm = crate::statevector::krylov::norm(v0);
             let u0: Vec<C64> = if nrm > 0.0 {
@@ -1230,14 +1230,14 @@ impl LocalProblem {
                 options.tolerance,
                 dim.min(options.max_iterations).min(64),
             );
-            let e0 = if nrm > 0.0 { init_e } else { f64::INFINITY };
+            let e0 = (nrm > 0.0).then_some(init_e);
             return Ok((
                 crate::statevector::eigen::Ritz {
                     value,
                     vector,
                     converged,
                 },
-                Some(e0),
+                e0,
             ));
         }
         if let Some(proj) = BondMetricProjector::try_build(self, null_tol.max(1e-10)) {
@@ -1264,7 +1264,11 @@ impl LocalProblem {
             // tolerance, modes dropped from `N_bond` can still have non-zero
             // weight under full `(H, N)`. Signal `None` so callers verify
             // monotonicity against the full operators.
-            let exact_e0 = if null_tol > 1e-9 { None } else { Some(init_e) };
+            let exact_e0 = if null_tol > 1e-9 || !init_e.is_finite() {
+                None
+            } else {
+                Some(init_e)
+            };
             return Ok((ritz, exact_e0));
         }
         let (ritz, init_e) = super::solver::solve_generalized_lowest(
@@ -1276,7 +1280,7 @@ impl LocalProblem {
             options,
             null_tol,
         )?;
-        Ok((ritz, Some(init_e)))
+        Ok((ritz, init_e))
     }
 
     /// Evolve `i Ñ dx/dt = H̃ x` in place for time `dt`. Uses exact bond-metric

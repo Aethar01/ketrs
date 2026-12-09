@@ -43,8 +43,9 @@ const DAVIDSON_RESTART_KEEP: usize = 6;
 
 /// Solve `H x = E N x` for the lowest eigenpair in the positive range of `N`,
 /// starting from `v0` (which must satisfy `v0† N v0 > 0`).
-/// Returns `(ritz, init_energy)` where `init_energy` is `v0† H v0 / v0† N v0`
-/// (or `f64::INFINITY` if not computed / `v0` lies in `ker(N)`).
+/// Returns `(ritz, init_energy)` where `init_energy` is `Some(v0† H v0 / v0† N v0)`
+/// when evaluated (or `None` if `n_is_identity` skipped evaluating `v0† H v0`
+/// or `v0` lies in `ker(N)`).
 /// If `n_is_identity` is true, delegates directly to standard Lanczos.
 pub(super) fn solve_generalized_lowest(
     h_op: &impl LinearOperator<C64>,
@@ -54,7 +55,7 @@ pub(super) fn solve_generalized_lowest(
     n_diag: Option<&[f64]>,
     options: &EigenOptions,
     null_tol: f64,
-) -> Result<(Ritz<C64>, f64), Error> {
+) -> Result<(Ritz<C64>, Option<f64>), Error> {
     let dim = v0.len();
     if dim == 0 {
         return Err(Error::InvalidArgument("empty local vector".into()));
@@ -66,7 +67,7 @@ pub(super) fn solve_generalized_lowest(
             u0.iter_mut().for_each(|a| *a /= nrm);
         }
         let ritz = lanczos_lowest_from(h_op, &u0, &[], options)?;
-        return Ok((ritz, f64::INFINITY));
+        return Ok((ritz, None));
     }
 
     if dim <= DIRECT_DIM {
@@ -82,7 +83,7 @@ fn solve_direct(
     n_op: &impl LinearOperator<C64>,
     v0: &[C64],
     null_tol: f64,
-) -> Result<(Ritz<C64>, f64), Error> {
+) -> Result<(Ritz<C64>, Option<f64>), Error> {
     let dim = v0.len();
     let mut h_mat = Mat::<C64>::zeros(dim, dim);
     let mut n_mat = Mat::<C64>::zeros(dim, dim);
@@ -121,7 +122,7 @@ fn solve_direct(
                 vector: v0.to_vec(),
                 converged: true,
             },
-            f64::INFINITY,
+            None,
         ));
     }
     let thresh = null_tol.max(NULL_TOL) * max_n;
@@ -138,7 +139,7 @@ fn solve_direct(
                 vector: v0.to_vec(),
                 converged: true,
             },
-            f64::INFINITY,
+            None,
         ));
     }
     let r = kept.len();
@@ -176,10 +177,10 @@ fn solve_direct(
         h0 += (vi_conj * h_acc).re;
         n0 += (vi_conj * n_acc).re;
     }
-    let mut init_e = f64::INFINITY;
+    let mut init_e = None;
     if n0 > thresh * norm(v0).powi(2) {
         let e_v0 = h0 / n0;
-        init_e = e_v0;
+        init_e = Some(e_v0);
         if e0 > e_v0 + 1e-11 {
             let scale = 1.0 / n0.sqrt();
             let v0_norm: Vec<C64> = v0.iter().map(|&a| a * scale).collect();
@@ -213,7 +214,7 @@ fn solve_davidson(
     n_diag: Option<&[f64]>,
     options: &EigenOptions,
     null_tol: f64,
-) -> Result<(Ritz<C64>, f64), Error> {
+) -> Result<(Ritz<C64>, Option<f64>), Error> {
     let dim = v0.len();
     let thresh_rel = null_tol.max(NULL_TOL);
     let max_iters = options.max_iterations.min(36);
@@ -232,11 +233,7 @@ fn solve_davidson(
     n_op.apply(&v_init, &mut nv0);
     let init_n_quad = dot(&v_init, &nv0).re;
     let init_h_quad = dot(&v_init, &hv0).re;
-    let init_energy = if init_n_quad > 1e-15 {
-        init_h_quad / init_n_quad
-    } else {
-        f64::INFINITY
-    };
+    let init_energy = (init_n_quad > 1e-15).then(|| init_h_quad / init_n_quad);
 
     let mut basis: Vec<Vec<C64>> = vec![v_init.clone()];
     let mut h_basis: Vec<Vec<C64>> = vec![hv0];
@@ -248,7 +245,7 @@ fn solve_davidson(
     n_sub[(0, 0)] = C64::new(init_n_quad, 0.0);
     let mut sub_filled = 1usize;
 
-    let mut best_e = init_energy;
+    let mut best_e = init_energy.unwrap_or(f64::INFINITY);
     let mut best_x = if init_n_quad > 1e-15 {
         let s = 1.0 / init_n_quad.sqrt();
         v_init.iter().map(|&a| a * s).collect()
@@ -257,7 +254,7 @@ fn solve_davidson(
     };
     let mut converged = false;
 
-    for _iter in 0..max_iters {
+    for iter in 0..max_iters {
         let m = basis.len();
         // Incrementally fill only newly added columns `sub_filled .. m`.
         for col in sub_filled..m {
@@ -344,7 +341,7 @@ fn solve_davidson(
         let res_norm = norm(&res);
         let scale = norm(&hx).max(e_ritz.abs() * norm(&nx)).max(1.0);
         if res_norm <= options.tolerance.max(1e-12) * scale
-            || (_iter >= 5
+            || (iter >= 5
                 && (prev_best_e - best_e).abs() <= 1e-12 * (best_e.abs() + 1.0)
                 && res_norm <= 1e-4 * scale)
         {
@@ -413,10 +410,14 @@ fn solve_davidson(
             break;
         }
 
+        if iter + 1 >= max_iters {
+            break;
+        }
+
         if basis.len() >= DAVIDSON_MAX_SUBSPACE {
             // Thick restart: keep the lowest Ritz vectors + new direction `w`,
             // combining existing `h_basis`/`n_basis` linearly without re-applying
-            // `h_op` or `n_op`.
+            // `h_op` or `n_op` unless MGS suffers severe cancellation.
             let keep_ritz = DAVIDSON_RESTART_KEEP.min(r);
             let mut new_basis: Vec<Vec<C64>> = Vec::with_capacity(keep_ritz + 1);
             let mut new_h_basis: Vec<Vec<C64>> = Vec::with_capacity(keep_ritz + 1);
@@ -439,6 +440,7 @@ fn solve_davidson(
                         nrv[j] += ci * n_basis[i][j];
                     }
                 }
+                let raw_norm = norm(&rv);
                 // Orthonormalise against previously added restart vectors,
                 // carrying `hrv` and `nrv` along linearly.
                 for _ in 0..2 {
@@ -454,16 +456,22 @@ fn solve_davidson(
                 let nrm = norm(&rv);
                 if nrm > 1e-13 {
                     let inv = 1.0 / nrm;
-                    for j in 0..dim {
-                        rv[j] *= inv;
-                        hrv[j] *= inv;
-                        nrv[j] *= inv;
+                    rv.iter_mut().for_each(|a| *a *= inv);
+                    if nrm < 1e-4 * raw_norm {
+                        h_op.apply(&rv, &mut hrv);
+                        n_op.apply(&rv, &mut nrv);
+                    } else {
+                        for j in 0..dim {
+                            hrv[j] *= inv;
+                            nrv[j] *= inv;
+                        }
                     }
                     new_basis.push(rv);
                     new_h_basis.push(hrv);
                     new_n_basis.push(nrv);
                 }
             }
+            let raw_w_norm = norm(&w);
             for _ in 0..2 {
                 for idx in 0..new_basis.len() {
                     let proj = dot(&new_basis[idx], &w);
@@ -477,10 +485,15 @@ fn solve_davidson(
             let wn = norm(&w);
             if wn > 1e-13 {
                 let inv = 1.0 / wn;
-                for j in 0..dim {
-                    w[j] *= inv;
-                    hw[j] *= inv;
-                    nw[j] *= inv;
+                w.iter_mut().for_each(|a| *a *= inv);
+                if wn < 1e-4 * raw_w_norm {
+                    h_op.apply(&w, &mut hw);
+                    n_op.apply(&w, &mut nw);
+                } else {
+                    for j in 0..dim {
+                        hw[j] *= inv;
+                        nw[j] *= inv;
+                    }
                 }
                 new_basis.push(w);
                 new_h_basis.push(hw);
