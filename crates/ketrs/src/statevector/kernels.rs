@@ -625,16 +625,37 @@ pub(super) enum PairOp<T> {
 }
 
 impl<T: Scalar> PairOp<T> {
-    fn new(m: &[[C64; 2]; 2]) -> Option<Self> {
-        let m = convert_matrix::<T, 2>(m)?;
-        Some(if m[0][1] == T::ZERO && m[1][0] == T::ZERO {
+    pub(super) fn new(m: &[[C64; 2]; 2]) -> Option<Self> {
+        Some(Self::from_matrix(convert_matrix::<T, 2>(m)?))
+    }
+
+    pub(super) fn from_matrix(m: [[T; 2]; 2]) -> Self {
+        if m[0][1] == T::ZERO && m[1][0] == T::ZERO {
             PairOp::Diagonal(m[0][0], m[1][1])
         } else if m[0][0] == T::ZERO && m[1][1] == T::ZERO && m[0][1] == T::ONE && m[1][0] == T::ONE
         {
             PairOp::Flip
         } else {
             PairOp::General(m)
-        })
+        }
+    }
+
+    /// Apply `self` followed by `next`: matrix product `next · self`.
+    pub(super) fn compose(&self, next: &Self) -> Self {
+        if let (&PairOp::Diagonal(a0, a1), &PairOp::Diagonal(b0, b1)) = (self, next) {
+            return PairOp::Diagonal(b0 * a0, b1 * a1);
+        }
+        let (a, b) = (self.matrix(), next.matrix());
+        Self::from_matrix([
+            [
+                b[0][0] * a[0][0] + b[0][1] * a[1][0],
+                b[0][0] * a[0][1] + b[0][1] * a[1][1],
+            ],
+            [
+                b[1][0] * a[0][0] + b[1][1] * a[1][0],
+                b[1][0] * a[0][1] + b[1][1] * a[1][1],
+            ],
+        ])
     }
 
     /// The matrix.
@@ -671,7 +692,7 @@ pub(super) enum QuadOp<T> {
 }
 
 impl<T: Scalar> QuadOp<T> {
-    fn new(m: &[[C64; 4]; 4]) -> Option<Self> {
+    pub(super) fn new(m: &[[C64; 4]; 4]) -> Option<Self> {
         let m = convert_matrix::<T, 4>(m)?;
         let diagonal = (0..4).all(|r| (0..4).all(|c| r == c || m[r][c] == T::ZERO));
         Some(if diagonal {

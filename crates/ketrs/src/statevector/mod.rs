@@ -20,7 +20,7 @@ pub use eigen::{EigenOptions, Eigenstate};
 use crate::circuit::{Circuit, Operation};
 use crate::error::Error;
 use crate::scalar::Scalar;
-use kernels::Prepared;
+use kernels::{PairOp, Prepared, QuadOp};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -132,12 +132,18 @@ impl<T: Scalar> DenseState<T> {
 
     /// Measurement probabilities `|ψᵢ|²` for each basis state.
     pub fn probabilities(&self) -> Vec<f64> {
-        self.amps.iter().map(|a| a.norm_sqr()).collect()
+        if self.amps.len() >= kernels::PARALLEL_THRESHOLD {
+            self.amps.par_iter().map(|a| a.norm_sqr()).collect()
+        } else {
+            self.amps.iter().map(|a| a.norm_sqr()).collect()
+        }
     }
 
     /// The squared norm `⟨ψ|ψ⟩`.
     pub fn norm_sqr(&self) -> f64 {
-        self.amps.iter().map(|a| a.norm_sqr()).sum()
+        hamiltonian::chunked_sum(self.amps.len(), |range| {
+            self.amps[range].iter().map(|a| a.norm_sqr()).sum::<f64>()
+        })
     }
 
     /// The inner product `⟨self|other⟩`.
@@ -199,9 +205,16 @@ impl<T: Scalar> DenseState<T> {
         } else {
             prepare(circuit.ops())?
         };
+        let prepared = fuse_single_qubit(prepared, self.n_qubits);
         kernels::run(&mut self.amps, &prepared);
         if phase != T::ONE {
-            self.amps.par_iter_mut().for_each(|a| *a *= phase);
+            if self.amps.len() >= kernels::PARALLEL_THRESHOLD {
+                self.amps
+                    .par_chunks_mut(kernels::BLOCK)
+                    .for_each(|chunk| T::scale_slice(chunk, phase));
+            } else {
+                T::scale_slice(&mut self.amps, phase);
+            }
         }
         Ok(())
     }
@@ -210,18 +223,40 @@ impl<T: Scalar> DenseState<T> {
     /// the tiled kernels (so runs of them on few qubits share passes over
     /// memory).
     pub(crate) fn apply_steps(&mut self, steps: &[Step]) -> Result<(), Error> {
+        let not_real = || Error::NotReal("matrix has complex entries".into());
         let prepared = steps
             .iter()
             .map(|step| match step {
                 Step::Gate(op) => Prepared::new(op),
-                Step::Matrix { qubits, matrix } => {
-                    let matrix = matrix
-                        .iter()
-                        .map(|&c| T::from_complex(c))
-                        .collect::<Option<Vec<T>>>()
-                        .ok_or_else(|| Error::NotReal("matrix has complex entries".into()))?;
-                    Ok(Prepared::dense(qubits, &matrix))
-                }
+                Step::Matrix { qubits, matrix } => match qubits[..] {
+                    [target] => {
+                        assert_eq!(matrix.len(), 4);
+                        let m = [[matrix[0], matrix[1]], [matrix[2], matrix[3]]];
+                        Ok(Prepared::Pair {
+                            op: PairOp::new(&m).ok_or_else(not_real)?,
+                            target,
+                        })
+                    }
+                    [q0, q1] => {
+                        assert_eq!(matrix.len(), 16);
+                        let m: [[C64; 4]; 4] = std::array::from_fn(|r| {
+                            std::array::from_fn(|c| matrix[r * 4 + c])
+                        });
+                        Ok(Prepared::Quad {
+                            op: QuadOp::new(&m).ok_or_else(not_real)?,
+                            q0,
+                            q1,
+                        })
+                    }
+                    _ => {
+                        let matrix = matrix
+                            .iter()
+                            .map(|&c| T::from_complex(c))
+                            .collect::<Option<Vec<T>>>()
+                            .ok_or_else(not_real)?;
+                        Ok(Prepared::dense(qubits, &matrix))
+                    }
+                },
             })
             .collect::<Result<Vec<_>, _>>()?;
         kernels::run(&mut self.amps, &prepared);
@@ -294,6 +329,40 @@ fn relabel_swaps(circuit: &Circuit) -> Cow<'_, Circuit> {
 
 fn prepare<T: Scalar>(ops: &[Operation]) -> Result<Vec<Prepared<T>>, Error> {
     ops.iter().map(Prepared::new).collect()
+}
+
+/// Merge consecutive single-qubit `Prepared::Pair` operations acting on the
+/// same qubit (when no intervening operation touches that qubit).
+fn fuse_single_qubit<T: Scalar>(ops: Vec<Prepared<T>>, n_qubits: usize) -> Vec<Prepared<T>> {
+    if ops.len() < 2 || n_qubits == 0 {
+        return ops;
+    }
+    let mut out: Vec<Prepared<T>> = Vec::with_capacity(ops.len());
+    let mut last_pair: Vec<Option<usize>> = vec![None; n_qubits];
+    for op in ops {
+        match op {
+            Prepared::Pair { op: pair, target } => {
+                if let Some(idx) = last_pair[target]
+                    && let Prepared::Pair { op: prev, .. } = &mut out[idx]
+                {
+                    *prev = prev.compose(&pair);
+                    continue;
+                }
+                last_pair[target] = Some(out.len());
+                out.push(Prepared::Pair { op: pair, target });
+            }
+            other => {
+                let mut mask = other.qubit_mask();
+                while mask != 0 {
+                    let q = mask.trailing_zeros() as usize;
+                    last_pair[q] = None;
+                    mask &= mask - 1;
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 /// Infallible and fallible `from_circuit` for the complex and real types.

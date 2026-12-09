@@ -40,17 +40,14 @@ enum BlockKind {
 
 impl Block {
     fn new(op: &Operation, frozen: bool) -> Self {
-        let kind = match op.qubits()[..] {
-            _ if frozen => BlockKind::Frozen,
-            [qubit] => BlockKind::One {
-                qubit,
-                matrix: matrix2(op),
-            },
-            [a, b] => BlockKind::Two {
-                qubits: [a, b],
-                matrix: matrix4(op, [a, b]),
-            },
-            _ => unreachable!("only one- and two-qubit operations are fused"),
+        let kind = if frozen {
+            BlockKind::Frozen
+        } else {
+            match local_matrix_stack(op) {
+                Some(LocalMatrix::One(qubit, matrix)) => BlockKind::One { qubit, matrix },
+                Some(LocalMatrix::Two(qubits, matrix)) => BlockKind::Two { qubits, matrix },
+                None => unreachable!("only one- and two-qubit operations are fused"),
+            }
         };
         Block {
             kind,
@@ -148,56 +145,56 @@ impl Circuit {
             binding_of[b.op] = Some(*b);
         }
         for (i, op) in self.ops().iter().enumerate() {
-            let qubits = op.qubits();
             let binding = binding_of[i];
-            // Larger operations, identity rotations acting on no qubit, and
-            // parametric operations are kept as they are.
-            let fuse = matches!(qubits.len(), 1 | 2) && binding.is_none() && eligible(op);
             let new_block = |frozen| {
                 let mut block = Block::new(op, frozen);
                 block.binding = binding;
                 block
             };
-            if qubits.len() > 2 || qubits.is_empty() || op.is_multi_controlled() {
-                for &q in &qubits {
-                    last[q] = Some(blocks.len());
+            let span = small_qubits(op);
+            // Larger operations, identity rotations acting on no qubit, and
+            // parametric operations are kept as they are.
+            let fuse = !matches!(span, QubitSpan::Other) && binding.is_none() && eligible(op);
+            match span {
+                QubitSpan::Other => {
+                    for q in op.qubits() {
+                        last[q] = Some(blocks.len());
+                    }
+                    blocks.push(Some(new_block(true)));
                 }
-                blocks.push(Some(new_block(true)));
-                continue;
-            }
-            if let [q] = qubits[..] {
-                if fuse && let Some(i) = open(&blocks, last[q]) {
-                    blocks[i].as_mut().expect("live block").push(op);
-                } else {
-                    last[q] = Some(blocks.len());
-                    blocks.push(Some(new_block(!fuse)));
+                QubitSpan::One(q) => {
+                    if fuse && let Some(i) = open(&blocks, last[q]) {
+                        blocks[i].as_mut().expect("live block").push(op);
+                    } else {
+                        last[q] = Some(blocks.len());
+                        blocks.push(Some(new_block(!fuse)));
+                    }
                 }
-                continue;
-            }
-
-            let (a, b) = (qubits[0], qubits[1]);
-            if fuse
-                && let Some(i) = open(&blocks, last[a])
-                && last[b] == Some(i)
-            {
-                blocks[i].as_mut().expect("live block").push(op);
-                continue;
-            }
-            let mut block = new_block(!fuse);
-            for q in [a, b] {
-                if fuse
-                    && let Some(i) = open(&blocks, last[q])
-                    && matches!(
-                        blocks[i].as_ref().map(|b| &b.kind),
-                        Some(BlockKind::One { .. })
-                    )
-                {
-                    block.absorb_before(blocks[i].take().expect("live block"));
+                QubitSpan::Two(a, b) => {
+                    if fuse
+                        && let Some(i) = open(&blocks, last[a])
+                        && last[b] == Some(i)
+                    {
+                        blocks[i].as_mut().expect("live block").push(op);
+                        continue;
+                    }
+                    let mut block = new_block(!fuse);
+                    for q in [a, b] {
+                        if fuse
+                            && let Some(i) = open(&blocks, last[q])
+                            && matches!(
+                                blocks[i].as_ref().map(|b| &b.kind),
+                                Some(BlockKind::One { .. })
+                            )
+                        {
+                            block.absorb_before(blocks[i].take().expect("live block"));
+                        }
+                    }
+                    last[a] = Some(blocks.len());
+                    last[b] = Some(blocks.len());
+                    blocks.push(Some(block));
                 }
             }
-            last[a] = Some(blocks.len());
-            last[b] = Some(blocks.len());
-            blocks.push(Some(block));
         }
 
         let mut fused = self.empty_like();
@@ -209,21 +206,79 @@ impl Circuit {
     }
 }
 
+/// Stack-allocated 1- or 2-qubit qubits of an operation for fusion.
+enum QubitSpan {
+    One(usize),
+    Two(usize, usize),
+    Other,
+}
+
+fn small_qubits(op: &Operation) -> QubitSpan {
+    match *op {
+        Operation::Gate { target, .. } => QubitSpan::One(target),
+        Operation::Controlled {
+            control, target, ..
+        } => QubitSpan::Two(control, target),
+        Operation::Swap(a, b) => QubitSpan::Two(a, b),
+        Operation::Unitary2 { qubits, .. } => QubitSpan::Two(qubits[0], qubits[1]),
+        Operation::PauliRotation { ref pauli, .. } => match *pauli.ops() {
+            [(q, _)] => QubitSpan::One(q),
+            [(a, _), (b, _)] => QubitSpan::Two(a, b),
+            _ => QubitSpan::Other,
+        },
+        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => QubitSpan::Other,
+    }
+}
+
+/// Stack-allocated 1- or 2-qubit matrix of an operation, with no heap
+/// allocations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LocalMatrix {
+    /// A single-qubit 2×2 matrix on `qubit`.
+    One(usize, Matrix2),
+    /// A two-qubit 4×4 matrix on `qubits` (basis index `2·b(qubits[1]) + b(qubits[0])`).
+    Two([usize; 2], Matrix4),
+}
+
+/// Stack-backed equivalent of [`local_matrix`]: returns `None` for
+/// operations on 0 or >2 qubits and for multi-controlled operations.
+pub(crate) fn local_matrix_stack(op: &Operation) -> Option<LocalMatrix> {
+    match *op {
+        Operation::Gate { gate, target } => Some(LocalMatrix::One(target, gate.matrix())),
+        Operation::Controlled {
+            gate,
+            control,
+            target,
+        } => Some(LocalMatrix::Two(
+            [control, target],
+            controlled(&gate.matrix()),
+        )),
+        Operation::Swap(a, b) => Some(LocalMatrix::Two([a, b], swap())),
+        Operation::Unitary2 { matrix, qubits } => Some(LocalMatrix::Two(qubits, matrix)),
+        Operation::PauliRotation { ref pauli, theta } => match *pauli.ops() {
+            [(q, p)] => {
+                let pm = pauli_matrix(p);
+                Some(LocalMatrix::One(q, rotation(theta, |r, c| pm[r][c])))
+            }
+            [(a, _), (b, _)] => Some(LocalMatrix::Two(
+                [a, b],
+                rotation(theta, |r, c| pauli_product(pauli, [a, b], r, c)),
+            )),
+            _ => None,
+        },
+        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => None,
+    }
+}
+
 /// The matrix of an operation on one or two qubits, indexed so that bit `t`
 /// of a row or column is the value of `qubits[t]`, with
 /// `qubits = op.qubits()`. `None` for larger operations and for
 /// multi-controlled ones, which engines apply directly.
 pub(crate) fn local_matrix(op: &Operation) -> Option<(Vec<usize>, Vec<Vec<C64>>)> {
-    if op.is_multi_controlled() {
-        return None;
+    match local_matrix_stack(op)? {
+        LocalMatrix::One(q, m) => Some((vec![q], m.iter().map(|row| row.to_vec()).collect())),
+        LocalMatrix::Two(qs, m) => Some((qs.to_vec(), m.iter().map(|row| row.to_vec()).collect())),
     }
-    let qubits = op.qubits();
-    let matrix = match qubits[..] {
-        [_] => matrix2(op).iter().map(|row| row.to_vec()).collect(),
-        [a, b] => matrix4(op, [a, b]).iter().map(|row| row.to_vec()).collect(),
-        _ => return None,
-    };
-    Some((qubits, matrix))
 }
 
 /// A single-qubit `op` as a 2×2 matrix.
