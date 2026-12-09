@@ -18,7 +18,7 @@ use crate::error::Error;
 use crate::gpu::context::{Buffer, CvKernel, GpuContext, MAX_GROUPS, Memory, REDUCTION_GROUPS};
 use ash::vk;
 use num_complex::Complex64 as C64;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 /// Smallest matrix dimension routed to the GPU in [`permanent_gpu`].
 /// Below this size, CPU Glynn beats Vulkan dispatch/synchronisation latency.
@@ -69,19 +69,6 @@ fn addr_uvec2(addr: u64) -> [u32; 2] {
 
 fn storage_bda_usage(extra: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | extra
-}
-
-/// Reusable GPU scratch buffers for [`permanent_gpu_direct`] so repeated calls
-/// avoid per-call `vkAllocateMemory`/`vkFreeMemory`.
-struct PermScratch {
-    ctx: Arc<GpuContext>,
-    mat_buf: Buffer,
-    out_buf: Buffer,
-}
-
-fn perm_scratch_cache() -> &'static Mutex<Option<PermScratch>> {
-    static CACHE: OnceLock<Mutex<Option<PermScratch>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 /// Exact double-precision permanent of an `n × n` row-major complex matrix on
@@ -150,33 +137,10 @@ pub(crate) fn permanent_gpu_direct(
         _ => CvKernel::Permanent28,
     };
 
-    let mut guard = perm_scratch_cache()
-        .lock()
-        .expect("permanent scratch lock poisoned");
-    let needs_alloc = !guard.as_ref().is_some_and(|s| Arc::ptr_eq(&s.ctx, ctx));
-    if needs_alloc {
-        let max_mat_bytes = (MAX_GPU_PERM_N * MAX_GPU_PERM_N * 16) as u64;
-        let max_out_bytes = (MAX_PERM_GROUPS as u64) * 16;
-        let mat_buf = Buffer::new(
-            ctx,
-            max_mat_bytes,
-            storage_bda_usage(vk::BufferUsageFlags::empty()),
-            Memory::Upload,
-        )?;
-        let out_buf = Buffer::new(
-            ctx,
-            max_out_bytes,
-            storage_bda_usage(vk::BufferUsageFlags::empty()),
-            Memory::Download,
-        )?;
-        *guard = Some(PermScratch {
-            ctx: Arc::clone(ctx),
-            mat_buf,
-            out_buf,
-        });
-    }
-    let scratch = guard.as_mut().expect("permanent scratch allocated");
-    scratch.mat_buf.write(c64_as_bytes(&col_major));
+    let max_mat_bytes = (MAX_GPU_PERM_N * MAX_GPU_PERM_N * 16) as u64;
+    let max_out_bytes = (MAX_PERM_GROUPS as u64) * 16;
+    let mut scratch = ctx.perm_scratch(max_mat_bytes, max_out_bytes)?;
+    scratch.write_matrix(c64_as_bytes(&col_major));
 
     #[repr(C)]
     struct PermPush {
@@ -188,8 +152,8 @@ pub(crate) fn permanent_gpu_direct(
         _pad: u32,
     }
     let push = PermPush {
-        mat_addr: addr_uvec2(scratch.mat_buf.device_address()),
-        out_addr: addr_uvec2(scratch.out_buf.device_address()),
+        mat_addr: addr_uvec2(scratch.mat_address()),
+        out_addr: addr_uvec2(scratch.out_address()),
         n: n as u32,
         total_steps,
         steps_per_thread,
@@ -203,7 +167,7 @@ pub(crate) fn permanent_gpu_direct(
         ctx.cv_dispatch(cmd, kernel, push_bytes, [num_groups, 1, 1]);
     })?;
 
-    let partials = bytes_to_c64_vec(scratch.out_buf.mapped(out_bytes as usize)?);
+    let partials = bytes_to_c64_vec(scratch.read_out(out_bytes as usize)?);
     let mut sum = C64::new(0.0, 0.0);
     for z in partials {
         sum += z;
@@ -1414,6 +1378,9 @@ mod tests {
                 diff_pub / scale
             );
         }
+        // Scratch buffers live on `GpuContext` directly and must not retain a
+        // strong `Arc<GpuContext>` reference.
+        assert_eq!(Arc::strong_count(&ctx), 1);
     }
 
     #[test]

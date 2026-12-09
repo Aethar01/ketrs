@@ -316,6 +316,38 @@ struct RawBuffer {
 unsafe impl Send for RawBuffer {}
 
 impl RawBuffer {
+    fn write(&mut self, bytes: &[u8]) {
+        let ptr = self.mapped.expect("host-visible buffer");
+        assert!(bytes.len() as u64 <= self.size);
+        // SAFETY: exclusive access via `&mut self`, mapped for `self.size`
+        // bytes, and no GPU work is running.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    }
+
+    fn mapped(&self, device: &ash::Device, len: usize) -> Result<&[u8], Error> {
+        let ptr = self.mapped.expect("host-visible buffer");
+        assert!(len as u64 <= self.size);
+        if !self.coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: the memory is mapped and the GPU has finished with it.
+            unsafe { device.invalidate_mapped_memory_ranges(&range) }
+                .map_err(gpu_err("reading GPU memory"))?;
+        }
+        // SAFETY: the mapping covers `self.size` bytes and no GPU work is running.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    fn device_address(&self, device: &ash::Device) -> u64 {
+        // SAFETY: the buffer is live and was created with SHADER_DEVICE_ADDRESS.
+        unsafe {
+            device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(self.buffer),
+            )
+        }
+    }
+
     /// Destroy the Vulkan buffer and free its memory.
     ///
     /// # Safety
@@ -328,6 +360,53 @@ impl RawBuffer {
             device.destroy_buffer(self.buffer, None);
             device.free_memory(self.memory, None);
         }
+    }
+}
+
+/// Reusable raw scratch buffers for CV permanent calculation, owned directly
+/// by [`GpuContext`] so there is no `Arc<GpuContext>` reference cycle.
+struct PermScratch {
+    mat_buf: RawBuffer,
+    out_buf: RawBuffer,
+}
+
+/// Exclusive access to the cached CV permanent scratch buffers on [`GpuContext`].
+pub(crate) struct PermScratchLock<'a> {
+    ctx: &'a GpuContext,
+    guard: MutexGuard<'a, Option<PermScratch>>,
+}
+
+impl PermScratchLock<'_> {
+    pub(crate) fn write_matrix(&mut self, bytes: &[u8]) {
+        self.guard
+            .as_mut()
+            .expect("permanent scratch allocated")
+            .mat_buf
+            .write(bytes);
+    }
+
+    pub(crate) fn mat_address(&self) -> u64 {
+        self.guard
+            .as_ref()
+            .expect("permanent scratch allocated")
+            .mat_buf
+            .device_address(&self.ctx.device)
+    }
+
+    pub(crate) fn out_address(&self) -> u64 {
+        self.guard
+            .as_ref()
+            .expect("permanent scratch allocated")
+            .out_buf
+            .device_address(&self.ctx.device)
+    }
+
+    pub(crate) fn read_out(&self, len: usize) -> Result<&[u8], Error> {
+        self.guard
+            .as_ref()
+            .expect("permanent scratch allocated")
+            .out_buf
+            .mapped(&self.ctx.device, len)
     }
 }
 
@@ -356,19 +435,10 @@ impl StagingLock<'_> {
     }
 
     pub(crate) fn mapped(&self, len: usize) -> Result<&[u8], Error> {
-        let raw = self.guard.as_ref().expect("staging allocated");
-        let ptr = raw.mapped.expect("host-visible staging buffer");
-        assert!(len as u64 <= raw.size);
-        if !raw.coherent {
-            let range = [vk::MappedMemoryRange::default()
-                .memory(raw.memory)
-                .size(vk::WHOLE_SIZE)];
-            // SAFETY: the memory is mapped and the GPU has finished with it.
-            unsafe { self.ctx.device.invalidate_mapped_memory_ranges(&range) }
-                .map_err(gpu_err("reading GPU memory"))?;
-        }
-        // SAFETY: the mapping covers `raw.size` bytes and no GPU work is running.
-        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+        self.guard
+            .as_ref()
+            .expect("staging allocated")
+            .mapped(&self.ctx.device, len)
     }
 }
 
@@ -423,6 +493,9 @@ pub struct GpuContext {
     /// [`STAGING_CAP`]. Always locked *before* `lock`.
     upload_staging: Mutex<Option<RawBuffer>>,
     download_staging: Mutex<Option<RawBuffer>>,
+    /// Cached scratch buffers for CV permanent calculations. Always locked
+    /// *before* `lock`.
+    perm_scratch: Mutex<Option<PermScratch>>,
     /// Serialises the command pool, descriptor pool and queue, which Vulkan
     /// requires to be externally synchronised.
     pub(crate) lock: Mutex<()>,
@@ -571,6 +644,7 @@ impl GpuContext {
             descriptor_pool: vk::DescriptorPool::null(),
             upload_staging: Mutex::new(None),
             download_staging: Mutex::new(None),
+            perm_scratch: Mutex::new(None),
             lock: Mutex::new(()),
         };
         ctx.create_objects(family)?;
@@ -1159,6 +1233,44 @@ impl GpuContext {
         )
     }
 
+    /// Lock and allocate (or grow) the reusable scratch buffers for CV
+    /// permanent calculations.
+    pub(crate) fn perm_scratch(
+        &self,
+        mat_bytes: u64,
+        out_bytes: u64,
+    ) -> Result<PermScratchLock<'_>, Error> {
+        let mut guard = self
+            .perm_scratch
+            .lock()
+            .expect("permanent scratch lock poisoned");
+        let fits = guard
+            .as_ref()
+            .is_some_and(|s| s.mat_buf.size >= mat_bytes && s.out_buf.size >= out_bytes);
+        if !fits {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            let mut mat_buf = self.allocate_raw(mat_bytes, usage, Memory::Upload)?;
+            let out_buf = match self.allocate_raw(out_bytes, usage, Memory::Download) {
+                Ok(b) => b,
+                Err(e) => {
+                    // SAFETY: `mat_buf` was never submitted to the GPU.
+                    unsafe { mat_buf.destroy(&self.device) };
+                    return Err(e);
+                }
+            };
+            if let Some(mut old) = guard.take() {
+                // SAFETY: all submissions are waited on and we hold the mutex.
+                unsafe {
+                    old.mat_buf.destroy(&self.device);
+                    old.out_buf.destroy(&self.device);
+                }
+            }
+            *guard = Some(PermScratch { mat_buf, out_buf });
+        }
+        Ok(PermScratchLock { ctx: self, guard })
+    }
+
     fn acquire_staging<'a>(
         &'a self,
         slot: &'a Mutex<Option<RawBuffer>>,
@@ -1444,6 +1556,12 @@ impl Drop for GpuContext {
                 && let Some(mut buf) = slot.take()
             {
                 buf.destroy(d);
+            }
+            if let Ok(mut slot) = self.perm_scratch.lock()
+                && let Some(mut scratch) = slot.take()
+            {
+                scratch.mat_buf.destroy(d);
+                scratch.out_buf.destroy(d);
             }
             for &p in self
                 .pipelines
