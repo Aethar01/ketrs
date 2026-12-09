@@ -140,6 +140,31 @@ pub(crate) fn squeezing_matrix(r: f64, phi: f64, d: usize) -> Vec<C64> {
     mat
 }
 
+/// Extract the even (`d_even × d_even`) and odd (`d_odd × d_odd`) parity
+/// subblocks of the checkerboard-sparse squeezing matrix `S(r e^{iφ})`.
+pub(crate) fn squeezing_parity_blocks(r: f64, phi: f64, d: usize) -> (Vec<C64>, Vec<C64>) {
+    let full = squeezing_matrix(r, phi, d);
+    let d_even = d.div_ceil(2);
+    let d_odd = d / 2;
+    let mut u_even = vec![C64::new(0.0, 0.0); d_even * d_even];
+    let mut u_odd = vec![C64::new(0.0, 0.0); d_odd * d_odd];
+    for r_i in 0..d_even {
+        let src_row = (2 * r_i) * d;
+        let dst_row = r_i * d_even;
+        for c_i in 0..d_even {
+            u_even[dst_row + c_i] = full[src_row + 2 * c_i];
+        }
+    }
+    for r_i in 0..d_odd {
+        let src_row = (2 * r_i + 1) * d;
+        let dst_row = r_i * d_odd;
+        for c_i in 0..d_odd {
+            u_odd[dst_row + c_i] = full[src_row + 2 * c_i + 1];
+        }
+    }
+    (u_even, u_odd)
+}
+
 /// Fill pre-allocated `blocks` with photon-number-conserving `(s + 1) × (s + 1)`
 /// blocks for `BS(θ, φ)` up to `s = 2 * (d - 1)`.
 pub(crate) fn beam_splitter_blocks_into(

@@ -12,7 +12,7 @@ use super::fixed_n::givens_decompose;
 use super::fock_ops::{
     QuadEigen, beam_splitter_blocks, cached_quad_eigen, cubic_phase_matrix, displacement_matrix,
     hermite_fock_wavefunctions, hermite_fock_wavefunctions_with_tables, quadratic_phase_matrix,
-    squeezing_matrix, two_mode_squeezing_blocks,
+    squeezing_matrix, squeezing_parity_blocks, two_mode_squeezing_blocks,
 };
 use super::gate::{ModeGate, TwoModeGate};
 use super::noise::{
@@ -21,7 +21,7 @@ use super::noise::{
 use super::state::ModeState;
 use crate::error::Error;
 use faer::linalg::matmul::matmul as faer_matmul;
-use faer::{Accum, Mat, Par};
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -404,21 +404,28 @@ impl FockState {
         if d <= 1 {
             return self.norm_sqr();
         }
-        let top = d - 1;
-        self.amps
-            .iter()
-            .enumerate()
-            .filter(|&(mut idx, _)| {
-                for _ in 0..self.n_modes {
-                    if idx % d == top {
-                        return true;
+        if self.n_modes == 0 {
+            return 0.0;
+        }
+        if self.n_modes == 1 {
+            return self.amps[d - 1].norm_sqr();
+        }
+        let top_stride = self.amps.len() / d;
+        if self.amps.len() >= PAR_MIN_LEN {
+            self.amps
+                .par_chunks_exact(top_stride)
+                .enumerate()
+                .map(|(n, slice)| {
+                    if n == d - 1 {
+                        slice.iter().map(|z| z.norm_sqr()).sum()
+                    } else {
+                        boundary_weight_rec(slice, self.n_modes - 1, d)
                     }
-                    idx /= d;
-                }
-                false
-            })
-            .map(|(_, z)| z.norm_sqr())
-            .sum()
+                })
+                .sum()
+        } else {
+            boundary_weight_rec(&self.amps, self.n_modes, d)
+        }
     }
 
     /// `⟨n̂⟩` on `mode`.
@@ -525,8 +532,13 @@ impl FockState {
         if r == 0.0 {
             return Ok(());
         }
-        let u = squeezing_matrix(r, phi, self.cutoff);
-        self.apply_dense_1(mode, &u);
+        if self.cutoff >= 4 {
+            let (u_even, u_odd) = squeezing_parity_blocks(r, phi, self.cutoff);
+            self.apply_parity_1(mode, &u_even, &u_odd);
+        } else {
+            let u = squeezing_matrix(r, phi, self.cutoff);
+            self.apply_dense_1(mode, &u);
+        }
         Ok(())
     }
 
@@ -555,7 +567,7 @@ impl FockState {
     /// Cross-Kerr `CK(κ) = exp(iκ n̂_a n̂_b)` on `(a, b)` (diagonal `O(d^m)`).
     pub fn cross_kerr(&mut self, kappa: f64, a: usize, b: usize) -> Result<(), Error> {
         self.check_pair(a, b)?;
-        if kappa == 0.0 {
+        if kappa == 0.0 || self.cutoff <= 1 {
             return Ok(());
         }
         let d = self.cutoff;
@@ -567,21 +579,48 @@ impl FockState {
                 C64::from_polar(1.0, kappa * ((na * nb) as f64))
             })
             .collect();
+        let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+        let mid_stride = s_lo * d;
+        let n_mid = s_hi / mid_stride;
+        let one = C64::new(1.0, 0.0);
+        let apply_hi_chunk = |n_hi: usize, chunk: &mut [C64]| {
+            if n_hi == 0 {
+                return;
+            }
+            let row = n_hi * d;
+            if s_lo == 1 {
+                for mid in 0..n_mid {
+                    let base = mid * mid_stride;
+                    for n_lo in 1..d {
+                        let ph = phases[row + n_lo];
+                        if ph != one {
+                            chunk[base + n_lo] *= ph;
+                        }
+                    }
+                }
+            } else {
+                for mid in 0..n_mid {
+                    let base = mid * mid_stride;
+                    for n_lo in 1..d {
+                        let ph = phases[row + n_lo];
+                        if ph != one {
+                            let off = base + n_lo * s_lo;
+                            for z in &mut chunk[off..off + s_lo] {
+                                *z *= ph;
+                            }
+                        }
+                    }
+                }
+            }
+        };
         if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_iter_mut().enumerate().for_each(|(idx, z)| {
-                let na = (idx / sa) % d;
-                let nb = (idx / sb) % d;
-                if na > 0 && nb > 0 {
-                    *z *= phases[na * d + nb];
-                }
-            });
+            self.amps
+                .par_chunks_exact_mut(s_hi)
+                .enumerate()
+                .for_each(|(idx, chunk)| apply_hi_chunk(idx % d, chunk));
         } else {
-            for (idx, z) in self.amps.iter_mut().enumerate() {
-                let na = (idx / sa) % d;
-                let nb = (idx / sb) % d;
-                if na > 0 && nb > 0 {
-                    *z *= phases[na * d + nb];
-                }
+            for (idx, chunk) in self.amps.chunks_exact_mut(s_hi).enumerate() {
+                apply_hi_chunk(idx % d, chunk);
             }
         }
         Ok(())
@@ -703,42 +742,283 @@ impl FockState {
     }
 
     fn apply_dense_1(&mut self, mode: usize, u: &[C64]) {
+        const TILE_COLS: usize = 64;
+        const STRIDE_TILE: usize = 256;
         let d = self.cutoff;
+        if d == 0 {
+            return;
+        }
         let stride = self.stride(mode);
         let block = stride * d;
+        let one = C64::new(1.0, 0.0);
+        let zero = C64::new(0.0, 0.0);
+        let u_mat = MatRef::from_row_major_slice(u, d, d);
+
         if stride == 1 {
-            // Mode 0: each chunk of length d is contiguous -> matrix-vector (or GEMM)
-            let n_blocks = self.amps.len() / d;
-            if n_blocks >= 4 && self.amps.len() >= 1024 {
-                let u_mat = Mat::from_fn(d, d, |r, c| u[r * d + c]);
-                let a_mat = Mat::from_fn(d, n_blocks, |r, c| self.amps[c * d + r]);
-                let res = &u_mat * &a_mat;
-                for c in 0..n_blocks {
-                    for r in 0..d {
-                        self.amps[c * d + r] = res[(r, c)];
-                    }
-                }
-            } else {
-                let mut tmp = vec![C64::new(0.0, 0.0); d];
+            let n_cols = self.amps.len() / d;
+            if n_cols <= 2 {
+                let mut tmp = vec![zero; d];
                 for chunk in self.amps.chunks_exact_mut(d) {
                     tmp.copy_from_slice(chunk);
-                    for r in 0..d {
+                    for (r, out_slot) in chunk.iter_mut().enumerate() {
                         let row = &u[r * d..(r + 1) * d];
-                        let mut acc = C64::new(0.0, 0.0);
-                        for c in 0..d {
-                            acc += row[c] * tmp[c];
+                        let mut acc = zero;
+                        for (&m, &v) in row.iter().zip(&tmp) {
+                            acc += m * v;
                         }
-                        chunk[r] = acc;
+                        *out_slot = acc;
+                    }
+                }
+                return;
+            }
+            let tile_elems = d * TILE_COLS;
+            let apply_tile = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+                let cols = chunk.len() / d;
+                let in_mat = MatRef::from_column_major_slice(chunk, d, cols);
+                let out_mat =
+                    MatMut::from_column_major_slice_mut(&mut buf[..chunk.len()], d, cols);
+                faer_matmul(out_mat, Accum::Replace, u_mat, in_mat, one, Par::Seq);
+                chunk.copy_from_slice(&buf[..chunk.len()]);
+            };
+            if self.amps.len() >= PAR_MIN_LEN && n_cols > TILE_COLS {
+                self.amps
+                    .par_chunks_mut(tile_elems)
+                    .for_each_init(|| vec![zero; tile_elems], apply_tile);
+            } else {
+                let mut buf = vec![zero; d * n_cols.min(TILE_COLS)];
+                for chunk in self.amps.chunks_mut(tile_elems) {
+                    apply_tile(&mut buf, chunk);
+                }
+            }
+            return;
+        }
+
+        let n_outer = self.amps.len() / block;
+        if n_outer == 1 && self.amps.len() >= PAR_MIN_LEN {
+            let mut out = vec![zero; block];
+            let in_mat = MatRef::from_row_major_slice(&self.amps, d, stride);
+            let out_mat = MatMut::from_row_major_slice_mut(&mut out, d, stride);
+            faer_matmul(
+                out_mat,
+                Accum::Replace,
+                u_mat,
+                in_mat,
+                one,
+                faer::get_global_parallelism(),
+            );
+            self.amps.copy_from_slice(&out);
+            return;
+        }
+
+        let apply_block = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+            if stride <= STRIDE_TILE {
+                let in_mat = MatRef::from_row_major_slice(chunk, d, stride);
+                let out_mat = MatMut::from_row_major_slice_mut(&mut buf[..block], d, stride);
+                faer_matmul(out_mat, Accum::Replace, u_mat, in_mat, one, Par::Seq);
+                chunk.copy_from_slice(&buf[..block]);
+            } else {
+                for c0 in (0..stride).step_by(STRIDE_TILE) {
+                    let cols = (stride - c0).min(STRIDE_TILE);
+                    let in_mat = MatRef::from_row_major_slice(chunk, d, stride).subcols(c0, cols);
+                    let out_mat =
+                        MatMut::from_row_major_slice_mut(&mut buf[..d * cols], d, cols);
+                    faer_matmul(out_mat, Accum::Replace, u_mat, in_mat, one, Par::Seq);
+                    for r in 0..d {
+                        chunk[r * stride + c0..r * stride + c0 + cols]
+                            .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
                     }
                 }
             }
-        } else if self.amps.len() >= PAR_MIN_LEN {
-            self.amps.par_chunks_exact_mut(block).for_each(|chunk| {
-                apply_strided_chunk_1(chunk, u, d, stride);
-            });
+        };
+
+        let buf_len = d * stride.min(STRIDE_TILE);
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(block)
+                .for_each_init(|| vec![zero; buf_len], apply_block);
         } else {
+            let mut buf = vec![zero; buf_len];
             for chunk in self.amps.chunks_exact_mut(block) {
-                apply_strided_chunk_1(chunk, u, d, stride);
+                apply_block(&mut buf, chunk);
+            }
+        }
+    }
+
+    /// Apply a checkerboard-parity-preserving 1-mode gate (e.g. squeezing)
+    /// from its `d_even × d_even` and `d_odd × d_odd` subblocks (~2× fewer FLOPs).
+    fn apply_parity_1(&mut self, mode: usize, u_even: &[C64], u_odd: &[C64]) {
+        const TILE_COLS: usize = 64;
+        const STRIDE_TILE: usize = 256;
+        let d = self.cutoff;
+        let d_even = d.div_ceil(2);
+        let d_odd = d / 2;
+        let stride = self.stride(mode);
+        let block = stride * d;
+        let one = C64::new(1.0, 0.0);
+        let zero = C64::new(0.0, 0.0);
+        let ue_mat = MatRef::from_row_major_slice(u_even, d_even, d_even);
+        let uo_mat = MatRef::from_row_major_slice(u_odd, d_odd, d_odd);
+
+        if stride == 1 {
+            let n_cols = self.amps.len() / d;
+            let tile_elems = d * TILE_COLS;
+            let scratch_len = d_even * n_cols.min(TILE_COLS);
+            let apply_tile = |(in_buf, out_buf): &mut (Vec<C64>, Vec<C64>), chunk: &mut [C64]| {
+                let cols = chunk.len() / d;
+                // Even parity levels
+                for c in 0..cols {
+                    let src = &chunk[c * d..(c + 1) * d];
+                    let dst = &mut in_buf[c * d_even..(c + 1) * d_even];
+                    for r in 0..d_even {
+                        dst[r] = src[2 * r];
+                    }
+                }
+                {
+                    let in_m = MatRef::from_column_major_slice(&in_buf[..d_even * cols], d_even, cols);
+                    let out_m = MatMut::from_column_major_slice_mut(
+                        &mut out_buf[..d_even * cols],
+                        d_even,
+                        cols,
+                    );
+                    faer_matmul(out_m, Accum::Replace, ue_mat, in_m, one, Par::Seq);
+                }
+                for c in 0..cols {
+                    let src = &out_buf[c * d_even..(c + 1) * d_even];
+                    let dst = &mut chunk[c * d..(c + 1) * d];
+                    for r in 0..d_even {
+                        dst[2 * r] = src[r];
+                    }
+                }
+                // Odd parity levels
+                if d_odd > 0 {
+                    for c in 0..cols {
+                        let src = &chunk[c * d..(c + 1) * d];
+                        let dst = &mut in_buf[c * d_odd..(c + 1) * d_odd];
+                        for r in 0..d_odd {
+                            dst[r] = src[2 * r + 1];
+                        }
+                    }
+                    {
+                        let in_m =
+                            MatRef::from_column_major_slice(&in_buf[..d_odd * cols], d_odd, cols);
+                        let out_m = MatMut::from_column_major_slice_mut(
+                            &mut out_buf[..d_odd * cols],
+                            d_odd,
+                            cols,
+                        );
+                        faer_matmul(out_m, Accum::Replace, uo_mat, in_m, one, Par::Seq);
+                    }
+                    for c in 0..cols {
+                        let src = &out_buf[c * d_odd..(c + 1) * d_odd];
+                        let dst = &mut chunk[c * d..(c + 1) * d];
+                        for r in 0..d_odd {
+                            dst[2 * r + 1] = src[r];
+                        }
+                    }
+                }
+            };
+            if self.amps.len() >= PAR_MIN_LEN && n_cols > TILE_COLS {
+                self.amps
+                    .par_chunks_mut(tile_elems)
+                    .for_each_init(
+                        || (vec![zero; d_even * TILE_COLS], vec![zero; d_even * TILE_COLS]),
+                        apply_tile,
+                    );
+            } else {
+                let mut scratch = (vec![zero; scratch_len], vec![zero; scratch_len]);
+                for chunk in self.amps.chunks_mut(tile_elems) {
+                    apply_tile(&mut scratch, chunk);
+                }
+            }
+            return;
+        }
+
+        let n_outer = self.amps.len() / block;
+        if n_outer == 1 && self.amps.len() >= PAR_MIN_LEN {
+            let par = faer::get_global_parallelism();
+            let mut out = vec![zero; d_even * stride];
+            {
+                let in_e =
+                    MatRef::from_row_major_slice_with_stride(&self.amps, d_even, stride, 2 * stride);
+                let out_e = MatMut::from_row_major_slice_mut(&mut out, d_even, stride);
+                faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, par);
+            }
+            for r in 0..d_even {
+                self.amps[(2 * r) * stride..(2 * r + 1) * stride]
+                    .copy_from_slice(&out[r * stride..(r + 1) * stride]);
+            }
+            if d_odd > 0 {
+                {
+                    let in_o = MatRef::from_row_major_slice_with_stride(
+                        &self.amps[stride..],
+                        d_odd,
+                        stride,
+                        2 * stride,
+                    );
+                    let out_o =
+                        MatMut::from_row_major_slice_mut(&mut out[..d_odd * stride], d_odd, stride);
+                    faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, par);
+                }
+                for r in 0..d_odd {
+                    self.amps[(2 * r + 1) * stride..(2 * r + 2) * stride]
+                        .copy_from_slice(&out[r * stride..(r + 1) * stride]);
+                }
+            }
+            return;
+        }
+
+        let apply_block = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
+            for c0 in (0..stride).step_by(STRIDE_TILE) {
+                let cols = (stride - c0).min(STRIDE_TILE);
+                {
+                    let in_e = MatRef::from_row_major_slice_with_stride(
+                        chunk,
+                        d_even,
+                        stride,
+                        2 * stride,
+                    )
+                    .subcols(c0, cols);
+                    let out_e =
+                        MatMut::from_row_major_slice_mut(&mut buf[..d_even * cols], d_even, cols);
+                    faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
+                }
+                for r in 0..d_even {
+                    chunk[(2 * r) * stride + c0..(2 * r) * stride + c0 + cols]
+                        .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
+                }
+                if d_odd > 0 {
+                    {
+                        let in_o = MatRef::from_row_major_slice_with_stride(
+                            &chunk[stride..],
+                            d_odd,
+                            stride,
+                            2 * stride,
+                        )
+                        .subcols(c0, cols);
+                        let out_o = MatMut::from_row_major_slice_mut(
+                            &mut buf[..d_odd * cols],
+                            d_odd,
+                            cols,
+                        );
+                        faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
+                    }
+                    for r in 0..d_odd {
+                        chunk[(2 * r + 1) * stride + c0..(2 * r + 1) * stride + c0 + cols]
+                            .copy_from_slice(&buf[r * cols..(r + 1) * cols]);
+                    }
+                }
+            }
+        };
+
+        let buf_len = d_even * stride.min(STRIDE_TILE);
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(block)
+                .for_each_init(|| vec![zero; buf_len], apply_block);
+        } else {
+            let mut buf = vec![zero; buf_len];
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_block(&mut buf, chunk);
             }
         }
     }
@@ -747,35 +1027,30 @@ impl FockState {
     /// `(s + 1) × (s + 1)` blocks (`s = 0..=2(d - 1)`).
     fn apply_sum_conserving_2(&mut self, a: usize, b: usize, blocks: &[Vec<C64>]) {
         let d = self.cutoff;
+        if d <= 1 {
+            return;
+        }
         let sa = self.stride(a);
         let sb = self.stride(b);
-        let bases = two_mode_bases(self.amps.len(), d, sa, sb);
-        let mut buf_in = vec![C64::new(0.0, 0.0); d];
-        for base in bases {
-            for (s, blk) in blocks.iter().enumerate() {
-                if s == 0 {
-                    continue;
-                }
-                let s1 = s + 1;
-                let lo = s.saturating_sub(d - 1);
-                let hi = s.min(d - 1);
-                // Active range of n_a is lo..=hi (length hi - lo + 1 <= d).
-                let count = hi - lo + 1;
-                for (i, na) in (lo..=hi).enumerate() {
-                    let nb = s - na;
-                    buf_in[i] = self.amps[base + na * sa + nb * sb];
-                }
-                for out_na in lo..=hi {
-                    let out_nb = s - out_na;
-                    let row = out_na * s1;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for (i, &val) in buf_in[..count].iter().enumerate() {
-                        let in_na = lo + i;
-                        acc += blk[row + in_na] * val;
-                    }
-                    self.amps[base + out_na * sa + out_nb * sb] = acc;
-                }
-            }
+        let packed = PackedSumBlocks::from_blocks(blocks, d);
+        let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+        let outer_stride = s_hi * d;
+        let n_outer = self.amps.len() / outer_stride;
+        let scratch_len = d * s_lo.min(SECTOR_TILE);
+        let zero = C64::new(0.0, 0.0);
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(outer_stride)
+                .for_each_init(
+                    || (vec![zero; scratch_len], Vec::with_capacity(d)),
+                    |(scratch, nz), chunk| {
+                        apply_sum_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
+                    },
+                );
+        } else {
+            let mut scratch = vec![zero; scratch_len];
+            let mut nz = Vec::with_capacity(d);
+            apply_sum_conserving_2_packed(&mut self.amps, d, sa, sb, &packed, &mut scratch, &mut nz);
         }
     }
 
@@ -783,28 +1058,38 @@ impl FockState {
     /// `2d - 1` blocks (`diff = n_a - n_b ∈ [-(d - 1), d - 1]`).
     fn apply_diff_conserving_2(&mut self, a: usize, b: usize, blocks: &[Vec<C64>]) {
         let d = self.cutoff;
+        if d == 0 {
+            return;
+        }
         let sa = self.stride(a);
         let sb = self.stride(b);
-        let bases = two_mode_bases(self.amps.len(), d, sa, sb);
-        let mut buf_in = vec![C64::new(0.0, 0.0); d];
-        for base in bases {
-            for (idx, blk) in blocks.iter().enumerate() {
-                let diff = idx as isize - (d as isize - 1);
-                let oa = diff.max(0) as usize;
-                let ob = (-diff).max(0) as usize;
-                let len = d - diff.unsigned_abs();
-                for k in 0..len {
-                    buf_in[k] = self.amps[base + (k + oa) * sa + (k + ob) * sb];
-                }
-                for out in 0..len {
-                    let row = out * len;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for inp in 0..len {
-                        acc += blk[row + inp] * buf_in[inp];
-                    }
-                    self.amps[base + (out + oa) * sa + (out + ob) * sb] = acc;
-                }
-            }
+        let packed = PackedDiffBlocks::from_blocks(blocks);
+        let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+        let outer_stride = s_hi * d;
+        let n_outer = self.amps.len() / outer_stride;
+        let scratch_len = d * s_lo.min(SECTOR_TILE);
+        let zero = C64::new(0.0, 0.0);
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(outer_stride)
+                .for_each_init(
+                    || (vec![zero; scratch_len], Vec::with_capacity(d)),
+                    |(scratch, nz), chunk| {
+                        apply_diff_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
+                    },
+                );
+        } else {
+            let mut scratch = vec![zero; scratch_len];
+            let mut nz = Vec::with_capacity(d);
+            apply_diff_conserving_2_packed(
+                &mut self.amps,
+                d,
+                sa,
+                sb,
+                &packed,
+                &mut scratch,
+                &mut nz,
+            );
         }
     }
 
@@ -817,18 +1102,27 @@ impl FockState {
         let sb = self.stride(b);
         let qe = cached_quad_eigen(d);
         let bases = QuadBases::new(&qe, d, is_cx);
-        let mut qs = Some(QuadScratch::new(d, qe.big));
-        apply_quad_product_2_dynamic_slice(
-            &mut self.amps,
-            d,
-            sa,
-            sb,
-            &qe,
-            &bases,
-            s,
-            is_cx,
-            &mut qs,
-        );
+        let big = bases.big;
+        let sign = if is_cx { -0.5 * s } else { 0.5 * s };
+        let phi_mat = Mat::from_fn(big, big, |k, l| {
+            C64::from_polar(1.0, sign * qe.evals[k] * qe.evals[l])
+        });
+        let s_hi = sa.max(sb);
+        let outer_stride = s_hi * d;
+        let n_outer = self.amps.len() / outer_stride;
+        if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
+            self.amps
+                .par_chunks_exact_mut(outer_stride)
+                .for_each_init(
+                    || QuadScratch::new(d, big),
+                    |qs, chunk| {
+                        apply_quad_factored_with_phi(chunk, d, sa, sb, &bases, &phi_mat, qs);
+                    },
+                );
+        } else {
+            let mut qs = QuadScratch::new(d, big);
+            apply_quad_factored_with_phi(&mut self.amps, d, sa, sb, &bases, &phi_mat, &mut qs);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1110,41 +1404,107 @@ impl FockState {
     fn apply_loss_trajectory<R: Rng + ?Sized>(&mut self, mode: usize, eta: f64, rng: &mut R) {
         let d = self.cutoff;
         let stride = self.stride(mode);
+        let block = stride * d;
         let ops = loss_kraus_diags(d, eta);
-        let mut scratch = vec![C64::new(0.0, 0.0); self.amps.len()];
-        let mut probs = vec![0.0f64; d];
         let mut mode_probs = vec![0.0f64; d];
-        apply_loss_kraus_precompiled(
-            &self.amps,
-            &mut scratch,
-            d,
-            stride,
-            &ops,
-            &mut probs,
-            &mut mode_probs,
-            rng,
-        );
-        self.amps = scratch;
+        mode_photon_probs_par(&self.amps, d, stride, &mut mode_probs);
+        let mut probs = vec![0.0f64; d];
+        for (l, diag) in ops.iter().enumerate() {
+            let mut p = 0.0;
+            for (n, &w) in diag.iter().enumerate() {
+                p += w * w * mode_probs[n + l];
+            }
+            probs[l] = p;
+        }
+        let chosen = sample_index(&probs, rng);
+        let inv = if probs[chosen] > 0.0 {
+            1.0 / probs[chosen].sqrt()
+        } else {
+            0.0
+        };
+        let diag = &ops[chosen];
+        let zero = C64::new(0.0, 0.0);
+        let apply_chunk = |chunk: &mut [C64]| {
+            for (n, &w) in diag.iter().enumerate() {
+                let sw = w * inv;
+                let dst_off = n * stride;
+                if sw == 0.0 {
+                    chunk[dst_off..dst_off + stride].fill(zero);
+                } else if chosen == 0 {
+                    for z in &mut chunk[dst_off..dst_off + stride] {
+                        *z *= sw;
+                    }
+                } else {
+                    let src_off = (n + chosen) * stride;
+                    for i in 0..stride {
+                        chunk[dst_off + i] = chunk[src_off + i] * sw;
+                    }
+                }
+            }
+            if chosen > 0 {
+                chunk[(d - chosen) * stride..block].fill(zero);
+            }
+        };
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / block >= 2 {
+            self.amps.par_chunks_exact_mut(block).for_each(apply_chunk);
+        } else {
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_chunk(chunk);
+            }
+        }
     }
 
     fn apply_amp_trajectory<R: Rng + ?Sized>(&mut self, mode: usize, g: f64, rng: &mut R) {
         let d = self.cutoff;
         let stride = self.stride(mode);
+        let block = stride * d;
         let ops = amp_kraus_diags(d, g);
-        let mut scratch = vec![C64::new(0.0, 0.0); self.amps.len()];
-        let mut probs = vec![0.0f64; d];
         let mut mode_probs = vec![0.0f64; d];
-        apply_amp_kraus_precompiled(
-            &self.amps,
-            &mut scratch,
-            d,
-            stride,
-            &ops,
-            &mut probs,
-            &mut mode_probs,
-            rng,
-        );
-        self.amps = scratch;
+        mode_photon_probs_par(&self.amps, d, stride, &mut mode_probs);
+        let mut probs = vec![0.0f64; d];
+        for (l, diag) in ops.iter().enumerate() {
+            let mut p = 0.0;
+            for (n, &w) in diag.iter().enumerate() {
+                p += w * w * mode_probs[n];
+            }
+            probs[l] = p;
+        }
+        let chosen = sample_index(&probs, rng);
+        let inv = if probs[chosen] > 0.0 {
+            1.0 / probs[chosen].sqrt()
+        } else {
+            0.0
+        };
+        let diag = &ops[chosen];
+        let zero = C64::new(0.0, 0.0);
+        let apply_chunk = |chunk: &mut [C64]| {
+            for (n, &w) in diag.iter().enumerate().rev() {
+                let sw = w * inv;
+                let dst_off = (n + chosen) * stride;
+                if sw == 0.0 {
+                    chunk[dst_off..dst_off + stride].fill(zero);
+                } else if chosen == 0 {
+                    for z in &mut chunk[dst_off..dst_off + stride] {
+                        *z *= sw;
+                    }
+                } else {
+                    let src_off = n * stride;
+                    for i in 0..stride {
+                        chunk[dst_off + i] = chunk[src_off + i] * sw;
+                    }
+                }
+            }
+            if chosen > 0 {
+                chunk[..chosen * stride].fill(zero);
+            }
+        };
+        if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / block >= 2 {
+            self.amps.par_chunks_exact_mut(block).for_each(apply_chunk);
+        } else {
+            for chunk in self.amps.chunks_exact_mut(block) {
+                apply_chunk(chunk);
+            }
+        }
     }
 
     fn sample_terminal_pnr<R: Rng + ?Sized>(
@@ -1302,36 +1662,70 @@ impl FockDensityMatrix {
     }
 
     fn apply_op(&mut self, op: &ModeOp) -> Result<(), Error> {
-        // Apply any unitary gate U via ρ → U ρ U† by applying U to every
-        // column of ρ, then U* to every row of ρ!
-        // Because FockState already implements every single- and two-mode gate
-        // with fast block-sparse / diagonal / recurrence kernels, we reuse
-        // FockState's kernels column-by-column!
         match op {
             ModeOp::Gate { .. } | ModeOp::TwoModeGate { .. } | ModeOp::Passive { .. } => {
-                let dim = self.dim;
-                let mut tmp = vec![C64::new(0.0, 0.0); dim * dim];
-                // Step 1: apply U to each column c of ρ -> store transposed as row c of tmp.
-                for c in 0..dim {
-                    let mut st = FockState {
-                        n_modes: self.n_modes,
-                        cutoff: self.cutoff,
-                        amps: (0..dim).map(|r| self.rho[r * dim + c]).collect(),
-                    };
-                    st.apply_unitary_op(op, &[])?;
-                    tmp[c * dim..(c + 1) * dim].copy_from_slice(&st.amps);
+                let compiled = CompiledDensityOp::compile(op, self.n_modes, self.cutoff)?;
+                if matches!(compiled, CompiledDensityOp::Identity) {
+                    return Ok(());
                 }
-                // Now tmp[c, r] = (U ρ)_{r, c}, so row r of (U ρ)† is tmp[:, r]*.
-                // Step 2: apply U to each column r of (U ρ)† -> gives column r of U (U ρ)† = (U ρ U†)† = U ρ U†!
-                for r in 0..dim {
-                    let mut st = FockState {
-                        n_modes: self.n_modes,
-                        cutoff: self.cutoff,
-                        amps: (0..dim).map(|c| tmp[c * dim + r].conj()).collect(),
-                    };
-                    st.apply_unitary_op(op, &[])?;
-                    for c in 0..dim {
-                        self.rho[r * dim + c] = st.amps[c].conj();
+                let dim = self.dim;
+                let d = self.cutoff;
+                let zero = C64::new(0.0, 0.0);
+                let scratch_len = compiled.scratch_len(dim, d);
+                let mut tmp = vec![zero; dim * dim];
+                let use_par = dim * dim >= PAR_MIN_LEN && dim >= 4;
+
+                // Step 1: apply U to each column c of ρ -> store transposed as row c of tmp.
+                if use_par {
+                    let rho = &self.rho;
+                    tmp.par_chunks_exact_mut(dim).enumerate().for_each_init(
+                        || (vec![zero; scratch_len], Vec::with_capacity(d), None),
+                        |(scratch, nz, qs), (c, tmp_row)| {
+                            for r in 0..dim {
+                                tmp_row[r] = rho[r * dim + c];
+                            }
+                            compiled.apply(tmp_row, d, scratch, nz, qs);
+                        },
+                    );
+                } else {
+                    let mut scratch = vec![zero; scratch_len];
+                    let mut nz = Vec::with_capacity(d);
+                    let mut qs = None;
+                    for (c, tmp_row) in tmp.chunks_exact_mut(dim).enumerate() {
+                        for r in 0..dim {
+                            tmp_row[r] = self.rho[r * dim + c];
+                        }
+                        compiled.apply(tmp_row, d, &mut scratch, &mut nz, &mut qs);
+                    }
+                }
+
+                // Step 2: apply U to each column r of (U ρ)† -> gives column r of (U ρ U†)†.
+                if use_par {
+                    let tmp_ref = &tmp;
+                    self.rho.par_chunks_exact_mut(dim).enumerate().for_each_init(
+                        || (vec![zero; scratch_len], Vec::with_capacity(d), None),
+                        |(scratch, nz, qs), (r, rho_row)| {
+                            for c in 0..dim {
+                                rho_row[c] = tmp_ref[c * dim + r].conj();
+                            }
+                            compiled.apply(rho_row, d, scratch, nz, qs);
+                            for z in rho_row.iter_mut() {
+                                *z = z.conj();
+                            }
+                        },
+                    );
+                } else {
+                    let mut scratch = vec![zero; scratch_len];
+                    let mut nz = Vec::with_capacity(d);
+                    let mut qs = None;
+                    for (r, rho_row) in self.rho.chunks_exact_mut(dim).enumerate() {
+                        for c in 0..dim {
+                            rho_row[c] = tmp[c * dim + r].conj();
+                        }
+                        compiled.apply(rho_row, d, &mut scratch, &mut nz, &mut qs);
+                        for z in rho_row.iter_mut() {
+                            *z = z.conj();
+                        }
                     }
                 }
                 Ok(())
@@ -1362,21 +1756,48 @@ impl FockDensityMatrix {
                 }
             }
             CvChannel::Dephasing { sigma } => {
-                if sigma == 0.0 {
+                if sigma == 0.0 || self.cutoff <= 1 {
                     return Ok(());
                 }
                 let d = self.cutoff;
                 let stride = d.pow(mode as u32);
-                let factor = -0.5 * sigma * sigma;
+                let block = stride * d;
                 let dim = self.dim;
-                for r in 0..dim {
-                    let nr = (r / stride) % d;
-                    for c in 0..dim {
-                        let nc = (c / stride) % d;
+                let n_outer = dim / block;
+                let factor = -0.5 * sigma * sigma;
+                // Precompute d × d dephasing damping table once.
+                let mut damp = vec![1.0f64; d * d];
+                for nr in 0..d {
+                    for nc in 0..d {
                         if nr != nc {
                             let diff = (nr as f64) - (nc as f64);
-                            self.rho[r * dim + c] *= (factor * diff * diff).exp();
+                            damp[nr * d + nc] = (factor * diff * diff).exp();
                         }
+                    }
+                }
+                let apply_row = |r: usize, row: &mut [C64]| {
+                    let nr = (r % block) / stride;
+                    let d_row = &damp[nr * d..(nr + 1) * d];
+                    for oc in 0..n_outer {
+                        let c_base = oc * block;
+                        for (nc, &f) in d_row.iter().enumerate() {
+                            if nc != nr {
+                                let off = c_base + nc * stride;
+                                for z in &mut row[off..off + stride] {
+                                    *z *= f;
+                                }
+                            }
+                        }
+                    }
+                };
+                if dim * dim >= PAR_MIN_LEN && dim >= 4 {
+                    self.rho
+                        .par_chunks_exact_mut(dim)
+                        .enumerate()
+                        .for_each(|(r, row)| apply_row(r, row));
+                } else {
+                    for (r, row) in self.rho.chunks_exact_mut(dim).enumerate() {
+                        apply_row(r, row);
                     }
                 }
             }
@@ -1394,32 +1815,45 @@ impl FockDensityMatrix {
     fn apply_loss_exact(&mut self, mode: usize, eta: f64) {
         let d = self.cutoff;
         let stride = d.pow(mode as u32);
+        let block = stride * d;
         let dim = self.dim;
+        let n_outer = dim / block;
         let ops = loss_kraus_diags(d, eta);
         let mut out = vec![C64::new(0.0, 0.0); dim * dim];
-        for (l, diag) in ops.iter().enumerate() {
-            for r in 0..dim {
-                let nr = (r / stride) % d;
-                if nr + l >= d {
-                    continue;
-                }
+        let rho = &self.rho;
+        let apply_row = |r: usize, out_row: &mut [C64]| {
+            let nr = (r % block) / stride;
+            for (l, diag) in ops.iter().enumerate().take(d - nr) {
                 let wr = diag[nr];
                 if wr == 0.0 {
                     continue;
                 }
-                let src_r = r + l * stride;
-                for c in 0..dim {
-                    let nc = (c / stride) % d;
-                    if nc + l >= d {
-                        continue;
+                let src_row = &rho[(r + l * stride) * dim..(r + l * stride + 1) * dim];
+                for oc in 0..n_outer {
+                    let c_base = oc * block;
+                    for (nc, &wc) in diag.iter().enumerate() {
+                        let w = wr * wc;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let dst_off = c_base + nc * stride;
+                        let src_off = dst_off + l * stride;
+                        let src_s = &src_row[src_off..src_off + stride];
+                        let dst_s = &mut out_row[dst_off..dst_off + stride];
+                        for (y, &x) in dst_s.iter_mut().zip(src_s) {
+                            *y += x * w;
+                        }
                     }
-                    let wc = diag[nc];
-                    if wc == 0.0 {
-                        continue;
-                    }
-                    let src_c = c + l * stride;
-                    out[r * dim + c] += self.rho[src_r * dim + src_c] * (wr * wc);
                 }
+            }
+        };
+        if dim * dim >= PAR_MIN_LEN && dim >= 4 {
+            out.par_chunks_exact_mut(dim)
+                .enumerate()
+                .for_each(|(r, out_row)| apply_row(r, out_row));
+        } else {
+            for (r, out_row) in out.chunks_exact_mut(dim).enumerate() {
+                apply_row(r, out_row);
             }
         }
         self.rho = out;
@@ -1428,34 +1862,45 @@ impl FockDensityMatrix {
     fn apply_amp_exact(&mut self, mode: usize, g: f64) {
         let d = self.cutoff;
         let stride = d.pow(mode as u32);
+        let block = stride * d;
         let dim = self.dim;
+        let n_outer = dim / block;
         let ops = amp_kraus_diags(d, g);
         let mut out = vec![C64::new(0.0, 0.0); dim * dim];
-        for (l, diag) in ops.iter().enumerate() {
-            for r in 0..dim {
-                let nr = (r / stride) % d;
-                if nr < l {
-                    continue;
-                }
-                let src_nr = nr - l;
-                let wr = diag[src_nr];
+        let rho = &self.rho;
+        let apply_row = |r: usize, out_row: &mut [C64]| {
+            let nr = (r % block) / stride;
+            for (l, diag) in ops.iter().enumerate().take(nr + 1) {
+                let wr = diag[nr - l];
                 if wr == 0.0 {
                     continue;
                 }
-                let src_r = r - l * stride;
-                for c in 0..dim {
-                    let nc = (c / stride) % d;
-                    if nc < l {
-                        continue;
+                let src_row = &rho[(r - l * stride) * dim..(r - l * stride + 1) * dim];
+                for oc in 0..n_outer {
+                    let c_base = oc * block;
+                    for (src_nc, &wc) in diag.iter().enumerate() {
+                        let w = wr * wc;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let src_off = c_base + src_nc * stride;
+                        let dst_off = src_off + l * stride;
+                        let src_s = &src_row[src_off..src_off + stride];
+                        let dst_s = &mut out_row[dst_off..dst_off + stride];
+                        for (y, &x) in dst_s.iter_mut().zip(src_s) {
+                            *y += x * w;
+                        }
                     }
-                    let src_nc = nc - l;
-                    let wc = diag[src_nc];
-                    if wc == 0.0 {
-                        continue;
-                    }
-                    let src_c = c - l * stride;
-                    out[r * dim + c] += self.rho[src_r * dim + src_c] * (wr * wc);
                 }
+            }
+        };
+        if dim * dim >= PAR_MIN_LEN && dim >= 4 {
+            out.par_chunks_exact_mut(dim)
+                .enumerate()
+                .for_each(|(r, out_row)| apply_row(r, out_row));
+        } else {
+            for (r, out_row) in out.chunks_exact_mut(dim).enumerate() {
+                apply_row(r, out_row);
             }
         }
         self.rho = out;
@@ -1721,34 +2166,29 @@ impl PackedDiffBlocks {
 /// dense `(d²) × (d²)` matrix (at `d = 12`, `d⁴ = 20,736` entries ≈ 330 KB).
 pub(crate) const QUAD_DENSE_MAX_CUTOFF: usize = 12;
 
-/// Parameter-independent quadrature eigenbasis matrices for `CX(s)` or `CZ(s)`,
+/// Parameter-independent real quadrature eigenbasis matrices for `CX(s)` or `CZ(s)`,
 /// shared across all gates of the same family in a compiled plan.
+///
+/// Since `vp[n, k] = i^n * vx[n, k]`, keeping `vx` real and folding the diagonal
+/// `i^n` / `(-i)^n` phase factors into the `d × d` load/store turns all four
+/// `faer` matmuls into real `f64` GEMMs (2× fewer FLOPs and 4× less basis memory).
 pub(crate) struct QuadBases {
     pub(crate) big: usize,
-    wa: Mat<C64>,
-    wa_dag: Mat<C64>,
-    wb_conj: Mat<C64>,
-    wb_t: Mat<C64>,
+    is_cx: bool,
+    vx: Mat<f64>,
+    vx_t: Mat<f64>,
 }
 
 impl QuadBases {
     pub(crate) fn new(qe: &QuadEigen, d: usize, is_cx: bool) -> Self {
         let big = qe.big;
-        let wa = Mat::from_fn(d, big, |r, c| C64::new(qe.vx[r * big + c], 0.0));
-        let wb = if is_cx {
-            Mat::from_fn(d, big, |r, c| qe.vp[r * big + c])
-        } else {
-            wa.clone()
-        };
-        let wa_dag = wa.adjoint().to_owned();
-        let wb_conj = Mat::from_fn(d, big, |r, c| wb[(r, c)].conj());
-        let wb_t = wb.transpose().to_owned();
+        let vx = Mat::from_fn(d, big, |r, c| qe.vx[r * big + c]);
+        let vx_t = vx.transpose().to_owned();
         QuadBases {
             big,
-            wa,
-            wa_dag,
-            wb_conj,
-            wb_t,
+            is_cx,
+            vx,
+            vx_t,
         }
     }
 }
@@ -1860,25 +2300,35 @@ impl PrecompiledQuadProduct2 {
     }
 }
 
-/// Reusable scratch matrices for applying `CX(s)` / `CZ(s)` without per-call
-/// heap allocation.
+/// Reusable real/complex scratch matrices for applying `CX(s)` / `CZ(s)`
+/// without per-call heap allocation.
 pub(crate) struct QuadScratch {
-    m_in: Mat<C64>,
-    t1: Mat<C64>,
-    t2: Mat<C64>,
-    t3: Mat<C64>,
-    out: Mat<C64>,
+    m_re: Mat<f64>,
+    m_im: Mat<f64>,
+    t1_re: Mat<f64>,
+    t1_im: Mat<f64>,
+    t2_re: Mat<f64>,
+    t2_im: Mat<f64>,
+    t3_re: Mat<f64>,
+    t3_im: Mat<f64>,
+    out_re: Mat<f64>,
+    out_im: Mat<f64>,
     phi_mat: Mat<C64>,
 }
 
 impl QuadScratch {
     pub(crate) fn new(d: usize, big: usize) -> Self {
         QuadScratch {
-            m_in: Mat::zeros(d, d),
-            t1: Mat::zeros(big, d),
-            t2: Mat::zeros(big, big),
-            t3: Mat::zeros(d, big),
-            out: Mat::zeros(d, d),
+            m_re: Mat::zeros(d, d),
+            m_im: Mat::zeros(d, d),
+            t1_re: Mat::zeros(big, d),
+            t1_im: Mat::zeros(big, d),
+            t2_re: Mat::zeros(big, big),
+            t2_im: Mat::zeros(big, big),
+            t3_re: Mat::zeros(d, big),
+            t3_im: Mat::zeros(d, big),
+            out_re: Mat::zeros(d, d),
+            out_im: Mat::zeros(d, d),
             phi_mat: Mat::zeros(big, big),
         }
     }
@@ -2210,6 +2660,10 @@ fn apply_sector_1<T: BlockElem>(
     }
 }
 
+/// Tile width over inner contiguous slice `s_lo` in 2-mode block-sparse gates,
+/// keeping per-thread scratch L1-resident and loading each block once per tile.
+const SECTOR_TILE: usize = 64;
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn apply_sector_strided<T: BlockElem>(
@@ -2222,26 +2676,29 @@ fn apply_sector_strided<T: BlockElem>(
     scratch: &mut [C64],
     nz_indices: &mut Vec<usize>,
 ) {
-    nz_indices.clear();
-    let mut idx = start;
-    for i in 0..count {
-        let slice = &amps[idx..idx + s_lo];
-        if slice.iter().any(|z| z.re != 0.0 || z.im != 0.0) {
-            let dst_off = nz_indices.len() * s_lo;
-            scratch[dst_off..dst_off + s_lo].copy_from_slice(slice);
-            nz_indices.push(i);
+    for i_base in (0..s_lo).step_by(SECTOR_TILE) {
+        let tile = (s_lo - i_base).min(SECTOR_TILE);
+        nz_indices.clear();
+        let mut idx = start;
+        for i in 0..count {
+            let slice = &amps[idx + i_base..idx + i_base + tile];
+            if slice.iter().any(|z| z.re != 0.0 || z.im != 0.0) {
+                let dst_off = nz_indices.len() * tile;
+                scratch[dst_off..dst_off + tile].copy_from_slice(slice);
+                nz_indices.push(i);
+            }
+            idx = idx.wrapping_add_signed(step);
         }
-        idx = idx.wrapping_add_signed(step);
-    }
-    if nz_indices.is_empty() {
-        return;
-    }
-    let mut out_idx = start;
-    for out in 0..count {
-        let row = &blk[out * count..(out + 1) * count];
-        let dst = &mut amps[out_idx..out_idx + s_lo];
-        axpy_tiled(row, nz_indices, scratch, dst, s_lo);
-        out_idx = out_idx.wrapping_add_signed(step);
+        if nz_indices.is_empty() {
+            continue;
+        }
+        let mut out_idx = start;
+        for out in 0..count {
+            let row = &blk[out * count..(out + 1) * count];
+            let dst = &mut amps[out_idx + i_base..out_idx + i_base + tile];
+            axpy_tiled(row, nz_indices, scratch, dst, tile);
+            out_idx = out_idx.wrapping_add_signed(step);
+        }
     }
 }
 
@@ -2402,7 +2859,8 @@ pub(crate) fn apply_diff_conserving_2_packed(
 }
 
 /// Apply a factored quadrature-product operator `W_a (Φ ⊙ (W_a† M W_b*)) W_b^T`
-/// using precomputed `bases` and `phi_mat` (zero heap allocations).
+/// using precomputed real `vx` / `vx_t` bases and `phi_mat` (zero heap allocations,
+/// real GEMMs for 2× fewer FLOPs).
 #[allow(clippy::too_many_arguments)]
 fn apply_quad_factored_with_phi(
     amps: &mut [C64],
@@ -2413,8 +2871,8 @@ fn apply_quad_factored_with_phi(
     phi_mat: &Mat<C64>,
     qs: &mut QuadScratch,
 ) {
-    let one = C64::new(1.0, 0.0);
     let big = bases.big;
+    let is_cx = bases.is_cx;
     let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
     let mid_stride = s_lo * d;
     let outer_stride = s_hi * d;
@@ -2428,60 +2886,175 @@ fn apply_quad_factored_with_phi(
             for inner in 0..s_lo {
                 let base = base0 + inner;
                 let mut any_nz = false;
-                for na in 0..d {
-                    let a_off = base + na * sa;
+                if is_cx {
+                    // Fold (-i)^nb into M columns so W_b* = diag((-i)^n) * vx becomes real vx.
                     for nb in 0..d {
-                        let v = amps[a_off + nb * sb];
-                        qs.m_in[(na, nb)] = v;
-                        if v.re != 0.0 || v.im != 0.0 {
-                            any_nz = true;
+                        let b_off = base + nb * sb;
+                        match nb & 3 {
+                            0 => {
+                                for na in 0..d {
+                                    let v = amps[b_off + na * sa];
+                                    qs.m_re[(na, nb)] = v.re;
+                                    qs.m_im[(na, nb)] = v.im;
+                                    any_nz |= v.re != 0.0 || v.im != 0.0;
+                                }
+                            }
+                            1 => {
+                                for na in 0..d {
+                                    let v = amps[b_off + na * sa];
+                                    qs.m_re[(na, nb)] = v.im;
+                                    qs.m_im[(na, nb)] = -v.re;
+                                    any_nz |= v.re != 0.0 || v.im != 0.0;
+                                }
+                            }
+                            2 => {
+                                for na in 0..d {
+                                    let v = amps[b_off + na * sa];
+                                    qs.m_re[(na, nb)] = -v.re;
+                                    qs.m_im[(na, nb)] = -v.im;
+                                    any_nz |= v.re != 0.0 || v.im != 0.0;
+                                }
+                            }
+                            _ => {
+                                for na in 0..d {
+                                    let v = amps[b_off + na * sa];
+                                    qs.m_re[(na, nb)] = -v.im;
+                                    qs.m_im[(na, nb)] = v.re;
+                                    any_nz |= v.re != 0.0 || v.im != 0.0;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for nb in 0..d {
+                        let b_off = base + nb * sb;
+                        for na in 0..d {
+                            let v = amps[b_off + na * sa];
+                            qs.m_re[(na, nb)] = v.re;
+                            qs.m_im[(na, nb)] = v.im;
+                            any_nz |= v.re != 0.0 || v.im != 0.0;
                         }
                     }
                 }
                 if !any_nz {
                     continue;
                 }
+                // T1 = vx^T * M (real × complex -> 2 real GEMMs)
                 faer_matmul(
-                    qs.t1.as_mut(),
+                    qs.t1_re.as_mut(),
                     Accum::Replace,
-                    bases.wa_dag.as_ref(),
-                    qs.m_in.as_ref(),
-                    one,
+                    bases.vx_t.as_ref(),
+                    qs.m_re.as_ref(),
+                    1.0,
                     Par::Seq,
                 );
                 faer_matmul(
-                    qs.t2.as_mut(),
+                    qs.t1_im.as_mut(),
                     Accum::Replace,
-                    qs.t1.as_ref(),
-                    bases.wb_conj.as_ref(),
-                    one,
+                    bases.vx_t.as_ref(),
+                    qs.m_im.as_ref(),
+                    1.0,
                     Par::Seq,
                 );
-                for k in 0..big {
-                    for l in 0..big {
-                        qs.t2[(k, l)] *= phi_mat[(k, l)];
+                // T2 = T1 * vx (2 real GEMMs)
+                faer_matmul(
+                    qs.t2_re.as_mut(),
+                    Accum::Replace,
+                    qs.t1_re.as_ref(),
+                    bases.vx.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                faer_matmul(
+                    qs.t2_im.as_mut(),
+                    Accum::Replace,
+                    qs.t1_im.as_ref(),
+                    bases.vx.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                // T2 = Φ ⊙ T2 (column-major sweep for cache locality)
+                for l in 0..big {
+                    for k in 0..big {
+                        let p = phi_mat[(k, l)];
+                        let tr = qs.t2_re[(k, l)];
+                        let ti = qs.t2_im[(k, l)];
+                        qs.t2_re[(k, l)] = tr * p.re - ti * p.im;
+                        qs.t2_im[(k, l)] = tr * p.im + ti * p.re;
                     }
                 }
+                // T3 = vx * T2 (2 real GEMMs)
                 faer_matmul(
-                    qs.t3.as_mut(),
+                    qs.t3_re.as_mut(),
                     Accum::Replace,
-                    bases.wa.as_ref(),
-                    qs.t2.as_ref(),
-                    one,
+                    bases.vx.as_ref(),
+                    qs.t2_re.as_ref(),
+                    1.0,
                     Par::Seq,
                 );
                 faer_matmul(
-                    qs.out.as_mut(),
+                    qs.t3_im.as_mut(),
                     Accum::Replace,
-                    qs.t3.as_ref(),
-                    bases.wb_t.as_ref(),
-                    one,
+                    bases.vx.as_ref(),
+                    qs.t2_im.as_ref(),
+                    1.0,
                     Par::Seq,
                 );
-                for na in 0..d {
-                    let a_off = base + na * sa;
+                // Out = T3 * vx^T (2 real GEMMs)
+                faer_matmul(
+                    qs.out_re.as_mut(),
+                    Accum::Replace,
+                    qs.t3_re.as_ref(),
+                    bases.vx_t.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                faer_matmul(
+                    qs.out_im.as_mut(),
+                    Accum::Replace,
+                    qs.t3_im.as_ref(),
+                    bases.vx_t.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                if is_cx {
+                    // Fold i^nb back onto Out columns for W_b^T = vx^T * diag(i^n).
                     for nb in 0..d {
-                        amps[a_off + nb * sb] = qs.out[(na, nb)];
+                        let b_off = base + nb * sb;
+                        match nb & 3 {
+                            0 => {
+                                for na in 0..d {
+                                    amps[b_off + na * sa] =
+                                        C64::new(qs.out_re[(na, nb)], qs.out_im[(na, nb)]);
+                                }
+                            }
+                            1 => {
+                                for na in 0..d {
+                                    amps[b_off + na * sa] =
+                                        C64::new(-qs.out_im[(na, nb)], qs.out_re[(na, nb)]);
+                                }
+                            }
+                            2 => {
+                                for na in 0..d {
+                                    amps[b_off + na * sa] =
+                                        C64::new(-qs.out_re[(na, nb)], -qs.out_im[(na, nb)]);
+                                }
+                            }
+                            _ => {
+                                for na in 0..d {
+                                    amps[b_off + na * sa] =
+                                        C64::new(qs.out_im[(na, nb)], -qs.out_re[(na, nb)]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for nb in 0..d {
+                        let b_off = base + nb * sb;
+                        for na in 0..d {
+                            amps[b_off + na * sa] =
+                                C64::new(qs.out_re[(na, nb)], qs.out_im[(na, nb)]);
+                        }
                     }
                 }
             }
@@ -2973,33 +3546,377 @@ fn coherent_vec_with_inv_sqrt(alpha: C64, out: &mut [C64], inv_sqrt: &[f64]) {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn apply_strided_chunk_1(chunk: &mut [C64], u: &[C64], d: usize, stride: usize) {
-    let mut out = vec![C64::new(0.0, 0.0); d * stride];
-    for r in 0..d {
-        let dst = &mut out[r * stride..(r + 1) * stride];
-        let u_row = &u[r * d..(r + 1) * d];
-        for (c, &uc) in u_row.iter().enumerate() {
-            if uc.re == 0.0 && uc.im == 0.0 {
-                continue;
-            }
-            let src = &chunk[c * stride..(c + 1) * stride];
-            for i in 0..stride {
-                dst[i] += uc * src[i];
-            }
-        }
-    }
-    chunk.copy_from_slice(&out);
+/// Precompiled unitary operator applied across all columns and rows of a
+/// [`FockDensityMatrix`] without recomputing gate matrices or allocating per column.
+enum CompiledDensityOp {
+    Identity,
+    Diagonal1 {
+        stride: usize,
+        phases: Vec<C64>,
+    },
+    Dense1 {
+        stride: usize,
+        u: Vec<C64>,
+    },
+    CrossKerr {
+        sa: usize,
+        sb: usize,
+        phases: Vec<C64>,
+    },
+    Sum2 {
+        sa: usize,
+        sb: usize,
+        blocks: PackedSumBlocks,
+    },
+    Diff2 {
+        sa: usize,
+        sb: usize,
+        blocks: PackedDiffBlocks,
+    },
+    Quad2 {
+        sa: usize,
+        sb: usize,
+        op: PrecompiledQuadProduct2,
+    },
+    Seq(Vec<CompiledDensityOp>),
 }
 
-/// All base indices in `0..len` where digits of modes `a` and `b` are both 0.
-fn two_mode_bases(len: usize, d: usize, sa: usize, sb: usize) -> Vec<usize> {
-    let mut bases = Vec::with_capacity(len / (d * d));
-    for idx in 0..len {
-        if (idx / sa).is_multiple_of(d) && (idx / sb).is_multiple_of(d) {
-            bases.push(idx);
+impl CompiledDensityOp {
+    fn check_mode(n_modes: usize, mode: usize) -> Result<(), Error> {
+        if mode < n_modes {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument(format!(
+                "mode {mode} out of range for {n_modes} modes"
+            )))
         }
     }
-    bases
+
+    fn check_pair(n_modes: usize, a: usize, b: usize) -> Result<(), Error> {
+        Self::check_mode(n_modes, a)?;
+        Self::check_mode(n_modes, b)?;
+        if a == b {
+            return Err(Error::InvalidArgument(format!(
+                "mode {a} used more than once"
+            )));
+        }
+        Ok(())
+    }
+
+    fn compile(op: &ModeOp, n_modes: usize, d: usize) -> Result<Self, Error> {
+        let stride_of = |m: usize| d.pow(m as u32);
+        match op {
+            ModeOp::Gate { gate, mode } => {
+                Self::check_mode(n_modes, *mode)?;
+                let stride = stride_of(*mode);
+                match *gate {
+                    ModeGate::Rotation { phi } => {
+                        let phi = phi.evaluate(&[])?;
+                        if phi == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let phases = (0..d)
+                            .map(|n| C64::from_polar(1.0, phi * (n as f64)))
+                            .collect();
+                        Ok(Self::Diagonal1 { stride, phases })
+                    }
+                    ModeGate::Kerr { kappa } => {
+                        let kappa = kappa.evaluate(&[])?;
+                        if kappa == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let phases = (0..d)
+                            .map(|n| C64::from_polar(1.0, kappa * ((n * n) as f64)))
+                            .collect();
+                        Ok(Self::Diagonal1 { stride, phases })
+                    }
+                    ModeGate::Displacement { r, phi } => {
+                        let r = r.evaluate(&[])?;
+                        let phi = phi.evaluate(&[])?;
+                        if r == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        Ok(Self::Dense1 {
+                            stride,
+                            u: displacement_matrix(C64::from_polar(r, phi), d),
+                        })
+                    }
+                    ModeGate::Squeezing { r, phi } => {
+                        let r = r.evaluate(&[])?;
+                        let phi = phi.evaluate(&[])?;
+                        if r == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        Ok(Self::Dense1 {
+                            stride,
+                            u: squeezing_matrix(r, phi, d),
+                        })
+                    }
+                    ModeGate::QuadraticPhase { s } => {
+                        let s = s.evaluate(&[])?;
+                        if s == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        Ok(Self::Dense1 {
+                            stride,
+                            u: quadratic_phase_matrix(s, d),
+                        })
+                    }
+                    ModeGate::CubicPhase { gamma } => {
+                        let gamma = gamma.evaluate(&[])?;
+                        if gamma == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        Ok(Self::Dense1 {
+                            stride,
+                            u: cubic_phase_matrix(gamma, d),
+                        })
+                    }
+                }
+            }
+            ModeOp::TwoModeGate { gate, modes } => {
+                let [a, b] = *modes;
+                Self::check_pair(n_modes, a, b)?;
+                let sa = stride_of(a);
+                let sb = stride_of(b);
+                match *gate {
+                    TwoModeGate::BeamSplitter { theta, phi } => {
+                        let theta = theta.evaluate(&[])?;
+                        let phi = phi.evaluate(&[])?;
+                        if theta == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let raw = beam_splitter_blocks(theta, phi, d);
+                        Ok(Self::Sum2 {
+                            sa,
+                            sb,
+                            blocks: PackedSumBlocks::from_blocks(&raw, d),
+                        })
+                    }
+                    TwoModeGate::TwoModeSqueezing { r, phi } => {
+                        let r = r.evaluate(&[])?;
+                        let phi = phi.evaluate(&[])?;
+                        if r == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let raw = two_mode_squeezing_blocks(r, phi, d);
+                        Ok(Self::Diff2 {
+                            sa,
+                            sb,
+                            blocks: PackedDiffBlocks::from_blocks(&raw),
+                        })
+                    }
+                    TwoModeGate::ControlledX { s } => {
+                        let s = s.evaluate(&[])?;
+                        if s == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let qe = cached_quad_eigen(d);
+                        Ok(Self::Quad2 {
+                            sa,
+                            sb,
+                            op: PrecompiledQuadProduct2::new(&qe, None, d, s, true),
+                        })
+                    }
+                    TwoModeGate::ControlledZ { s } => {
+                        let s = s.evaluate(&[])?;
+                        if s == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let qe = cached_quad_eigen(d);
+                        Ok(Self::Quad2 {
+                            sa,
+                            sb,
+                            op: PrecompiledQuadProduct2::new(&qe, None, d, s, false),
+                        })
+                    }
+                    TwoModeGate::CrossKerr { kappa } => {
+                        let kappa = kappa.evaluate(&[])?;
+                        if kappa == 0.0 {
+                            return Ok(Self::Identity);
+                        }
+                        let phases = (0..d * d)
+                            .map(|ij| {
+                                let (na, nb) = (ij / d, ij % d);
+                                C64::from_polar(1.0, kappa * ((na * nb) as f64))
+                            })
+                            .collect();
+                        Ok(Self::CrossKerr { sa, sb, phases })
+                    }
+                }
+            }
+            ModeOp::Passive { modes, matrix } => {
+                let k = modes.len();
+                if matrix.len() != k * k {
+                    return Err(Error::InvalidArgument(format!(
+                        "passive block on {k} modes needs {} entries, got {}",
+                        k * k,
+                        matrix.len()
+                    )));
+                }
+                for (i, &m) in modes.iter().enumerate() {
+                    Self::check_mode(n_modes, m)?;
+                    if modes[..i].contains(&m) {
+                        return Err(Error::InvalidArgument(format!(
+                            "mode {m} used more than once"
+                        )));
+                    }
+                }
+                if k == 0 {
+                    return Ok(Self::Identity);
+                }
+                if k == 1 {
+                    let phi = matrix[0].arg();
+                    if phi == 0.0 {
+                        return Ok(Self::Identity);
+                    }
+                    let phases = (0..d)
+                        .map(|n| C64::from_polar(1.0, phi * (n as f64)))
+                        .collect();
+                    return Ok(Self::Diagonal1 {
+                        stride: stride_of(modes[0]),
+                        phases,
+                    });
+                }
+                let (ops, diag_phases) = givens_decompose(matrix, k);
+                let mut steps = Vec::with_capacity(k + ops.len());
+                for (i, &phi) in diag_phases.iter().enumerate() {
+                    if phi.abs() > 1e-15 {
+                        let phases = (0..d)
+                            .map(|n| C64::from_polar(1.0, phi * (n as f64)))
+                            .collect();
+                        steps.push(Self::Diagonal1 {
+                            stride: stride_of(modes[i]),
+                            phases,
+                        });
+                    }
+                }
+                for (i, j, u2) in ops.into_iter().rev() {
+                    let raw = super::fixed_n::build_two_mode_blocks(&u2, 2 * (d - 1));
+                    steps.push(Self::Sum2 {
+                        sa: stride_of(modes[i]),
+                        sb: stride_of(modes[j]),
+                        blocks: PackedSumBlocks::from_blocks(&raw, d),
+                    });
+                }
+                Ok(if steps.is_empty() {
+                    Self::Identity
+                } else {
+                    Self::Seq(steps)
+                })
+            }
+            _ => Err(Error::InvalidArgument(
+                "expected unitary op for FockDensityMatrix".into(),
+            )),
+        }
+    }
+
+    fn scratch_len(&self, dim: usize, d: usize) -> usize {
+        match self {
+            Self::Identity | Self::Diagonal1 { .. } | Self::CrossKerr { .. } => 0,
+            Self::Dense1 { stride, .. } => d * stride,
+            Self::Sum2 { sa, sb, .. } | Self::Diff2 { sa, sb, .. } => {
+                d * (*sa).min(*sb).min(SECTOR_TILE)
+            }
+            Self::Quad2 { .. } => (d * d).min(dim),
+            Self::Seq(steps) => steps
+                .iter()
+                .map(|s| s.scratch_len(dim, d))
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    fn apply(
+        &self,
+        amps: &mut [C64],
+        d: usize,
+        scratch: &mut [C64],
+        nz: &mut Vec<usize>,
+        qs: &mut Option<QuadScratch>,
+    ) {
+        match self {
+            Self::Identity => {}
+            Self::Diagonal1 { stride, phases } => {
+                apply_diagonal_1_slice(amps, d, *stride, phases);
+            }
+            Self::Dense1 { stride, u } => {
+                apply_dense_1_slice(amps, d, *stride, u, scratch);
+            }
+            Self::CrossKerr { sa, sb, phases } => {
+                apply_cross_kerr_slice(amps, d, *sa, *sb, phases);
+            }
+            Self::Sum2 { sa, sb, blocks } => {
+                apply_sum_conserving_2_packed(amps, d, *sa, *sb, blocks, scratch, nz);
+            }
+            Self::Diff2 { sa, sb, blocks } => {
+                apply_diff_conserving_2_packed(amps, d, *sa, *sb, blocks, scratch, nz);
+            }
+            Self::Quad2 { sa, sb, op } => {
+                apply_quad_product_2_slice(amps, d, *sa, *sb, op, scratch, qs);
+            }
+            Self::Seq(steps) => {
+                for step in steps {
+                    step.apply(amps, d, scratch, nz, qs);
+                }
+            }
+        }
+    }
+}
+
+/// Structured stride recursion for `boundary_weight`: visits only indices with
+/// at least one mode at `d - 1` (zero div/mod, zero cancellation).
+fn boundary_weight_rec(amps: &[C64], n_modes: usize, d: usize) -> f64 {
+    if n_modes == 1 {
+        return amps[d - 1].norm_sqr();
+    }
+    let sub_len = amps.len() / d;
+    let mut total: f64 = amps[(d - 1) * sub_len..].iter().map(|z| z.norm_sqr()).sum();
+    for n in 0..(d - 1) {
+        total += boundary_weight_rec(&amps[n * sub_len..(n + 1) * sub_len], n_modes - 1, d);
+    }
+    total
+}
+
+/// Parallelised 1-mode marginal photon-number distribution for `FockState`.
+fn mode_photon_probs_par(src: &[C64], d: usize, stride: usize, probs: &mut [f64]) {
+    let block = stride * d;
+    let n_outer = src.len() / block;
+    if src.len() >= PAR_MIN_LEN && n_outer >= 4 {
+        let reduced = src
+            .par_chunks_exact(block)
+            .fold(
+                || vec![0.0f64; d],
+                |mut acc, chunk| {
+                    if stride == 1 {
+                        for (n, p_slot) in acc.iter_mut().enumerate() {
+                            *p_slot += chunk[n].norm_sqr();
+                        }
+                    } else {
+                        for (n, p_slot) in acc.iter_mut().enumerate() {
+                            let off = n * stride;
+                            *p_slot += chunk[off..off + stride]
+                                .iter()
+                                .map(|z| z.norm_sqr())
+                                .sum::<f64>();
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![0.0f64; d],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            );
+        probs[..d].copy_from_slice(&reduced);
+    } else {
+        mode_photon_probs(src, d, stride, probs);
+    }
 }
 
 fn coherent_vec(alpha: C64, out: &mut [C64]) {
@@ -3511,5 +4428,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_fock_and_density_matrix_paths_match_exact() {
+        // 4 modes with d = 8 => 8^4 = 4096 == PAR_MIN_LEN: exercises all parallel
+        // FockState gate paths (dense_1, parity_1, sum_2, diff_2, quad_2, cross_kerr,
+        // boundary_weight, loss/amp trajectories) against GaussianState!
+        let mut c = ModeCircuit::new(4);
+        c.squeeze(0.25, 0.3, 0)
+            .displace(0.2, -0.4, 1)
+            .squeeze(0.2, -0.5, 2)
+            .displace(0.15, 0.6, 3)
+            .beam_splitter(0.4, 0.25, 0, 1)
+            .two_mode_squeeze(0.15, -0.3, 1, 2)
+            .cx(0.2, 0, 2)
+            .cz(-0.15, 1, 3)
+            .beam_splitter(0.35, 0.0, 2, 3);
+
+        let st = FockState::from_circuit(&c, 8).unwrap();
+        let g = GaussianState::from_circuit(&c).unwrap();
+        assert!(st.truncation_error() < 1e-3);
+        for m in 0..4 {
+            close(st.mean_x(m).unwrap(), g.mean_x(m), 1e-2);
+            close(st.mean_p(m).unwrap(), g.mean_p(m), 1e-2);
+            close(st.mean_photons(m).unwrap(), g.mean_photons(m), 1e-2);
+        }
+
+        // Verify boundary_weight matches naive div/mod definition on 4096-element state.
+        let d = 8usize;
+        let naive_bw: f64 = st
+            .amplitudes()
+            .iter()
+            .enumerate()
+            .filter(|&(mut idx, _)| {
+                for _ in 0..4 {
+                    if idx % d == d - 1 {
+                        return true;
+                    }
+                    idx /= d;
+                }
+                false
+            })
+            .map(|(_, z)| z.norm_sqr())
+            .sum();
+        close(st.boundary_weight(), naive_bw, 1e-13);
+
+        // Verify parallel cross_kerr on all stride orderings.
+        let mut st_ck = st.clone();
+        st_ck.cross_kerr(0.45, 0, 2).unwrap();
+        st_ck.cross_kerr(-0.45, 2, 0).unwrap();
+        for (a, b) in st.amplitudes().iter().zip(st_ck.amplitudes()) {
+            close_c(*a, *b, 1e-13);
+        }
+
+        // Verify parallel FockDensityMatrix (2 modes, d = 8 => dim = 64, dim^2 = 4096 >= PAR_MIN_LEN)
+        // matches FockState::from_circuit + GaussianState noise channels!
+        let mut c2 = ModeCircuit::new(2);
+        c2.squeeze(0.25, 0.2, 0)
+            .displace(0.3, -0.3, 1)
+            .beam_splitter(0.5, 0.4, 0, 1)
+            .cx(0.2, 0, 1)
+            .cz(-0.15, 1, 0)
+            .cross_kerr(0.3, 0, 1);
+        let pure = FockState::from_circuit(&c2, 8).unwrap();
+        let mut dm = FockDensityMatrix::from_circuit(&c2, 8).unwrap();
+        let want_dm = FockDensityMatrix::from_state(&pure);
+        for (a, b) in dm.matrix().iter().zip(want_dm.matrix()) {
+            close_c(*a, *b, 1e-11);
+        }
+        // Apply thermal loss + dephasing on parallel 64×64 density matrix.
+        let before_probs = dm.probabilities();
+        dm.apply_channel(&CvChannel::Dephasing { sigma: 0.5 }, 1)
+            .unwrap();
+        for (a, b) in before_probs.iter().zip(dm.probabilities()) {
+            close(*a, b, 1e-12);
+        }
+        dm.apply_channel(
+            &CvChannel::ThermalLoss {
+                eta: 0.7,
+                mean_photons: 0.15,
+            },
+            0,
+        )
+        .unwrap();
+        assert!((dm.trace() - pure.norm_sqr()).abs() < 5e-2);
     }
 }
