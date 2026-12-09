@@ -24,9 +24,11 @@ use crate::observable::{PauliMasks, PauliSum};
 use crate::scalar::{ComplexScalar, Scalar};
 use crate::statevector::DenseState;
 use crate::statevector::eigen::{EigenOptions, Eigenstate, lowest_eigenvectors};
-use crate::statevector::evolve::{apply_phase, krylov_evolve};
-use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary, diagonal_entry};
-use crate::statevector::krylov::LinearOperator;
+use crate::statevector::evolve::{BASIS_MEMORY, KRYLOV_MAX, apply_phase, krylov_evolve};
+use crate::statevector::hamiltonian::{
+    Group, GroupedPauliSum, Imaginary, chunked_sum, diagonal_entry,
+};
+use crate::statevector::krylov::{LinearOperator, dot, scale};
 use basis::SegmentStates;
 use num_complex::{Complex32 as C32, Complex64 as C64};
 use rand::Rng;
@@ -37,6 +39,26 @@ use std::sync::Arc;
 /// Matrix entries this small that would leave the sector are taken as
 /// rounding error from fusion and dropped.
 const LEAK_TOLERANCE: f64 = 1e-12;
+
+/// Sector dimension above which segment operations run in parallel.
+const SECTOR_PARALLEL_THRESHOLD: usize = 1 << 11;
+
+/// Minimum amplitudes per parallel recursive segment task.
+const SECTOR_CHUNK_THRESHOLD: usize = 1 << 10;
+
+/// Sector dimension above which lightweight vector ops (`probabilities`,
+/// `to_dense`) run in parallel.
+const VECTOR_PARALLEL_THRESHOLD: usize = 1 << 14;
+
+/// Maximum distinct Z-mask bits in a sector group for compact LUT compilation.
+const MAX_LUT_BITS: usize = 8;
+
+/// Maximum support bits enumerated directly by the fast conservation check
+/// before falling back to a segment scan for an exotic group.
+const MAX_FAST_CHECK_BITS: usize = 14;
+
+/// Maximum memory spent precomputing per-`(segment, group)` lookup entries.
+const SEGMENT_TABLE_BYTES: usize = 64 << 20;
 
 /// A pure state within a symmetry sector, stored as one amplitude per
 /// sector basis state (in [`SectorBasis`] order).
@@ -80,7 +102,7 @@ impl<T: Scalar> SectorState<T> {
         }
         let full = state.amplitudes();
         let mut amps = vec![T::ZERO; basis.dim()];
-        for_each_segment_mut(&basis, &mut amps, |_, states, out| {
+        for_each_segment_mut(&basis, &mut amps, |_, _, states, out| {
             for (o, j) in out.iter_mut().zip(states.iter()) {
                 *o = full[j];
             }
@@ -91,9 +113,24 @@ impl<T: Scalar> SectorState<T> {
     /// The same state as a full statevector.
     pub fn to_dense(&self) -> DenseState<T> {
         let mut full = vec![T::ZERO; 1 << self.basis.n_qubits()];
-        for (start, states) in self.basis.segments() {
-            for (k, j) in states.iter().enumerate() {
-                full[j] = self.amps[start + k];
+        let low_size = 1usize << self.basis.low_bits();
+        if full.len() >= VECTOR_PARALLEL_THRESHOLD && self.amps.len() >= SECTOR_PARALLEL_THRESHOLD {
+            let basis = &self.basis;
+            let amps = &self.amps;
+            full.par_chunks_exact_mut(low_size)
+                .enumerate()
+                .for_each(|(h, dst)| {
+                    if let Some((start, lows)) = basis.segment_for_high(h) {
+                        for (k, &l) in lows.iter().enumerate() {
+                            dst[l as usize] = amps[start + k];
+                        }
+                    }
+                });
+        } else {
+            for (start, states) in self.basis.segments() {
+                for (k, j) in states.iter().enumerate() {
+                    full[j] = self.amps[start + k];
+                }
             }
         }
         DenseState::from_amplitudes(full).expect("length is a power of two")
@@ -117,23 +154,24 @@ impl<T: Scalar> SectorState<T> {
 
     /// The squared norm.
     pub fn norm_sqr(&self) -> f64 {
-        self.amps.iter().map(|a| a.norm_sqr()).sum()
+        chunked_sum(self.amps.len(), |r| {
+            r.map(|j| self.amps[j].norm_sqr()).sum::<f64>()
+        })
     }
 
     /// Measurement probability of each sector basis state, in sector order.
     pub fn probabilities(&self) -> Vec<f64> {
-        self.amps.iter().map(|a| a.norm_sqr()).collect()
+        if self.amps.len() >= VECTOR_PARALLEL_THRESHOLD {
+            self.amps.par_iter().map(|a| a.norm_sqr()).collect()
+        } else {
+            self.amps.iter().map(|a| a.norm_sqr()).collect()
+        }
     }
 
     /// `⟨self|other⟩`; both must be in the same sector.
     pub fn inner(&self, other: &Self) -> Result<T, Error> {
         self.check_same_sector(other)?;
-        Ok(self
-            .amps
-            .iter()
-            .zip(&other.amps)
-            .map(|(a, b)| a.conj() * *b)
-            .sum())
+        Ok(dot(&self.amps, &other.amps))
     }
 
     /// Draw `shots` full basis-state indices from the Born distribution.
@@ -196,12 +234,19 @@ impl<T: Scalar> SectorState<T> {
             .iter()
             .map(|op| SectorOp::new(op, &self.basis))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut scratch = vec![T::ZERO; self.amps.len()];
+        let needs_scratch = ops
+            .iter()
+            .any(|op| matches!(op, SectorOp::Local { .. } | SectorOp::PauliPair { .. }));
+        let mut scratch = if needs_scratch {
+            vec![T::ZERO; self.amps.len()]
+        } else {
+            Vec::new()
+        };
         for op in &ops {
             op.apply(&self.basis, &mut self.amps, &mut scratch);
         }
         if phase != T::ONE {
-            self.amps.par_iter_mut().for_each(|a| *a *= phase);
+            scale(&mut self.amps, phase);
         }
         Ok(())
     }
@@ -265,41 +310,81 @@ impl<T: ComplexScalar> SectorState<T> {
     /// Evolve by `exp(-iHt)` within the sector, which `H` must conserve.
     /// See [`Statevector::evolve`](crate::Statevector::evolve).
     pub fn evolve(&mut self, hamiltonian: &PauliSum, time: f64) -> Result<(), Error> {
+        let mut grouped =
+            GroupedPauliSum::<T>::new(hamiltonian, self.basis.n_qubits(), Imaginary::Reject)?;
         let mut shift = 0.0;
-        let mut rest = PauliSum::new();
-        for (c, s) in hamiltonian.simplify(0.0).terms() {
-            if s.weight() == 0 {
+        grouped.diagonal.retain(|&(z, c)| {
+            if z == 0 {
                 shift += c;
+                false
             } else {
-                rest.add(*c, s.clone());
+                true
             }
-        }
-        if !rest.terms().is_empty() {
-            let op = SectorPauliSum::<T>::new(&self.basis, &rest, Imaginary::Reject, true, true)?;
-            krylov_evolve(&op, &mut self.amps, time, true)?;
+        });
+        if !grouped.diagonal.is_empty() || !grouped.groups.is_empty() {
+            let op = SectorPauliSum::<T>::from_grouped(&self.basis, grouped, true, true)?;
+            let store = (KRYLOV_MAX + 3)
+                .saturating_mul(self.amps.len())
+                .saturating_mul(std::mem::size_of::<T>())
+                <= BASIS_MEMORY;
+            krylov_evolve(&op, &mut self.amps, time, store)?;
         }
         apply_phase(&mut self.amps, shift * time);
         Ok(())
     }
 }
 
-/// Call `f(first position, states, amplitudes)` for each segment of the
-/// sector in parallel, with that segment's slice of `amps`.
+/// Call `f(segment index, first position, states, amplitudes)` for each segment
+/// of the sector, in parallel above [`SECTOR_PARALLEL_THRESHOLD`] without
+/// allocating a per-call segment table.
 fn for_each_segment_mut<T: Send>(
     basis: &SectorBasis,
     amps: &mut [T],
-    f: impl Fn(usize, SegmentStates<'_>, &mut [T]) + Sync,
+    f: impl Fn(usize, usize, SegmentStates<'_>, &mut [T]) + Sync,
 ) {
-    let mut parts = Vec::new();
-    let mut rest = amps;
-    for (start, states) in basis.segments() {
-        let (head, tail) = rest.split_at_mut(states.len());
-        parts.push((start, states, head));
-        rest = tail;
+    let n_segs = basis.n_segments();
+    if amps.len() < SECTOR_PARALLEL_THRESHOLD || n_segs <= 1 {
+        let mut rest = amps;
+        for seg_idx in 0..n_segs {
+            let (start, states) = basis.segment(seg_idx);
+            let (head, tail) = rest.split_at_mut(states.len());
+            f(seg_idx, start, states, head);
+            rest = tail;
+        }
+        return;
     }
-    parts
-        .into_par_iter()
-        .for_each(|(start, states, slice)| f(start, states, slice));
+    par_segments_rec(basis, 0, n_segs, amps, &f);
+}
+
+fn par_segments_rec<T: Send>(
+    basis: &SectorBasis,
+    seg_lo: usize,
+    seg_hi: usize,
+    slice: &mut [T],
+    f: &(impl Fn(usize, usize, SegmentStates<'_>, &mut [T]) + Sync),
+) {
+    let count = seg_hi - seg_lo;
+    if count == 0 {
+        return;
+    }
+    if count == 1 || slice.len() < SECTOR_CHUNK_THRESHOLD {
+        let mut rest = slice;
+        for seg_idx in seg_lo..seg_hi {
+            let (start, states) = basis.segment(seg_idx);
+            let (head, tail) = rest.split_at_mut(states.len());
+            f(seg_idx, start, states, head);
+            rest = tail;
+        }
+        return;
+    }
+    let mid = seg_lo + count / 2;
+    let base = basis.segment_start(seg_lo);
+    let mid_start = basis.segment_start(mid);
+    let (left, right) = slice.split_at_mut(mid_start - base);
+    rayon::join(
+        || par_segments_rec(basis, seg_lo, mid, left, f),
+        || par_segments_rec(basis, mid, seg_hi, right, f),
+    );
 }
 
 /// The value of `qubits` in basis state `j`: bit `t` is `qubits[t]`.
@@ -403,14 +488,14 @@ impl<T: Scalar> SectorOp<T> {
     fn apply(&self, basis: &SectorBasis, amps: &mut Vec<T>, scratch: &mut Vec<T>) {
         match self {
             SectorOp::Diagonal { qubits, d } => {
-                for_each_segment_mut(basis, amps, |_, states, out| {
+                for_each_segment_mut(basis, amps, |_, _, states, out| {
                     for (a, j) in out.iter_mut().zip(states.iter()) {
                         *a *= d[local(j, qubits)];
                     }
                 })
             }
             SectorOp::PauliPhase { z, plus, minus } => {
-                for_each_segment_mut(basis, amps, |_, states, out| {
+                for_each_segment_mut(basis, amps, |_, _, states, out| {
                     for (a, j) in out.iter_mut().zip(states.iter()) {
                         *a *= if (j & z).count_ones() % 2 == 1 {
                             *minus
@@ -422,19 +507,26 @@ impl<T: Scalar> SectorOp<T> {
             }
             SectorOp::Local { qubits, rows } => {
                 let psi = &amps[..];
-                for_each_segment_mut(basis, scratch, |_, states, out| {
-                    for (o, j) in out.iter_mut().zip(states.iter()) {
-                        *o = rows[local(j, qubits)]
-                            .iter()
-                            .map(|&(c, v)| v * psi[basis.index_unchecked(with_local(j, qubits, c))])
-                            .sum();
+                for_each_segment_mut(basis, scratch, |_, start, states, out| {
+                    for (k, (o, j)) in out.iter_mut().zip(states.iter()).enumerate() {
+                        let r = local(j, qubits);
+                        let mut acc = T::ZERO;
+                        for &(c, v) in &rows[r] {
+                            let amp = if c == r {
+                                psi[start + k]
+                            } else {
+                                psi[basis.index_unchecked(with_local(j, qubits, c))]
+                            };
+                            acc += v * amp;
+                        }
+                        *o = acc;
                     }
                 });
                 std::mem::swap(amps, scratch);
             }
             SectorOp::PauliPair { masks, cos, factor } => {
                 let psi = &amps[..];
-                for_each_segment_mut(basis, scratch, |start, states, out| {
+                for_each_segment_mut(basis, scratch, |_, start, states, out| {
                     for (k, (o, j)) in out.iter_mut().zip(states.iter()).enumerate() {
                         let i = j ^ masks.x;
                         let f = if masks.z_sign(i) { -*factor } else { *factor };
@@ -447,10 +539,280 @@ impl<T: Scalar> SectorOp<T> {
     }
 }
 
+/// Compact coefficient representation of a sector Pauli group, factored into
+/// high-half and low-half Z-mask bits so segment-invariant high-half state is
+/// resolved once per segment.
+enum SectorGroupCoeff<T> {
+    /// Constant coefficient independent of `i`.
+    Const(T),
+    /// Single term `(z_hi, z_lo, c)`.
+    SingleTerm { z_hi: usize, z_lo: usize, c: T },
+    /// Compact LUT indexed by `(hi_idx << k_lo) | lo_idx`, where `hi_idx` is
+    /// constant across a segment and `lo_idx` extracts `k_lo` bits from `l'`.
+    Lut {
+        hi_shifts: [u8; MAX_LUT_BITS],
+        hi_len: u8,
+        lo_shifts: [u8; MAX_LUT_BITS],
+        lo_len: u8,
+        /// Precomputed bit masks for fast `lo_len == 1` or `2` dispatch.
+        lo_m0: usize,
+        lo_m1: usize,
+        lut: Vec<T>,
+    },
+    /// Fallback when `|z_union| > MAX_LUT_BITS` with multiple terms.
+    General(Vec<(usize, T)>),
+}
+
+struct CompiledSectorGroup<T> {
+    x_hi: usize,
+    x_lo: usize,
+    coeff: SectorGroupCoeff<T>,
+}
+
+impl<T: Scalar> CompiledSectorGroup<T> {
+    fn from_group(group: Group<T>, low_bits: usize) -> Self {
+        let low_mask = (1usize << low_bits) - 1;
+        let x_hi = group.x >> low_bits;
+        let x_lo = group.x & low_mask;
+        let z_union = group.terms.iter().fold(0usize, |acc, &(z, _)| acc | z);
+        let coeff = if z_union == 0 {
+            let sum = group.terms.iter().map(|&(_, c)| c).sum();
+            SectorGroupCoeff::Const(sum)
+        } else if group.terms.len() == 1 {
+            let (z, c) = group.terms[0];
+            SectorGroupCoeff::SingleTerm {
+                z_hi: z >> low_bits,
+                z_lo: z & low_mask,
+                c,
+            }
+        } else {
+            let k = z_union.count_ones() as usize;
+            if k <= MAX_LUT_BITS {
+                let mut lo_shifts = [0u8; MAX_LUT_BITS];
+                let mut lo_len = 0usize;
+                let mut rem = z_union & low_mask;
+                while rem != 0 {
+                    lo_shifts[lo_len] = rem.trailing_zeros() as u8;
+                    rem &= rem - 1;
+                    lo_len += 1;
+                }
+                let mut hi_shifts = [0u8; MAX_LUT_BITS];
+                let mut hi_len = 0usize;
+                let mut rem = z_union >> low_bits;
+                while rem != 0 {
+                    hi_shifts[hi_len] = rem.trailing_zeros() as u8;
+                    rem &= rem - 1;
+                    hi_len += 1;
+                }
+                let size = 1usize << k;
+                let mut lut = Vec::with_capacity(size);
+                for idx in 0..size {
+                    let mut i_masked = 0usize;
+                    for (b, &sh) in lo_shifts[..lo_len].iter().enumerate() {
+                        if (idx >> b) & 1 != 0 {
+                            i_masked |= 1usize << sh;
+                        }
+                    }
+                    for (b, &sh) in hi_shifts[..hi_len].iter().enumerate() {
+                        if (idx >> (lo_len + b)) & 1 != 0 {
+                            i_masked |= 1usize << (sh as usize + low_bits);
+                        }
+                    }
+                    lut.push(group.coefficient(i_masked));
+                }
+                let lo_m0 = if lo_len >= 1 {
+                    1usize << lo_shifts[0]
+                } else {
+                    0
+                };
+                let lo_m1 = if lo_len >= 2 {
+                    1usize << lo_shifts[1]
+                } else {
+                    0
+                };
+                SectorGroupCoeff::Lut {
+                    hi_shifts,
+                    hi_len: hi_len as u8,
+                    lo_shifts,
+                    lo_len: lo_len as u8,
+                    lo_m0,
+                    lo_m1,
+                    lut,
+                }
+            } else {
+                SectorGroupCoeff::General(group.terms)
+            }
+        };
+        CompiledSectorGroup { x_hi, x_lo, coeff }
+    }
+
+    /// Resolve segment-invariant high-half data for segment high half `h`.
+    /// Returns `None` if `h' = h ^ x_hi` has no states in the sector or if the
+    /// group coefficient is identically zero across the entire segment.
+    #[inline]
+    fn resolve_segment(
+        &self,
+        basis: &SectorBasis,
+        h: usize,
+        group_idx: u32,
+    ) -> Option<SegmentGroup> {
+        let h_prime = h ^ self.x_hi;
+        let (target_offset, target_class) = basis.high_info(h_prime)?;
+        let meta = match &self.coeff {
+            SectorGroupCoeff::Const(c) => {
+                if *c == T::ZERO {
+                    return None;
+                }
+                0
+            }
+            SectorGroupCoeff::SingleTerm { z_hi, .. } => (h_prime & *z_hi).count_ones() & 1,
+            SectorGroupCoeff::Lut {
+                hi_shifts,
+                hi_len,
+                lo_len,
+                lut,
+                ..
+            } => {
+                let mut hi_idx = 0usize;
+                for (b, &sh) in hi_shifts[..*hi_len as usize].iter().enumerate() {
+                    hi_idx |= ((h_prime >> sh) & 1) << b;
+                }
+                let base = hi_idx << (*lo_len as usize);
+                if *lo_len == 0 && lut[base] == T::ZERO {
+                    return None;
+                }
+                base as u32
+            }
+            SectorGroupCoeff::General(_) => h_prime as u32,
+        };
+        Some(SegmentGroup {
+            group_idx,
+            target_class,
+            meta,
+            target_offset,
+        })
+    }
+}
+
+/// Precomputed high-half lookup entry for one active `(segment, group)` pair.
+#[derive(Clone, Copy)]
+struct SegmentGroup {
+    group_idx: u32,
+    target_class: u32,
+    /// Group-kind-dependent high-half data: LUT base offset (`hi_idx << lo_len`),
+    /// `high_z_parity` (0 or 1) for `SingleTerm`, or `h'` for `General`.
+    meta: u32,
+    target_offset: usize,
+}
+
+/// Precomputed active `(segment, group)` entries in CSR layout over segments.
+struct SegmentGroupTable {
+    offsets: Vec<usize>,
+    entries: Vec<SegmentGroup>,
+}
+
+/// Fast conservation check for a grouped Pauli sum on `basis`.
+///
+/// For any group `g`, whether `(i ⊕ x)` leaves the sector depends only on
+/// `i & (x & constrained_mask)`, and `|c_g(i)|` depends only on
+/// `i & z_diff` where `z_diff = ⋃ (z_t ^ ⋂ z_s)` (the common Z bits only
+/// contribute an overall sign `±1`). Enumerating the joint support bits is
+/// exact and `O(1)` for local and Jordan-Wigner Hamiltonians.
+fn check_sector_conservation<T: Scalar>(
+    basis: &SectorBasis,
+    groups: &[Group<T>],
+) -> Result<(), Error> {
+    let constraints = basis.constraints();
+    let constrained_mask = constraints.iter().fold(0usize, |acc, &(m, _)| acc | m);
+    for g in groups {
+        let x_c = g.x & constrained_mask;
+        if x_c == 0 {
+            continue;
+        }
+        let z_common = g
+            .terms
+            .iter()
+            .fold(usize::MAX, |acc, &(z, _)| acc & z);
+        let z_diff = g
+            .terms
+            .iter()
+            .fold(0usize, |acc, &(z, _)| acc | (z ^ z_common));
+        let support = x_c | z_diff;
+        let k = support.count_ones() as usize;
+        if k <= MAX_FAST_CHECK_BITS {
+            let mut bit_masks = [0usize; MAX_FAST_CHECK_BITS];
+            let mut rem = support;
+            let mut pos = 0;
+            while rem != 0 {
+                let bit = 1usize << rem.trailing_zeros();
+                bit_masks[pos] = bit;
+                rem ^= bit;
+                pos += 1;
+            }
+            let free: Vec<usize> = constraints
+                .iter()
+                .map(|&(m, _)| (m & !support).count_ones() as usize)
+                .collect();
+            let touched: Vec<(usize, usize)> = constraints
+                .iter()
+                .filter_map(|&(m, _)| {
+                    let xm = g.x & m;
+                    (xm != 0).then_some((xm, xm.count_ones() as usize))
+                })
+                .collect();
+            for idx in 0..(1usize << k) {
+                let mut a = 0usize;
+                for (b, &bm) in bit_masks[..k].iter().enumerate() {
+                    if (idx >> b) & 1 != 0 {
+                        a |= bm;
+                    }
+                }
+                // Check if `a` leaks out of the sector.
+                let leaks_weight = touched
+                    .iter()
+                    .any(|&(xm, xm_cnt)| 2 * (a & xm).count_ones() as usize != xm_cnt);
+                if !leaks_weight {
+                    continue;
+                }
+                // Check if any state in the sector realizes `a` on `support`.
+                let realizable = constraints.iter().zip(&free).all(|(&(m, w), &fr)| {
+                    let fixed = (a & m).count_ones() as usize;
+                    fixed <= w && w - fixed <= fr
+                });
+                if !realizable {
+                    continue;
+                }
+                if g.coefficient(a).to_complex().norm() > LEAK_TOLERANCE {
+                    return Err(Error::BreaksSymmetry(
+                        "the Hamiltonian does not conserve the sector".into(),
+                    ));
+                }
+            }
+        } else {
+            let leaks = (0..basis.n_segments()).into_par_iter().any(|s| {
+                let (_, states) = basis.segment(s);
+                states.iter().any(|i| {
+                    !basis.contains(i ^ g.x)
+                        && g.coefficient(i).to_complex().norm() > LEAK_TOLERANCE
+                })
+            });
+            if leaks {
+                return Err(Error::BreaksSymmetry(
+                    "the Hamiltonian does not conserve the sector".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A Pauli sum acting on sector vectors.
 struct SectorPauliSum<'a, T> {
     basis: &'a SectorBasis,
-    grouped: GroupedPauliSum<T>,
+    diagonal: Vec<(usize, f64)>,
+    groups: Vec<CompiledSectorGroup<T>>,
+    /// Precomputed active `(segment, group)` lookups, when within memory budget.
+    seg_groups: Option<SegmentGroupTable>,
     /// The diagonal per sector position, when tabulated.
     table: Option<Vec<f64>>,
 }
@@ -466,24 +828,46 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
         check: bool,
     ) -> Result<Self, Error> {
         let grouped = GroupedPauliSum::<T>::new(hamiltonian, basis.n_qubits(), imaginary)?;
+        Self::from_grouped(basis, grouped, tabulate_diagonal, check)
+    }
+
+    fn from_grouped(
+        basis: &'a SectorBasis,
+        grouped: GroupedPauliSum<T>,
+        tabulate_diagonal: bool,
+        check: bool,
+    ) -> Result<Self, Error> {
         if check {
-            let leaks = basis.segments().par_bridge().any(|(_, states)| {
-                states.iter().any(|i| {
-                    grouped.groups.iter().any(|g| {
-                        !basis.contains(i ^ g.x)
-                            && g.coefficient(i).to_complex().norm() > LEAK_TOLERANCE
-                    })
-                })
-            });
-            if leaks {
-                return Err(Error::BreaksSymmetry(
-                    "the Hamiltonian does not conserve the sector".into(),
-                ));
-            }
+            check_sector_conservation(basis, &grouped.groups)?;
         }
-        let table = tabulate_diagonal.then(|| {
+        let low_bits = basis.low_bits();
+        let groups: Vec<CompiledSectorGroup<T>> = grouped
+            .groups
+            .into_iter()
+            .map(|g| CompiledSectorGroup::from_group(g, low_bits))
+            .collect();
+        let n_segs = basis.n_segments();
+        let est_bytes = n_segs
+            .saturating_mul(groups.len())
+            .saturating_mul(std::mem::size_of::<SegmentGroup>());
+        let seg_groups = (!groups.is_empty() && est_bytes <= SEGMENT_TABLE_BYTES).then(|| {
+            let mut offsets = Vec::with_capacity(n_segs + 1);
+            let mut entries = Vec::new();
+            offsets.push(0);
+            for s in 0..n_segs {
+                let h = basis.segment_high(s);
+                for (g_idx, g) in groups.iter().enumerate() {
+                    if let Some(sg) = g.resolve_segment(basis, h, g_idx as u32) {
+                        entries.push(sg);
+                    }
+                }
+                offsets.push(entries.len());
+            }
+            SegmentGroupTable { offsets, entries }
+        });
+        let table = (tabulate_diagonal && grouped.diagonal.len() > 1).then(|| {
             let mut table = vec![0.0; basis.dim()];
-            for_each_segment_mut(basis, &mut table, |_, states, out| {
+            for_each_segment_mut(basis, &mut table, |_, _, states, out| {
                 for (d, j) in out.iter_mut().zip(states.iter()) {
                     *d = diagonal_entry(&grouped.diagonal, j);
                 }
@@ -492,47 +876,298 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
         });
         Ok(SectorPauliSum {
             basis,
-            grouped,
+            diagonal: grouped.diagonal,
+            groups,
+            seg_groups,
             table,
         })
     }
 
-    /// `(Hψ)` at sector position `p`, basis state `j`; terms leaving the
-    /// sector are dropped.
+    /// Accumulate one active `(segment, group)` pair into `out`.
     #[inline]
-    fn row(&self, psi: &[T], p: usize, j: usize) -> T {
-        let d = match &self.table {
-            Some(table) => table[p],
-            None => diagonal_entry(&self.grouped.diagonal, j),
-        };
-        let mut acc = T::from_real(d) * psi[p];
-        for g in &self.grouped.groups {
-            let i = j ^ g.x;
-            if let Some(q) = self.basis.index(i) {
-                acc += g.coefficient(i) * psi[q];
+    fn apply_segment_group(
+        &self,
+        sg: SegmentGroup,
+        lows: &[u32],
+        psi: &[T],
+        out: &mut [T],
+    ) {
+        let group = &self.groups[sg.group_idx as usize];
+        let x_lo = group.x_lo;
+        let target_offset = sg.target_offset;
+        let target_class = sg.target_class;
+        let low_class = self.basis.low_class();
+        let rank = self.basis.rank();
+        match &group.coeff {
+            SectorGroupCoeff::Const(c) => {
+                let c = *c;
+                for (o, &l) in out.iter_mut().zip(lows) {
+                    let lp = (l as usize) ^ x_lo;
+                    if low_class[lp] == target_class {
+                        *o += c * psi[target_offset + rank[lp] as usize];
+                    }
+                }
+            }
+            SectorGroupCoeff::SingleTerm { z_lo, c, .. } => {
+                let c_eff = if sg.meta != 0 { -*c } else { *c };
+                let z_lo = *z_lo;
+                if z_lo == 0 {
+                    for (o, &l) in out.iter_mut().zip(lows) {
+                        let lp = (l as usize) ^ x_lo;
+                        if low_class[lp] == target_class {
+                            *o += c_eff * psi[target_offset + rank[lp] as usize];
+                        }
+                    }
+                } else {
+                    for (o, &l) in out.iter_mut().zip(lows) {
+                        let lp = (l as usize) ^ x_lo;
+                        if low_class[lp] == target_class {
+                            let coeff = if (lp & z_lo).count_ones() & 1 != 0 {
+                                -c_eff
+                            } else {
+                                c_eff
+                            };
+                            *o += coeff * psi[target_offset + rank[lp] as usize];
+                        }
+                    }
+                }
+            }
+            SectorGroupCoeff::Lut {
+                lo_shifts,
+                lo_len,
+                lo_m0,
+                lo_m1,
+                lut,
+                ..
+            } => {
+                let base = sg.meta as usize;
+                match *lo_len {
+                    0 => {
+                        let c = lut[base];
+                        for (o, &l) in out.iter_mut().zip(lows) {
+                            let lp = (l as usize) ^ x_lo;
+                            if low_class[lp] == target_class {
+                                *o += c * psi[target_offset + rank[lp] as usize];
+                            }
+                        }
+                    }
+                    1 => {
+                        let sub = &lut[base..base + 2];
+                        let m0 = *lo_m0;
+                        for (o, &l) in out.iter_mut().zip(lows) {
+                            let lp = (l as usize) ^ x_lo;
+                            if low_class[lp] == target_class {
+                                *o += sub[((lp & m0) != 0) as usize]
+                                    * psi[target_offset + rank[lp] as usize];
+                            }
+                        }
+                    }
+                    2 => {
+                        let sub = &lut[base..base + 4];
+                        let (m0, m1) = (*lo_m0, *lo_m1);
+                        for (o, &l) in out.iter_mut().zip(lows) {
+                            let lp = (l as usize) ^ x_lo;
+                            if low_class[lp] == target_class {
+                                let idx = (((lp & m0) != 0) as usize)
+                                    | ((((lp & m1) != 0) as usize) << 1);
+                                *o += sub[idx] * psi[target_offset + rank[lp] as usize];
+                            }
+                        }
+                    }
+                    n => {
+                        let sub = &lut[base..base + (1usize << n)];
+                        let sh = &lo_shifts[..n as usize];
+                        for (o, &l) in out.iter_mut().zip(lows) {
+                            let lp = (l as usize) ^ x_lo;
+                            if low_class[lp] == target_class {
+                                let mut idx = 0usize;
+                                for (b, &s) in sh.iter().enumerate() {
+                                    idx |= ((lp >> s) & 1) << b;
+                                }
+                                *o += sub[idx] * psi[target_offset + rank[lp] as usize];
+                            }
+                        }
+                    }
+                }
+            }
+            SectorGroupCoeff::General(terms) => {
+                let high_shifted = (sg.meta as usize) << self.basis.low_bits();
+                for (o, &l) in out.iter_mut().zip(lows) {
+                    let lp = (l as usize) ^ x_lo;
+                    if low_class[lp] == target_class {
+                        let i = high_shifted | lp;
+                        let coeff: T = terms
+                            .iter()
+                            .map(|&(z, c)| if (i & z).count_ones() & 1 != 0 { -c } else { c })
+                            .sum();
+                        *o += coeff * psi[target_offset + rank[lp] as usize];
+                    }
+                }
             }
         }
-        acc
+    }
+
+    /// Contribution of segment `seg_idx` to `⟨ψ|H|ψ⟩`.
+    fn segment_expectation(&self, seg_idx: usize, psi: &[T]) -> f64 {
+        let (start, states) = self.basis.segment(seg_idx);
+        let lows = states.lows();
+        let seg_psi = &psi[start..start + lows.len()];
+        let mut sum = 0.0f64;
+        if let Some(table) = &self.table {
+            for (&d, &p) in table[start..start + lows.len()].iter().zip(seg_psi) {
+                sum += d * p.norm_sqr();
+            }
+        } else if !self.diagonal.is_empty() {
+            for (j, &p) in states.iter().zip(seg_psi) {
+                sum += diagonal_entry(&self.diagonal, j) * p.norm_sqr();
+            }
+        }
+        let mut group_contrib = |sg: SegmentGroup| {
+            let group = &self.groups[sg.group_idx as usize];
+            let x_lo = group.x_lo;
+            let target_offset = sg.target_offset;
+            let target_class = sg.target_class;
+            let low_class = self.basis.low_class();
+            let rank = self.basis.rank();
+            let re_term = |a: T, b: T| -> f64 {
+                let (ac, bc) = (a.to_complex(), b.to_complex());
+                ac.re * bc.re + ac.im * bc.im
+            };
+            match &group.coeff {
+                SectorGroupCoeff::Const(c) => {
+                    let c = *c;
+                    for (&pj, &l) in seg_psi.iter().zip(lows) {
+                        let lp = (l as usize) ^ x_lo;
+                        if low_class[lp] == target_class {
+                            sum += re_term(pj, c * psi[target_offset + rank[lp] as usize]);
+                        }
+                    }
+                }
+                SectorGroupCoeff::SingleTerm { z_lo, c, .. } => {
+                    let c_eff = if sg.meta != 0 { -*c } else { *c };
+                    let z_lo = *z_lo;
+                    for (&pj, &l) in seg_psi.iter().zip(lows) {
+                        let lp = (l as usize) ^ x_lo;
+                        if low_class[lp] == target_class {
+                            let coeff = if z_lo != 0 && (lp & z_lo).count_ones() & 1 != 0 {
+                                -c_eff
+                            } else {
+                                c_eff
+                            };
+                            sum += re_term(pj, coeff * psi[target_offset + rank[lp] as usize]);
+                        }
+                    }
+                }
+                SectorGroupCoeff::Lut {
+                    lo_shifts,
+                    lo_len,
+                    lo_m0,
+                    lo_m1,
+                    lut,
+                    ..
+                } => {
+                    let base = sg.meta as usize;
+                    match *lo_len {
+                        0 => {
+                            let c = lut[base];
+                            for (&pj, &l) in seg_psi.iter().zip(lows) {
+                                let lp = (l as usize) ^ x_lo;
+                                if low_class[lp] == target_class {
+                                    sum += re_term(pj, c * psi[target_offset + rank[lp] as usize]);
+                                }
+                            }
+                        }
+                        1 => {
+                            let sub = &lut[base..base + 2];
+                            let m0 = *lo_m0;
+                            for (&pj, &l) in seg_psi.iter().zip(lows) {
+                                let lp = (l as usize) ^ x_lo;
+                                if low_class[lp] == target_class {
+                                    sum += re_term(
+                                        pj,
+                                        sub[((lp & m0) != 0) as usize]
+                                            * psi[target_offset + rank[lp] as usize],
+                                    );
+                                }
+                            }
+                        }
+                        2 => {
+                            let sub = &lut[base..base + 4];
+                            let (m0, m1) = (*lo_m0, *lo_m1);
+                            for (&pj, &l) in seg_psi.iter().zip(lows) {
+                                let lp = (l as usize) ^ x_lo;
+                                if low_class[lp] == target_class {
+                                    let idx = (((lp & m0) != 0) as usize)
+                                        | ((((lp & m1) != 0) as usize) << 1);
+                                    sum += re_term(
+                                        pj,
+                                        sub[idx] * psi[target_offset + rank[lp] as usize],
+                                    );
+                                }
+                            }
+                        }
+                        n => {
+                            let sub = &lut[base..base + (1usize << n)];
+                            let sh = &lo_shifts[..n as usize];
+                            for (&pj, &l) in seg_psi.iter().zip(lows) {
+                                let lp = (l as usize) ^ x_lo;
+                                if low_class[lp] == target_class {
+                                    let mut idx = 0usize;
+                                    for (b, &s) in sh.iter().enumerate() {
+                                        idx |= ((lp >> s) & 1) << b;
+                                    }
+                                    sum += re_term(
+                                        pj,
+                                        sub[idx] * psi[target_offset + rank[lp] as usize],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                SectorGroupCoeff::General(terms) => {
+                    let high_shifted = (sg.meta as usize) << self.basis.low_bits();
+                    for (&pj, &l) in seg_psi.iter().zip(lows) {
+                        let lp = (l as usize) ^ x_lo;
+                        if low_class[lp] == target_class {
+                            let i = high_shifted | lp;
+                            let coeff: T = terms
+                                .iter()
+                                .map(|&(z, c)| if (i & z).count_ones() & 1 != 0 { -c } else { c })
+                                .sum();
+                            sum += re_term(pj, coeff * psi[target_offset + rank[lp] as usize]);
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(table) = &self.seg_groups {
+            let range = table.offsets[seg_idx]..table.offsets[seg_idx + 1];
+            for &sg in &table.entries[range] {
+                group_contrib(sg);
+            }
+        } else {
+            let h = self.basis.segment_high(seg_idx);
+            for (g_idx, g) in self.groups.iter().enumerate() {
+                if let Some(sg) = g.resolve_segment(self.basis, h, g_idx as u32) {
+                    group_contrib(sg);
+                }
+            }
+        }
+        sum
     }
 
     fn expectation(&self, psi: &[T]) -> f64 {
+        let n_segs = self.basis.n_segments();
+        if self.basis.dim() < SECTOR_PARALLEL_THRESHOLD || n_segs <= 1 {
+            return (0..n_segs)
+                .map(|s| self.segment_expectation(s, psi))
+                .sum();
+        }
         // Per-segment sums, added in order so the result is reproducible.
-        let parts: Vec<f64> = self
-            .basis
-            .segments()
-            .collect::<Vec<_>>()
+        let parts: Vec<f64> = (0..n_segs)
             .into_par_iter()
-            .map(|(start, states)| {
-                states
-                    .iter()
-                    .enumerate()
-                    .map(|(k, j)| {
-                        (psi[start + k].conj() * self.row(psi, start + k, j))
-                            .to_complex()
-                            .re
-                    })
-                    .sum::<f64>()
-            })
+            .map(|s| self.segment_expectation(s, psi))
             .collect();
         parts.into_iter().sum()
     }
@@ -540,9 +1175,39 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
 
 impl<T: Scalar> LinearOperator<T> for SectorPauliSum<'_, T> {
     fn apply(&self, psi: &[T], out: &mut [T]) {
-        for_each_segment_mut(self.basis, out, |start, states, out| {
-            for (k, (o, j)) in out.iter_mut().zip(states.iter()).enumerate() {
-                *o = self.row(psi, start + k, j);
+        for_each_segment_mut(self.basis, out, |seg_idx, start, states, out| {
+            let lows = states.lows();
+            if let Some(table) = &self.table {
+                for ((o, &d), &p) in out
+                    .iter_mut()
+                    .zip(&table[start..start + lows.len()])
+                    .zip(&psi[start..start + lows.len()])
+                {
+                    *o = T::from_real(d) * p;
+                }
+            } else if self.diagonal.is_empty() {
+                out.fill(T::ZERO);
+            } else {
+                for ((o, j), &p) in out
+                    .iter_mut()
+                    .zip(states.iter())
+                    .zip(&psi[start..start + lows.len()])
+                {
+                    *o = T::from_real(diagonal_entry(&self.diagonal, j)) * p;
+                }
+            }
+            if let Some(table) = &self.seg_groups {
+                let range = table.offsets[seg_idx]..table.offsets[seg_idx + 1];
+                for &sg in &table.entries[range] {
+                    self.apply_segment_group(sg, lows, psi, out);
+                }
+            } else {
+                let h = self.basis.segment_high(seg_idx);
+                for (g_idx, g) in self.groups.iter().enumerate() {
+                    if let Some(sg) = g.resolve_segment(self.basis, h, g_idx as u32) {
+                        self.apply_segment_group(sg, lows, psi, out);
+                    }
+                }
             }
         });
     }

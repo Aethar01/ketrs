@@ -212,6 +212,65 @@ impl SectorBasis {
             )
         })
     }
+
+    #[inline]
+    pub(crate) fn low_bits(&self) -> usize {
+        self.low_bits
+    }
+
+    #[inline]
+    pub(crate) fn low_class(&self) -> &[u32] {
+        &self.low_class
+    }
+
+    #[inline]
+    pub(crate) fn rank(&self) -> &[u32] {
+        &self.rank
+    }
+
+    /// `(offset, required low class)` for high half `h`, or `None` if `h` has
+    /// no states in the sector.
+    #[inline]
+    pub(crate) fn high_info(&self, h: usize) -> Option<(usize, u32)> {
+        let start = *self.offset.get(h)?;
+        (start != INVALID).then(|| (start, self.high_class[h]))
+    }
+
+    /// `(first sector position, allowed low halves)` for high half `h`, if
+    /// `h` has any states in the sector.
+    #[inline]
+    pub(crate) fn segment_for_high(&self, h: usize) -> Option<(usize, &[u32])> {
+        let (start, class) = self.high_info(h)?;
+        Some((start, &self.classes[class as usize]))
+    }
+
+    #[inline]
+    pub(crate) fn n_segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    #[inline]
+    pub(crate) fn segment_start(&self, seg_idx: usize) -> usize {
+        self.segments[seg_idx].1
+    }
+
+    #[inline]
+    pub(crate) fn segment_high(&self, seg_idx: usize) -> usize {
+        self.segments[seg_idx].0
+    }
+
+    #[inline]
+    pub(crate) fn segment(&self, seg_idx: usize) -> (usize, SegmentStates<'_>) {
+        let (h, start) = self.segments[seg_idx];
+        let lows = &self.classes[self.high_class[h] as usize];
+        (
+            start,
+            SegmentStates {
+                high: h << self.low_bits,
+                lows,
+            },
+        )
+    }
 }
 
 /// The basis states of one segment: a fixed high half with each allowed low
@@ -225,6 +284,11 @@ pub(crate) struct SegmentStates<'a> {
 impl<'a> SegmentStates<'a> {
     pub(crate) fn len(&self) -> usize {
         self.lows.len()
+    }
+
+    #[inline]
+    pub(crate) fn lows(&self) -> &'a [u32] {
+        self.lows
     }
 
     pub(crate) fn iter(self) -> impl Iterator<Item = usize> + 'a {

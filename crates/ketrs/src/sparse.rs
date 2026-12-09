@@ -9,12 +9,22 @@
 
 use crate::error::Error;
 use crate::scalar::Scalar;
+use crate::statevector::hamiltonian::chunked_sum;
 use crate::statevector::krylov::LinearOperator;
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
+use std::any::Any;
+use std::borrow::Cow;
 
-/// Rows per state above which products run in parallel.
+/// Rows per state above which products and Hermitian checks run in parallel.
 const PARALLEL_ROWS: usize = 1 << 12;
+
+/// Compact CSR column indices (`u32` whenever `dim <= u32::MAX`).
+#[derive(Clone, Debug, PartialEq)]
+enum ColIndices {
+    U32(Vec<u32>),
+    Usize(Vec<usize>),
+}
 
 /// A Hermitian operator on `n` qubits, stored as a `2ⁿ × 2ⁿ` sparse matrix
 /// in CSR form. Row and column `i` are the basis state with index `i`
@@ -23,7 +33,7 @@ const PARALLEL_ROWS: usize = 1 << 12;
 pub struct SparseOperator {
     n_qubits: usize,
     indptr: Vec<usize>,
-    indices: Vec<usize>,
+    indices: ColIndices,
     data: Vec<C64>,
     real: bool,
 }
@@ -94,29 +104,106 @@ impl SparseOperator {
             new_indptr.push(new_indices.len());
         }
 
+        let packed_indices = if dim <= u32::MAX as usize {
+            ColIndices::U32(new_indices.into_iter().map(|j| j as u32).collect())
+        } else {
+            ColIndices::Usize(new_indices)
+        };
         let op = SparseOperator {
             n_qubits,
             real: new_data.iter().all(|c| c.im == 0.0),
             indptr: new_indptr,
-            indices: new_indices,
+            indices: packed_indices,
             data: new_data,
         };
         op.check_hermitian()?;
         Ok(op)
     }
 
+    #[inline]
+    fn col_at(&self, k: usize) -> usize {
+        match &self.indices {
+            ColIndices::U32(cols) => cols[k] as usize,
+            ColIndices::Usize(cols) => cols[k],
+        }
+    }
+
     fn check_hermitian(&self) -> Result<(), Error> {
-        let scale = self.data.iter().map(|c| c.norm()).fold(0.0, f64::max);
+        let scale = if self.data.len() >= PARALLEL_ROWS {
+            self.data
+                .par_iter()
+                .map(|c| c.norm())
+                .reduce(|| 0.0, f64::max)
+        } else {
+            self.data.iter().map(|c| c.norm()).fold(0.0, f64::max)
+        };
         let tolerance = 1e-12 * scale.max(f64::MIN_POSITIVE);
-        for i in 0..self.dim() {
+        let dim = self.dim();
+
+        // Check every diagonal entry (j == i) and upper-triangle entry (j > i)
+        // against its mirror (j, i), while counting how many significant lower-
+        // triangle entries (j < i) exist vs how many were matched from above.
+        // Because rows have unique sorted column indices, every significant
+        // lower entry is matched iff matched_lower == total_lower.
+        let check_row = |i: usize| -> Result<(usize, usize), Error> {
+            let mut matched_lower = 0usize;
+            let mut total_lower = 0usize;
             for k in self.indptr[i]..self.indptr[i + 1] {
-                let j = self.indices[k];
-                let mirrored = self.entry(j, i);
-                if (self.data[k] - mirrored.conj()).norm() > tolerance {
-                    return Err(Error::InvalidArgument(format!(
-                        "the matrix is not Hermitian: entry ({i}, {j}) is {} but ({j}, {i}) is {}",
-                        self.data[k], mirrored
-                    )));
+                let j = self.col_at(k);
+                let val = self.data[k];
+                if j == i {
+                    if val.im.abs() > tolerance {
+                        return Err(Error::InvalidArgument(format!(
+                            "the matrix is not Hermitian: entry ({i}, {j}) is {val} but ({j}, {i}) is {val}"
+                        )));
+                    }
+                } else if j > i {
+                    let mirrored = self.entry(j, i);
+                    if (val - mirrored.conj()).norm() > tolerance {
+                        return Err(Error::InvalidArgument(format!(
+                            "the matrix is not Hermitian: entry ({i}, {j}) is {val} but ({j}, {i}) is {mirrored}"
+                        )));
+                    }
+                    if mirrored.norm() > tolerance {
+                        matched_lower += 1;
+                    }
+                } else if val.norm() > tolerance {
+                    total_lower += 1;
+                }
+            }
+            Ok((matched_lower, total_lower))
+        };
+
+        let (matched_lower, total_lower) = if dim >= PARALLEL_ROWS {
+            (0..dim).into_par_iter().map(check_row).try_reduce(
+                || (0usize, 0usize),
+                |(m0, t0), (m1, t1)| Ok((m0 + m1, t0 + t1)),
+            )?
+        } else {
+            let (mut m, mut t) = (0usize, 0usize);
+            for i in 0..dim {
+                let (dm, dt) = check_row(i)?;
+                m += dm;
+                t += dt;
+            }
+            (m, t)
+        };
+
+        if matched_lower != total_lower {
+            // At least one significant lower-triangle entry has no stored upper
+            // mirror; locate and report it.
+            for i in 0..dim {
+                for k in self.indptr[i]..self.indptr[i + 1] {
+                    let j = self.col_at(k);
+                    if j < i {
+                        let mirrored = self.entry(j, i);
+                        if (self.data[k] - mirrored.conj()).norm() > tolerance {
+                            return Err(Error::InvalidArgument(format!(
+                                "the matrix is not Hermitian: entry ({i}, {j}) is {} but ({j}, {i}) is {}",
+                                self.data[k], mirrored
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -126,9 +213,15 @@ impl SparseOperator {
     /// The entry in row `i`, column `j`.
     pub fn entry(&self, i: usize, j: usize) -> C64 {
         let row = self.indptr[i]..self.indptr[i + 1];
-        match self.indices[row.clone()].binary_search(&j) {
-            Ok(k) => self.data[row.start + k],
-            Err(_) => C64::new(0.0, 0.0),
+        let found = match &self.indices {
+            ColIndices::U32(cols) => u32::try_from(j)
+                .ok()
+                .and_then(|j32| cols[row.clone()].binary_search(&j32).ok()),
+            ColIndices::Usize(cols) => cols[row.clone()].binary_search(&j).ok(),
+        };
+        match found {
+            Some(k) => self.data[row.start + k],
+            None => C64::new(0.0, 0.0),
         }
     }
 
@@ -158,51 +251,103 @@ impl SparseOperator {
     /// part of a Hermitian matrix is antisymmetric) and is otherwise
     /// rejected by the callers.
     pub(crate) fn prepare<T: Scalar>(&self) -> PreparedSparse<'_, T> {
-        let data = self
-            .data
-            .iter()
-            .map(|&c| T::from_complex(c).unwrap_or_else(|| T::from_real(c.re)))
-            .collect();
+        let data: Cow<'_, [T]> =
+            if let Some(same) = (&self.data as &dyn Any).downcast_ref::<Vec<T>>() {
+                Cow::Borrowed(same.as_slice())
+            } else {
+                Cow::Owned(
+                    self.data
+                        .iter()
+                        .map(|&c| T::from_complex(c).unwrap_or_else(|| T::from_real(c.re)))
+                        .collect(),
+                )
+            };
         PreparedSparse { op: self, data }
     }
 }
 
 /// A [`SparseOperator`] with its entries converted to the amplitude type.
-pub(crate) struct PreparedSparse<'a, T> {
+pub(crate) struct PreparedSparse<'a, T: Scalar> {
     op: &'a SparseOperator,
-    data: Vec<T>,
+    data: Cow<'a, [T]>,
 }
 
 impl<T: Scalar> PreparedSparse<'_, T> {
-    fn row(&self, i: usize, x: &[T]) -> T {
-        let (indptr, indices) = (&self.op.indptr, &self.op.indices);
+    #[inline]
+    fn row_u32(indptr: &[usize], cols: &[u32], data: &[T], i: usize, x: &[T]) -> T {
+        let start = indptr[i];
+        let end = indptr[i + 1];
         let mut acc = T::ZERO;
-        for k in indptr[i]..indptr[i + 1] {
-            acc += self.data[k] * x[indices[k]];
+        for (&v, &col) in data[start..end].iter().zip(&cols[start..end]) {
+            acc += v * x[col as usize];
+        }
+        acc
+    }
+
+    #[inline]
+    fn row_usize(indptr: &[usize], cols: &[usize], data: &[T], i: usize, x: &[T]) -> T {
+        let start = indptr[i];
+        let end = indptr[i + 1];
+        let mut acc = T::ZERO;
+        for (&v, &col) in data[start..end].iter().zip(&cols[start..end]) {
+            acc += v * x[col];
         }
         acc
     }
 
     /// `⟨x|A|x⟩`, real for Hermitian `A`.
     pub(crate) fn expectation(&self, x: &[T]) -> f64 {
-        let term = |i: usize| (x[i].conj() * self.row(i, x)).to_complex().re;
-        if x.len() >= PARALLEL_ROWS {
-            (0..x.len()).into_par_iter().map(term).sum()
-        } else {
-            (0..x.len()).map(term).sum()
+        let indptr = &self.op.indptr;
+        let data = &self.data[..];
+        match &self.op.indices {
+            ColIndices::U32(cols) => chunked_sum(x.len(), |range| {
+                range
+                    .map(|i| {
+                        (x[i].conj() * Self::row_u32(indptr, cols, data, i, x))
+                            .to_complex()
+                            .re
+                    })
+                    .sum::<f64>()
+            }),
+            ColIndices::Usize(cols) => chunked_sum(x.len(), |range| {
+                range
+                    .map(|i| {
+                        (x[i].conj() * Self::row_usize(indptr, cols, data, i, x))
+                            .to_complex()
+                            .re
+                    })
+                    .sum::<f64>()
+            }),
         }
     }
 }
 
 impl<T: Scalar> LinearOperator<T> for PreparedSparse<'_, T> {
     fn apply(&self, x: &[T], out: &mut [T]) {
-        if x.len() >= PARALLEL_ROWS {
-            out.par_iter_mut()
-                .enumerate()
-                .for_each(|(i, o)| *o = self.row(i, x));
-        } else {
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = self.row(i, x);
+        let indptr = &self.op.indptr;
+        let data = &self.data[..];
+        match &self.op.indices {
+            ColIndices::U32(cols) => {
+                if x.len() >= PARALLEL_ROWS {
+                    out.par_iter_mut()
+                        .enumerate()
+                        .for_each(|(i, o)| *o = Self::row_u32(indptr, cols, data, i, x));
+                } else {
+                    for (i, o) in out.iter_mut().enumerate() {
+                        *o = Self::row_u32(indptr, cols, data, i, x);
+                    }
+                }
+            }
+            ColIndices::Usize(cols) => {
+                if x.len() >= PARALLEL_ROWS {
+                    out.par_iter_mut()
+                        .enumerate()
+                        .for_each(|(i, o)| *o = Self::row_usize(indptr, cols, data, i, x));
+                } else {
+                    for (i, o) in out.iter_mut().enumerate() {
+                        *o = Self::row_usize(indptr, cols, data, i, x);
+                    }
+                }
             }
         }
     }
@@ -230,6 +375,13 @@ mod tests {
         let y = SparseOperator::from_csr(1, vec![0, 1, 2], vec![1, 0], vec![c(0., -1.), c(0., 1.)])
             .unwrap();
         assert!(!y.is_real());
+        // Lower-triangle-only non-zero entry [[0, 0], [1, 0]] must be caught.
+        assert!(SparseOperator::from_csr(1, vec![0, 0, 1], vec![0], vec![c(1., 0.)]).is_err());
+        // Complex diagonal entry [[i, 0], [0, 0]] is not Hermitian.
+        assert!(SparseOperator::from_csr(1, vec![0, 1, 1], vec![0], vec![c(0., 1.)]).is_err());
+        // Zero-copy borrow for C64.
+        assert!(matches!(y.prepare::<C64>().data, Cow::Borrowed(_)));
+        assert!(matches!(y.prepare::<f64>().data, Cow::Owned(_)));
     }
 
     #[test]

@@ -1,14 +1,11 @@
 //! Statevector methods for [`SparseOperator`]s.
 
 use super::DenseState;
-use super::evolve::{KRYLOV_MAX, krylov_evolve};
+use super::evolve::{BASIS_MEMORY, KRYLOV_MAX, krylov_evolve};
 use super::krylov::LinearOperator;
 use crate::error::Error;
 use crate::scalar::{ComplexScalar, Scalar};
 use crate::sparse::SparseOperator;
-
-/// Keep the Krylov basis when it fits in this many bytes; otherwise replay.
-const BASIS_MEMORY: usize = 2 << 30;
 
 impl<T: Scalar> DenseState<T> {
     fn check_width(&self, op: &SparseOperator) -> Result<(), Error> {
