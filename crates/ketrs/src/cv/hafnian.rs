@@ -553,18 +553,10 @@ fn ut_idx(dim: usize, row: usize, col: usize) -> usize {
     row * (2 * dim - row - 1) / 2 + col
 }
 
-/// Pre-allocated per-depth buffers for one thread of the Schur recursion.
-struct SchurWorkspace<T> {
-    /// For each remaining pair count `rem = 1..pairs`, storage for `K`
-    /// (`ut_len(2*rem) * (n+1)`).
-    k_stack: Vec<Vec<T>>,
-    /// For each remaining pair count `rem = 1..pairs`, storage for `v`
-    /// (`2*rem * n`).
-    v_stack: Vec<Vec<T>>,
-    /// For each remaining pair count `rem = 1..pairs`, storage for `h`
-    /// (`n + 1`).
-    h_stack: Vec<Vec<T>>,
-    /// Scratch polynomials (length `n + 1`).
+/// Lightweight `O(n²)` scratch for a single `2 × 2` Schur-complement pivot
+/// elimination (used directly at internal `schur_par` nodes without allocating
+/// the full per-depth recursion stacks).
+struct ElimScratch<T> {
     d: Vec<T>,
     inv: Vec<T>,
     s00: Vec<T>,
@@ -572,44 +564,69 @@ struct SchurWorkspace<T> {
     s11: Vec<T>,
     u0: Vec<T>,
     u1: Vec<T>,
+    t0: Vec<T>,
+    t1: Vec<T>,
     w0: Vec<T>,
     w1: Vec<T>,
+}
+
+impl<T: HafScalar> ElimScratch<T> {
+    fn new(n: usize, rem_pairs: usize, has_loops: bool) -> Self {
+        let poly_len = n + 1;
+        let max_r = 2 * rem_pairs.saturating_sub(1);
+        ElimScratch {
+            d: vec![T::zero(); poly_len],
+            inv: vec![T::zero(); n],
+            s00: vec![T::zero(); n],
+            s01: vec![T::zero(); n],
+            s11: vec![T::zero(); n],
+            u0: if has_loops { vec![T::zero(); n] } else { Vec::new() },
+            u1: if has_loops { vec![T::zero(); n] } else { Vec::new() },
+            t0: if has_loops { vec![T::zero(); n] } else { Vec::new() },
+            t1: if has_loops { vec![T::zero(); n] } else { Vec::new() },
+            w0: vec![T::zero(); max_r * n],
+            w1: vec![T::zero(); max_r * n],
+        }
+    }
+}
+
+/// Pre-allocated per-depth buffers for one thread of the Schur recursion.
+struct SchurWorkspace<T> {
+    /// For each remaining pair count `rem = 1..max_rem`, storage for `K`
+    /// (`ut_len(2*rem) * (n+1)`).
+    k_stack: Vec<Vec<T>>,
+    /// For each remaining pair count `rem = 1..max_rem`, storage for `v`
+    /// (`2*rem * n`).
+    v_stack: Vec<Vec<T>>,
+    /// For each remaining pair count `rem = 1..max_rem`, storage for `h`
+    /// (`n + 1`).
+    h_stack: Vec<Vec<T>>,
+    elim: ElimScratch<T>,
     h_inc: Vec<T>,
     exp_p: Vec<T>,
     inv_k: Vec<f64>,
 }
 
 impl<T: HafScalar> SchurWorkspace<T> {
-    fn new(pairs: usize, has_loops: bool) -> Self {
-        let poly_len = pairs + 1;
-        let max_r = 2 * pairs;
-        let k_stack = (0..pairs)
+    fn new(n: usize, max_rem: usize, has_loops: bool) -> Self {
+        let poly_len = n + 1;
+        let k_stack = (0..max_rem)
             .map(|rem| vec![T::zero(); ut_len(2 * rem) * poly_len])
             .collect();
         let v_stack = if has_loops {
-            (0..pairs)
-                .map(|rem| vec![T::zero(); 2 * rem * pairs])
-                .collect()
+            (0..max_rem).map(|rem| vec![T::zero(); 2 * rem * n]).collect()
         } else {
             Vec::new()
         };
-        let h_stack = (0..pairs).map(|_| vec![T::zero(); poly_len]).collect();
-        let inv_k: Vec<f64> = (0..=pairs)
+        let h_stack = (0..max_rem).map(|_| vec![T::zero(); poly_len]).collect();
+        let inv_k: Vec<f64> = (0..=n)
             .map(|k| if k == 0 { 0.0 } else { 1.0 / (k as f64) })
             .collect();
         SchurWorkspace {
             k_stack,
             v_stack,
             h_stack,
-            d: vec![T::zero(); poly_len],
-            inv: vec![T::zero(); pairs],
-            s00: vec![T::zero(); pairs],
-            s01: vec![T::zero(); pairs],
-            s11: vec![T::zero(); pairs],
-            u0: vec![T::zero(); pairs],
-            u1: vec![T::zero(); pairs],
-            w0: vec![T::zero(); max_r * pairs],
-            w1: vec![T::zero(); max_r * pairs],
+            elim: ElimScratch::new(n, max_rem, has_loops),
             h_inc: vec![T::zero(); poly_len],
             exp_p: vec![T::zero(); poly_len],
             inv_k,
@@ -659,7 +676,7 @@ fn schur_hafnian<T: HafScalar, const HAS_LOOPS: bool>(a: &[T], diag: &[T], pairs
         };
         schur_par::<T, HAS_LOOPS>(&k_root, &v_root, &h_root, pairs, pairs, sign, par_depth)
     } else {
-        let mut ws = SchurWorkspace::<T>::new(pairs, HAS_LOOPS);
+        let mut ws = SchurWorkspace::<T>::new(pairs, pairs, HAS_LOOPS);
         schur_seq::<T, HAS_LOOPS>(&k_root, &v_root, &h_root, pairs, pairs, sign, &mut ws)
     }
 }
@@ -676,7 +693,7 @@ fn schur_par<T: HafScalar, const HAS_LOOPS: bool>(
     par_depth: usize,
 ) -> T {
     if par_depth == 0 || rem_pairs <= 2 {
-        let mut ws = SchurWorkspace::<T>::new(n, HAS_LOOPS);
+        let mut ws = SchurWorkspace::<T>::new(n, rem_pairs, HAS_LOOPS);
         return schur_seq::<T, HAS_LOOPS>(k_mat, v_vec, h, n, rem_pairs, sign, &mut ws);
     }
 
@@ -690,8 +707,8 @@ fn schur_par<T: HafScalar, const HAS_LOOPS: bool>(
     let k_exc = &k_mat[drop_entries * poly_len..];
     let v_exc = if HAS_LOOPS { &v_vec[2 * n..] } else { &[] };
 
-    // Include branch: allocate child buffers for the parallel split.
-    let mut ws = SchurWorkspace::<T>::new(n, HAS_LOOPS);
+    // Include branch: allocate only lightweight O(n²) elimination scratch + child buffers.
+    let mut elim = ElimScratch::<T>::new(n, rem_pairs, HAS_LOOPS);
     let mut h_inc = h.to_vec();
     let mut k_inc = vec![T::zero(); ut_len(r) * poly_len];
     let mut v_inc = if HAS_LOOPS {
@@ -701,7 +718,7 @@ fn schur_par<T: HafScalar, const HAS_LOOPS: bool>(
     };
 
     eliminate_pair::<T, HAS_LOOPS>(
-        k_mat, v_vec, &mut h_inc, &mut k_inc, &mut v_inc, n, rem_pairs, &mut ws,
+        k_mat, v_vec, &mut h_inc, &mut k_inc, &mut v_inc, n, rem_pairs, &mut elim,
     );
 
     let (a, b) = rayon::join(
@@ -759,7 +776,7 @@ fn schur_seq<T: HafScalar, const HAS_LOOPS: bool>(
         &mut v_child,
         n,
         rem_pairs,
-        ws,
+        &mut ws.elim,
     );
 
     let sum_inc = schur_seq::<T, HAS_LOOPS>(&k_child, &v_child, &h_child, n, next_rem, -sign, ws);
@@ -787,7 +804,7 @@ fn eliminate_last_pair<T: HafScalar, const HAS_LOOPS: bool>(
     let b = &k_mat[poly_len..2 * poly_len];
     let c = &k_mat[2 * poly_len..3 * poly_len];
 
-    compute_det_and_logdet(a, b, c, n, &mut ws.d, &mut ws.inv, &mut ws.h_inc);
+    compute_det_and_logdet(a, b, c, n, &mut ws.elim.d, &mut ws.elim.inv, &mut ws.h_inc);
 
     if HAS_LOOPS {
         let v0 = &v_vec[0..n];
@@ -796,12 +813,14 @@ fn eliminate_last_pair<T: HafScalar, const HAS_LOOPS: bool>(
             a,
             b,
             c,
-            &ws.inv,
+            &ws.elim.inv,
             v0,
             v1,
             n,
-            &mut ws.u0,
-            &mut ws.u1,
+            &mut ws.elim.t0,
+            &mut ws.elim.t1,
+            &mut ws.elim.u0,
+            &mut ws.elim.u1,
             &mut ws.h_inc,
         );
     }
@@ -818,7 +837,7 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
     v_out: &mut [T],
     n: usize,
     rem_pairs: usize,
-    ws: &mut SchurWorkspace<T>,
+    elim: &mut ElimScratch<T>,
 ) {
     let poly_len = n + 1;
     let dim = 2 * rem_pairs;
@@ -829,37 +848,50 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
     let b = &k_mat[poly_len..2 * poly_len];
     let c = &k_mat[dim * poly_len..(dim + 1) * poly_len];
 
-    compute_det_and_logdet(a, b, c, n, &mut ws.d, &mut ws.inv, h_out);
+    compute_det_and_logdet(a, b, c, n, &mut elim.d, &mut elim.inv, h_out);
 
     if HAS_LOOPS {
         let v0 = &v_vec[0..n];
         let v1 = &v_vec[n..2 * n];
-        compute_loop_pivot(a, b, c, &ws.inv, v0, v1, n, &mut ws.u0, &mut ws.u1, h_out);
+        compute_loop_pivot(
+            a,
+            b,
+            c,
+            &elim.inv,
+            v0,
+            v1,
+            n,
+            &mut elim.t0,
+            &mut elim.t1,
+            &mut elim.u0,
+            &mut elim.u1,
+            h_out,
+        );
     }
 
     // S = K_00^{-1} = inv * [[-c, b], [b, -a]], needed up to degree n - 2.
     // Since a[0] = c[0] = 0 and b[0] = inv[0] = 1: s00[0] = s11[0] = 0, s01[0] = 1.
     let s_len = n.saturating_sub(1);
     if s_len > 0 {
-        ws.s00[0] = T::zero();
-        ws.s01[0] = T::one();
-        ws.s11[0] = T::zero();
+        elim.s00[0] = T::zero();
+        elim.s01[0] = T::one();
+        elim.s11[0] = T::zero();
     }
     for k in 1..s_len {
         let mut s00 = T::zero();
         let mut s01 = b[k];
         let mut s11 = T::zero();
-        for (j, &iv) in ws.inv[..k].iter().enumerate() {
+        for (j, &iv) in elim.inv[..k].iter().enumerate() {
             let kmj = k - j;
             s00 -= iv * c[kmj];
             s11 -= iv * a[kmj];
         }
-        for (jm1, &iv) in ws.inv[1..=k].iter().enumerate() {
+        for (jm1, &iv) in elim.inv[1..=k].iter().enumerate() {
             s01 += iv * b[k - (jm1 + 1)];
         }
-        ws.s00[k] = s00;
-        ws.s01[k] = s01;
-        ws.s11[k] = s11;
+        elim.s00[k] = s00;
+        elim.s01[k] = s01;
+        elim.s11[k] = s11;
     }
 
     // E_0[i] = K[0, 2 + i] at index (2 + i), E_1[i] = K[1, 2 + i] at index (dim + 1 + i).
@@ -871,8 +903,8 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
     for i in 0..r {
         let e0 = &k_mat[e0_base + i * poly_len..e0_base + (i + 1) * poly_len];
         let e1 = &k_mat[e1_base + i * poly_len..e1_base + (i + 1) * poly_len];
-        let w0 = &mut ws.w0[i * n..(i + 1) * n];
-        let w1 = &mut ws.w1[i * n..(i + 1) * n];
+        let w0 = &mut elim.w0[i * n..(i + 1) * n];
+        let w1 = &mut elim.w1[i * n..(i + 1) * n];
         w0[0] = T::zero();
         w1[0] = T::zero();
         for k in 1..n {
@@ -883,8 +915,8 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
                 let s_idx = k - t;
                 let x0 = e0[t];
                 let x1 = e1[t];
-                acc0 += ws.s00[s_idx] * x0 + ws.s01[s_idx] * x1;
-                acc1 += ws.s01[s_idx] * x0 + ws.s11[s_idx] * x1;
+                acc0 += elim.s00[s_idx] * x0 + elim.s01[s_idx] * x1;
+                acc1 += elim.s01[s_idx] * x0 + elim.s11[s_idx] * x1;
             }
             w0[k] = acc0;
             w1[k] = acc1;
@@ -901,8 +933,8 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
         let e0 = &k_mat[e0_base + i * poly_len..e0_base + (i + 1) * poly_len];
         let e1 = &k_mat[e1_base + i * poly_len..e1_base + (i + 1) * poly_len];
         for j in i..r {
-            let w0 = &ws.w0[j * n..(j + 1) * n];
-            let w1 = &ws.w1[j * n..(j + 1) * n];
+            let w0 = &elim.w0[j * n..(j + 1) * n];
+            let w1 = &elim.w1[j * n..(j + 1) * n];
             let dst = &mut k_out[out_entry * poly_len..(out_entry + 1) * poly_len];
             // E[0] == 0 and W[0] == 0, so the product starts at λ².
             for k in 2..=n {
@@ -926,7 +958,7 @@ fn eliminate_pair<T: HafScalar, const HAS_LOOPS: bool>(
             for k in 1..n {
                 let mut sub = T::zero();
                 for t in 1..=k {
-                    sub += e0[t] * ws.u0[k - t] + e1[t] * ws.u1[k - t];
+                    sub += e0[t] * elim.u0[k - t] + e1[t] * elim.u1[k - t];
                 }
                 dst[k] -= sub;
             }
@@ -1002,25 +1034,13 @@ fn compute_loop_pivot<T: HafScalar>(
     v0: &[T],
     v1: &[T],
     n: usize,
+    t0_sl: &mut [T],
+    t1_sl: &mut [T],
     u0: &mut [T],
     u1: &mut [T],
     h_out: &mut [T],
 ) {
     // First t0 = b*v1 - c*v0, t1 = b*v0 - a*v1, then u = inv * t.
-    // Reuse u0, u1 via small stack arrays? For typical n <= 32, tiny Vec/stack:
-    let mut t0 = [T::zero(); 64];
-    let mut t1 = [T::zero(); 64];
-    let (t0_sl, t1_sl, mut t0_vec, mut t1_vec);
-    if n <= 64 {
-        t0_sl = &mut t0[..n];
-        t1_sl = &mut t1[..n];
-    } else {
-        t0_vec = vec![T::zero(); n];
-        t1_vec = vec![T::zero(); n];
-        t0_sl = &mut t0_vec[..];
-        t1_sl = &mut t1_vec[..];
-    }
-
     for k in 0..n {
         let mut x0 = T::zero();
         let mut x1 = T::zero();
@@ -1087,6 +1107,39 @@ fn binom_f64(n: usize, k: usize) -> f64 {
     num
 }
 
+/// Per-worker reusable scratch buffers for [`compressed_glynn`].
+struct GlynnWorkspace<T> {
+    diag_w: Vec<f64>,
+    cross_signs: Vec<f64>,
+    pows: Vec<T>,
+    h: Vec<T>,
+    u: Vec<T>,
+    u_next: Vec<T>,
+    p: Vec<T>,
+}
+
+impl<T: HafScalar> GlynnWorkspace<T> {
+    fn new<const HAS_LOOPS: bool>(k: usize, pairs: usize, max_pow: usize, n_cross: usize) -> Self {
+        GlynnWorkspace {
+            diag_w: vec![0.0; k],
+            cross_signs: vec![0.0; n_cross],
+            pows: vec![T::zero(); max_pow * k * k],
+            h: vec![T::zero(); pairs + 1],
+            u: if HAS_LOOPS {
+                vec![T::zero(); k]
+            } else {
+                Vec::new()
+            },
+            u_next: if HAS_LOOPS {
+                vec![T::zero(); k]
+            } else {
+                Vec::new()
+            },
+            p: vec![T::zero(); pairs + 1],
+        }
+    }
+}
+
 /// Compressed Glynn algorithm on the `k × k` active submatrix (with optional
 /// dummy mode for odd total photon count when `HAS_LOOPS`).
 fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
@@ -1099,10 +1152,11 @@ fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
 ) -> T {
     let odd_pad = HAS_LOOPS && total % 2 == 1;
     let k = active.len() + usize::from(odd_pad);
+    let kk = k * k;
     let pairs = total.div_ceil(2);
 
     // Build compact k × k matrix B and length-k vector v.
-    let mut b = vec![T::zero(); k * k];
+    let mut b = vec![T::zero(); kk];
     for (ri, &orig_r) in active.iter().enumerate() {
         for (ci, &orig_c) in active.iter().enumerate() {
             b[ri * k + ci] = matrix[orig_r * orig_m + orig_c];
@@ -1147,6 +1201,7 @@ fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
 
     let total_grid: usize = radices.iter().product();
     let half_grid = total_grid / 2;
+    let max_pow = pairs.div_ceil(2).max(1);
     let inv_k: Vec<f64> = (0..=pairs)
         .map(|j| if j == 0 { 0.0 } else { 1.0 / (j as f64) })
         .collect();
@@ -1164,79 +1219,89 @@ fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
         })
         .collect();
 
-    let eval_point = |idx: usize| -> T {
+    let eval_point = |idx: usize, ws: &mut GlynnWorkspace<T>| -> T {
         let mut rem = idx;
         let mut weight = 2.0f64; // ×2 from δ ↔ -δ symmetry
-        let mut diag_w = vec![0.0f64; k];
+        ws.diag_w.fill(0.0);
         for (ax, &(mode, q)) in self_axes.iter().enumerate() {
             let rad = q + 1;
             let c = rem % rad;
             rem /= rad;
             weight *= binoms[ax][c];
-            diag_w[mode] = (2 * q as isize - 4 * c as isize) as f64;
+            ws.diag_w[mode] = (2 * q as isize - 4 * c as isize) as f64;
         }
-        let mut cross_signs = Vec::with_capacity(cross_pairs.len());
-        for _ in 0..cross_pairs.len() {
+        for s_slot in &mut ws.cross_signs {
             let bit = rem & 1;
             rem >>= 1;
             let s = if bit == 0 { 1.0 } else { -1.0 };
             weight *= s;
-            cross_signs.push(s);
+            *s_slot = s;
         }
 
-        // Form C = W * B (O(k²)).
-        let mut c_mat = vec![T::zero(); k * k];
-        for r in 0..k {
-            let dw = diag_w[r];
-            if dw != 0.0 {
-                for col in 0..k {
-                    c_mat[r * k + col] = b[r * k + col].scale_f64(dw);
+        // Form C = W * B (O(k²)) in ws.pows[0..kk].
+        {
+            let c0 = &mut ws.pows[..kk];
+            for r in 0..k {
+                let dw = ws.diag_w[r];
+                let dst = &mut c0[r * k..(r + 1) * k];
+                if dw != 0.0 {
+                    let src = &b[r * k..(r + 1) * k];
+                    for (d, &val) in dst.iter_mut().zip(src) {
+                        *d = val.scale_f64(dw);
+                    }
+                } else {
+                    dst.fill(T::zero());
+                }
+            }
+            for (&(ma, mb), &s) in cross_pairs.iter().zip(&ws.cross_signs) {
+                let src_b = &b[mb * k..(mb + 1) * k];
+                for (d, &sb) in c0[ma * k..(ma + 1) * k].iter_mut().zip(src_b) {
+                    *d += sb.scale_f64(s);
+                }
+                let src_a = &b[ma * k..(ma + 1) * k];
+                for (d, &sa) in c0[mb * k..(mb + 1) * k].iter_mut().zip(src_a) {
+                    *d += sa.scale_f64(s);
                 }
             }
         }
-        for (&(ma, mb), &s) in cross_pairs.iter().zip(&cross_signs) {
-            for col in 0..k {
-                c_mat[ma * k + col] += b[mb * k + col].scale_f64(s);
-                c_mat[mb * k + col] += b[ma * k + col].scale_f64(s);
-            }
-        }
 
-        // Compute traces tr(C^1..=pairs) using half-powers C^1..=C^{ceil(pairs/2)}.
-        let max_pow = pairs.div_ceil(2).max(1);
-        let mut pows: Vec<Vec<T>> = Vec::with_capacity(max_pow);
-        pows.push(c_mat);
+        // Compute half-powers C^1..=C^{ceil(pairs/2)}.
         for p in 1..max_pow {
-            let prev = &pows[p - 1];
-            let c0 = &pows[0];
-            let mut next = vec![T::zero(); k * k];
+            let (head, tail) = ws.pows.split_at_mut(p * kk);
+            let c0 = &head[..kk];
+            let prev = &head[(p - 1) * kk..p * kk];
+            let next = &mut tail[..kk];
             for i in 0..k {
+                let dst_row = &mut next[i * k..(i + 1) * k];
+                dst_row.fill(T::zero());
                 for l in 0..k {
                     let a_il = prev[i * k + l];
-                    for j in 0..k {
-                        next[i * k + j] += a_il * c0[l * k + j];
+                    let c_row = &c0[l * k..(l + 1) * k];
+                    for (d, &c_lj) in dst_row.iter_mut().zip(c_row) {
+                        *d += a_il * c_lj;
                     }
                 }
             }
-            pows.push(next);
         }
 
-        let mut h = vec![T::zero(); pairs + 1];
+        ws.h[0] = T::zero();
         // tr(C^1)
         let mut tr1 = T::zero();
         for i in 0..k {
-            tr1 += pows[0][i * k + i];
+            tr1 += ws.pows[i * k + i];
         }
-        h[1] = tr1.scale_f64(0.5);
-        for (offset, h_slot) in h[2..=pairs].iter_mut().enumerate() {
+        ws.h[1] = tr1.scale_f64(0.5);
+        for (offset, h_slot) in ws.h[2..=pairs].iter_mut().enumerate() {
             let m_pow = offset + 2;
             let p1 = m_pow / 2;
             let p2 = m_pow - p1;
-            let m1 = &pows[p1 - 1];
-            let m2 = &pows[p2 - 1];
+            let m1 = &ws.pows[(p1 - 1) * kk..p1 * kk];
+            let m2 = &ws.pows[(p2 - 1) * kk..p2 * kk];
             let mut tr = T::zero();
             for i in 0..k {
+                let m1_row = &m1[i * k..(i + 1) * k];
                 for j in 0..k {
-                    tr += m1[i * k + j] * m2[j * k + i];
+                    tr += m1_row[j] * m2[j * k + i];
                 }
             }
             *h_slot = tr.scale_f64(0.5);
@@ -1244,51 +1309,56 @@ fn compressed_glynn<T: HafScalar, const HAS_LOOPS: bool>(
 
         if HAS_LOOPS {
             // u_0 = W * v, u_t = C * u_{t-1}.
-            let mut u = vec![T::zero(); k];
             for i in 0..k {
-                if diag_w[i] != 0.0 {
-                    u[i] = v[i].scale_f64(diag_w[i]);
-                }
+                let dw = ws.diag_w[i];
+                ws.u[i] = if dw != 0.0 {
+                    v[i].scale_f64(dw)
+                } else {
+                    T::zero()
+                };
             }
-            for (&(ma, mb), &s) in cross_pairs.iter().zip(&cross_signs) {
-                u[ma] += v[mb].scale_f64(s);
-                u[mb] += v[ma].scale_f64(s);
+            for (&(ma, mb), &s) in cross_pairs.iter().zip(&ws.cross_signs) {
+                ws.u[ma] += v[mb].scale_f64(s);
+                ws.u[mb] += v[ma].scale_f64(s);
             }
-            let c0 = &pows[0];
-            let mut u_next = vec![T::zero(); k];
-            for (tm1, h_slot) in h[1..=pairs].iter_mut().enumerate() {
+            let c0 = &ws.pows[..kk];
+            for (tm1, h_slot) in ws.h[1..=pairs].iter_mut().enumerate() {
                 let t = tm1 + 1;
                 let mut dot = T::zero();
                 for i in 0..k {
-                    dot += v[i] * u[i];
+                    dot += v[i] * ws.u[i];
                 }
                 *h_slot += dot.scale_f64(0.5 * (t as f64));
                 if t < pairs {
                     for i in 0..k {
+                        let c_row = &c0[i * k..(i + 1) * k];
                         let mut acc = T::zero();
                         for j in 0..k {
-                            acc += c0[i * k + j] * u[j];
+                            acc += c_row[j] * ws.u[j];
                         }
-                        u_next[i] = acc;
+                        ws.u_next[i] = acc;
                     }
-                    std::mem::swap(&mut u, &mut u_next);
+                    std::mem::swap(&mut ws.u, &mut ws.u_next);
                 }
             }
         }
 
-        let mut p = vec![T::zero(); pairs + 1];
-        exp_coeff_n(&h, &mut p, &inv_k, pairs).scale_f64(weight)
+        exp_coeff_n(&ws.h, &mut ws.p, &inv_k, pairs).scale_f64(weight)
     };
 
     let total_sum: T = if half_grid >= 256 {
         (0..half_grid)
             .into_par_iter()
-            .map(eval_point)
+            .map_init(
+                || GlynnWorkspace::<T>::new::<HAS_LOOPS>(k, pairs, max_pow, cross_pairs.len()),
+                |ws, idx| eval_point(idx, ws),
+            )
             .reduce(T::zero, |a, b| a + b)
     } else {
+        let mut ws = GlynnWorkspace::<T>::new::<HAS_LOOPS>(k, pairs, max_pow, cross_pairs.len());
         let mut acc = T::zero();
         for idx in 0..half_grid {
-            acc += eval_point(idx);
+            acc += eval_point(idx, &mut ws);
         }
         acc
     };
@@ -2108,14 +2178,35 @@ fn tor_real_cholesky(m_mat: &[f64], n_modes: usize) -> Option<f64> {
     let val = if n_modes >= TOR_PAR_MIN_MODES {
         let par_depth = 5.min(n_modes - 2);
         let l_init = vec![0.0f64; dim * dim];
+        let inv_diag_init = vec![0.0f64; dim];
         let active = Vec::with_capacity(n_modes);
         tor_real_par(
-            m_mat, dim, n_modes, 0, &l_init, &active, 1.0, sign0, par_depth,
+            m_mat,
+            dim,
+            n_modes,
+            0,
+            &l_init,
+            &inv_diag_init,
+            &active,
+            1.0,
+            sign0,
+            par_depth,
         )
     } else {
         let mut l = vec![0.0f64; dim * dim];
+        let mut inv_diag = vec![0.0f64; dim];
         let mut active = Vec::with_capacity(n_modes);
-        tor_real_seq(m_mat, dim, n_modes, 0, &mut l, &mut active, 1.0, sign0)
+        tor_real_seq(
+            m_mat,
+            dim,
+            n_modes,
+            0,
+            &mut l,
+            &mut inv_diag,
+            &mut active,
+            1.0,
+            sign0,
+        )
     };
     Some(val)
 }
@@ -2127,6 +2218,7 @@ fn tor_real_par(
     n_modes: usize,
     mode: usize,
     l: &[f64],
+    inv_diag: &[f64],
     active: &[usize],
     inv_det: f64,
     sign: f64,
@@ -2134,6 +2226,7 @@ fn tor_real_par(
 ) -> f64 {
     if par_depth == 0 || mode == n_modes {
         let mut l_loc = l.to_vec();
+        let mut inv_d_loc = inv_diag.to_vec();
         let mut act_loc = active.to_vec();
         return tor_real_seq(
             m_mat,
@@ -2141,6 +2234,7 @@ fn tor_real_par(
             n_modes,
             mode,
             &mut l_loc,
+            &mut inv_d_loc,
             &mut act_loc,
             inv_det,
             sign,
@@ -2148,8 +2242,10 @@ fn tor_real_par(
     }
 
     let mut l_inc = l.to_vec();
+    let mut inv_d_inc = inv_diag.to_vec();
     let mut act_inc = active.to_vec();
-    let inv_det_inc = extend_cholesky_real(m_mat, dim, &mut l_inc, &act_inc, mode, inv_det);
+    let inv_det_inc =
+        extend_cholesky_real(m_mat, dim, &mut l_inc, &mut inv_d_inc, &act_inc, mode, inv_det);
     act_inc.push(mode);
 
     let (a, b) = rayon::join(
@@ -2160,6 +2256,7 @@ fn tor_real_par(
                 n_modes,
                 mode + 1,
                 l,
+                inv_diag,
                 active,
                 inv_det,
                 sign,
@@ -2173,6 +2270,7 @@ fn tor_real_par(
                 n_modes,
                 mode + 1,
                 &l_inc,
+                &inv_d_inc,
                 &act_inc,
                 inv_det_inc,
                 -sign,
@@ -2190,6 +2288,7 @@ fn tor_real_seq(
     n_modes: usize,
     mode: usize,
     l: &mut [f64],
+    inv_diag: &mut [f64],
     active: &mut Vec<usize>,
     inv_det: f64,
     sign: f64,
@@ -2197,21 +2296,43 @@ fn tor_real_seq(
     if mode == n_modes {
         return sign * inv_det;
     }
-    let exc = tor_real_seq(m_mat, dim, n_modes, mode + 1, l, active, inv_det, sign);
-    let inv_det_inc = extend_cholesky_real(m_mat, dim, l, active, mode, inv_det);
+    let exc = tor_real_seq(
+        m_mat,
+        dim,
+        n_modes,
+        mode + 1,
+        l,
+        inv_diag,
+        active,
+        inv_det,
+        sign,
+    );
+    let inv_det_inc = extend_cholesky_real(m_mat, dim, l, inv_diag, active, mode, inv_det);
     active.push(mode);
-    let inc = tor_real_seq(m_mat, dim, n_modes, mode + 1, l, active, inv_det_inc, -sign);
+    let inc = tor_real_seq(
+        m_mat,
+        dim,
+        n_modes,
+        mode + 1,
+        l,
+        inv_diag,
+        active,
+        inv_det_inc,
+        -sign,
+    );
     active.pop();
     exc + inc
 }
 
-/// Extend real lower-triangular Cholesky factor `l` (stride `dim`) by the two
-/// rows of `mode`, returning updated `inv_det = 1 / ∏ L_ii`.
+/// Extend real lower-triangular Cholesky factor `l` (stride `dim`) and
+/// reciprocal diagonals `inv_diag` by the two rows of `mode`, returning updated
+/// `inv_det = 1 / ∏ L_ii`. Fuses the `row0`/`row1` sweeps to halve reads of `L`.
 #[inline]
 fn extend_cholesky_real(
     m_mat: &[f64],
     dim: usize,
     l: &mut [f64],
+    inv_diag: &mut [f64],
     active: &[usize],
     mode: usize,
     inv_det: f64,
@@ -2222,51 +2343,48 @@ fn extend_cholesky_real(
     let row0 = p * dim;
     let row1 = (p + 1) * dim;
 
-    // Row p (first coordinate of `mode`).
     let mut norm0 = 0.0;
+    let mut norm1 = 0.0;
     for (ai, &am) in active.iter().enumerate() {
+        let am2 = 2 * am;
         for off in 0..2 {
             let c = 2 * ai + off;
-            let mut s = m_mat[m0 * dim + 2 * am + off];
+            let mut s0 = m_mat[m0 * dim + am2 + off];
+            let mut s1 = m_mat[m1 * dim + am2 + off];
             let crow = c * dim;
             for k in 0..c {
-                s -= l[row0 + k] * l[crow + k];
+                let lck = l[crow + k];
+                s0 -= l[row0 + k] * lck;
+                s1 -= l[row1 + k] * lck;
             }
-            let val = s / l[crow + c];
-            l[row0 + c] = val;
-            norm0 += val * val;
+            let inv_d = inv_diag[c];
+            let v0 = s0 * inv_d;
+            let v1 = s1 * inv_d;
+            l[row0 + c] = v0;
+            l[row1 + c] = v1;
+            norm0 += v0 * v0;
+            norm1 += v1 * v1;
         }
     }
     let d0 = (m_mat[m0 * dim + m0] - norm0).sqrt();
+    let inv_d0 = 1.0 / d0;
     l[row0 + p] = d0;
+    inv_diag[p] = inv_d0;
 
-    // Row p + 1 (second coordinate of `mode`).
-    let mut norm1 = 0.0;
-    for (ai, &am) in active.iter().enumerate() {
-        for off in 0..2 {
-            let c = 2 * ai + off;
-            let mut s = m_mat[m1 * dim + 2 * am + off];
-            let crow = c * dim;
-            for k in 0..c {
-                s -= l[row1 + k] * l[crow + k];
-            }
-            let val = s / l[crow + c];
-            l[row1 + c] = val;
-            norm1 += val * val;
-        }
-    }
     // Entry (p + 1, p).
     let mut s = m_mat[m1 * dim + m0];
     for k in 0..p {
         s -= l[row1 + k] * l[row0 + k];
     }
-    let l10 = s / d0;
+    let l10 = s * inv_d0;
     l[row1 + p] = l10;
     norm1 += l10 * l10;
     let d1 = (m_mat[m1 * dim + m1] - norm1).sqrt();
+    let inv_d1 = 1.0 / d1;
     l[row1 + p + 1] = d1;
+    inv_diag[p + 1] = inv_d1;
 
-    inv_det / (d0 * d1)
+    inv_det * (inv_d0 * inv_d1)
 }
 
 /// Complex Hermitian PD recursive `2 × 2` block Cholesky torontonian.
@@ -2296,14 +2414,35 @@ fn tor_hermitian_cholesky(m_mat: &[C64], n_modes: usize) -> Option<f64> {
     let val = if n_modes >= TOR_PAR_MIN_MODES {
         let par_depth = 5.min(n_modes - 2);
         let l_init = vec![C64::new(0.0, 0.0); dim * dim];
+        let inv_diag_init = vec![0.0f64; dim];
         let active = Vec::with_capacity(n_modes);
         tor_herm_par(
-            m_mat, dim, n_modes, 0, &l_init, &active, 1.0, sign0, par_depth,
+            m_mat,
+            dim,
+            n_modes,
+            0,
+            &l_init,
+            &inv_diag_init,
+            &active,
+            1.0,
+            sign0,
+            par_depth,
         )
     } else {
         let mut l = vec![C64::new(0.0, 0.0); dim * dim];
+        let mut inv_diag = vec![0.0f64; dim];
         let mut active = Vec::with_capacity(n_modes);
-        tor_herm_seq(m_mat, dim, n_modes, 0, &mut l, &mut active, 1.0, sign0)
+        tor_herm_seq(
+            m_mat,
+            dim,
+            n_modes,
+            0,
+            &mut l,
+            &mut inv_diag,
+            &mut active,
+            1.0,
+            sign0,
+        )
     };
     Some(val)
 }
@@ -2315,6 +2454,7 @@ fn tor_herm_par(
     n_modes: usize,
     mode: usize,
     l: &[C64],
+    inv_diag: &[f64],
     active: &[usize],
     inv_det: f64,
     sign: f64,
@@ -2322,6 +2462,7 @@ fn tor_herm_par(
 ) -> f64 {
     if par_depth == 0 || mode == n_modes {
         let mut l_loc = l.to_vec();
+        let mut inv_d_loc = inv_diag.to_vec();
         let mut act_loc = active.to_vec();
         return tor_herm_seq(
             m_mat,
@@ -2329,14 +2470,17 @@ fn tor_herm_par(
             n_modes,
             mode,
             &mut l_loc,
+            &mut inv_d_loc,
             &mut act_loc,
             inv_det,
             sign,
         );
     }
     let mut l_inc = l.to_vec();
+    let mut inv_d_inc = inv_diag.to_vec();
     let mut act_inc = active.to_vec();
-    let inv_det_inc = extend_cholesky_herm(m_mat, dim, &mut l_inc, &act_inc, mode, inv_det);
+    let inv_det_inc =
+        extend_cholesky_herm(m_mat, dim, &mut l_inc, &mut inv_d_inc, &act_inc, mode, inv_det);
     act_inc.push(mode);
     let (a, b) = rayon::join(
         || {
@@ -2346,6 +2490,7 @@ fn tor_herm_par(
                 n_modes,
                 mode + 1,
                 l,
+                inv_diag,
                 active,
                 inv_det,
                 sign,
@@ -2359,6 +2504,7 @@ fn tor_herm_par(
                 n_modes,
                 mode + 1,
                 &l_inc,
+                &inv_d_inc,
                 &act_inc,
                 inv_det_inc,
                 -sign,
@@ -2376,6 +2522,7 @@ fn tor_herm_seq(
     n_modes: usize,
     mode: usize,
     l: &mut [C64],
+    inv_diag: &mut [f64],
     active: &mut Vec<usize>,
     inv_det: f64,
     sign: f64,
@@ -2383,10 +2530,30 @@ fn tor_herm_seq(
     if mode == n_modes {
         return sign * inv_det;
     }
-    let exc = tor_herm_seq(m_mat, dim, n_modes, mode + 1, l, active, inv_det, sign);
-    let inv_det_inc = extend_cholesky_herm(m_mat, dim, l, active, mode, inv_det);
+    let exc = tor_herm_seq(
+        m_mat,
+        dim,
+        n_modes,
+        mode + 1,
+        l,
+        inv_diag,
+        active,
+        inv_det,
+        sign,
+    );
+    let inv_det_inc = extend_cholesky_herm(m_mat, dim, l, inv_diag, active, mode, inv_det);
     active.push(mode);
-    let inc = tor_herm_seq(m_mat, dim, n_modes, mode + 1, l, active, inv_det_inc, -sign);
+    let inc = tor_herm_seq(
+        m_mat,
+        dim,
+        n_modes,
+        mode + 1,
+        l,
+        inv_diag,
+        active,
+        inv_det_inc,
+        -sign,
+    );
     active.pop();
     exc + inc
 }
@@ -2396,6 +2563,7 @@ fn extend_cholesky_herm(
     m_mat: &[C64],
     dim: usize,
     l: &mut [C64],
+    inv_diag: &mut [f64],
     active: &[usize],
     mode: usize,
     inv_det: f64,
@@ -2407,47 +2575,46 @@ fn extend_cholesky_herm(
     let row1 = (p + 1) * dim;
 
     let mut norm0 = 0.0;
+    let mut norm1 = 0.0;
     for (ai, &am) in active.iter().enumerate() {
+        let am2 = 2 * am;
         for off in 0..2 {
             let c = 2 * ai + off;
-            let mut s = m_mat[m0 * dim + 2 * am + off];
+            let mut s0 = m_mat[m0 * dim + am2 + off];
+            let mut s1 = m_mat[m1 * dim + am2 + off];
             let crow = c * dim;
             for k in 0..c {
-                s -= l[row0 + k] * l[crow + k].conj();
+                let lck = l[crow + k].conj();
+                s0 -= l[row0 + k] * lck;
+                s1 -= l[row1 + k] * lck;
             }
-            let val = s / l[crow + c].re;
-            l[row0 + c] = val;
-            norm0 += val.norm_sqr();
+            let inv_d = inv_diag[c];
+            let v0 = s0 * inv_d;
+            let v1 = s1 * inv_d;
+            l[row0 + c] = v0;
+            l[row1 + c] = v1;
+            norm0 += v0.norm_sqr();
+            norm1 += v1.norm_sqr();
         }
     }
     let d0 = (m_mat[m0 * dim + m0].re - norm0).sqrt();
+    let inv_d0 = 1.0 / d0;
     l[row0 + p] = C64::new(d0, 0.0);
+    inv_diag[p] = inv_d0;
 
-    let mut norm1 = 0.0;
-    for (ai, &am) in active.iter().enumerate() {
-        for off in 0..2 {
-            let c = 2 * ai + off;
-            let mut s = m_mat[m1 * dim + 2 * am + off];
-            let crow = c * dim;
-            for k in 0..c {
-                s -= l[row1 + k] * l[crow + k].conj();
-            }
-            let val = s / l[crow + c].re;
-            l[row1 + c] = val;
-            norm1 += val.norm_sqr();
-        }
-    }
     let mut s = m_mat[m1 * dim + m0];
     for k in 0..p {
         s -= l[row1 + k] * l[row0 + k].conj();
     }
-    let l10 = s / d0;
+    let l10 = s * inv_d0;
     l[row1 + p] = l10;
     norm1 += l10.norm_sqr();
     let d1 = (m_mat[m1 * dim + m1].re - norm1).sqrt();
+    let inv_d1 = 1.0 / d1;
     l[row1 + p + 1] = C64::new(d1, 0.0);
+    inv_diag[p + 1] = inv_d1;
 
-    inv_det / (d0 * d1)
+    inv_det * (inv_d0 * inv_d1)
 }
 
 /// Fallback torontonian for arbitrary complex non-Hermitian / non-PD matrices.
@@ -2501,6 +2668,7 @@ pub(crate) fn threshold_probability_real(
 ) -> f64 {
     let dim = 2 * n_modes;
     let mut l = vec![0.0f64; dim * dim];
+    let mut inv_diag = vec![0.0f64; dim];
     let mut w = vec![0.0f64; dim];
     let mut active = Vec::with_capacity(n_modes);
 
@@ -2509,7 +2677,16 @@ pub(crate) fn threshold_probability_real(
     // Factor the non-clicking modes once.
     for mode in 0..n_zero {
         let (id, q) = extend_cholesky_real_displaced(
-            m_mat, mu, dim, &mut l, &mut w, &active, mode, inv_det, quad,
+            m_mat,
+            mu,
+            dim,
+            &mut l,
+            &mut inv_diag,
+            &mut w,
+            &active,
+            mode,
+            inv_det,
+            quad,
         );
         inv_det = id;
         quad = q;
@@ -2524,7 +2701,8 @@ pub(crate) fn threshold_probability_real(
     if n_clicks >= TOR_PAR_MIN_MODES {
         let par_depth = 5.min(n_clicks - 2);
         thresh_par(
-            m_mat, mu, dim, n_modes, n_zero, &l, &w, &active, inv_det, quad, 1.0, par_depth,
+            m_mat, mu, dim, n_modes, n_zero, &l, &inv_diag, &w, &active, inv_det, quad, 1.0,
+            par_depth,
         )
     } else {
         thresh_seq(
@@ -2534,6 +2712,7 @@ pub(crate) fn threshold_probability_real(
             n_modes,
             n_zero,
             &mut l,
+            &mut inv_diag,
             &mut w,
             &mut active,
             inv_det,
@@ -2551,6 +2730,7 @@ fn thresh_par(
     n_modes: usize,
     mode: usize,
     l: &[f64],
+    inv_diag: &[f64],
     w: &[f64],
     active: &[usize],
     inv_det: f64,
@@ -2560,6 +2740,7 @@ fn thresh_par(
 ) -> f64 {
     if par_depth == 0 || mode == n_modes {
         let mut l_loc = l.to_vec();
+        let mut inv_d_loc = inv_diag.to_vec();
         let mut w_loc = w.to_vec();
         let mut act_loc = active.to_vec();
         return thresh_seq(
@@ -2569,6 +2750,7 @@ fn thresh_par(
             n_modes,
             mode,
             &mut l_loc,
+            &mut inv_d_loc,
             &mut w_loc,
             &mut act_loc,
             inv_det,
@@ -2578,10 +2760,20 @@ fn thresh_par(
     }
 
     let mut l_inc = l.to_vec();
+    let mut inv_d_inc = inv_diag.to_vec();
     let mut w_inc = w.to_vec();
     let mut act_inc = active.to_vec();
     let (id_inc, q_inc) = extend_cholesky_real_displaced(
-        m_mat, mu, dim, &mut l_inc, &mut w_inc, &act_inc, mode, inv_det, quad,
+        m_mat,
+        mu,
+        dim,
+        &mut l_inc,
+        &mut inv_d_inc,
+        &mut w_inc,
+        &act_inc,
+        mode,
+        inv_det,
+        quad,
     );
     act_inc.push(mode);
 
@@ -2594,6 +2786,7 @@ fn thresh_par(
                 n_modes,
                 mode + 1,
                 l,
+                inv_diag,
                 w,
                 active,
                 inv_det,
@@ -2610,6 +2803,7 @@ fn thresh_par(
                 n_modes,
                 mode + 1,
                 &l_inc,
+                &inv_d_inc,
                 &w_inc,
                 &act_inc,
                 id_inc,
@@ -2630,6 +2824,7 @@ fn thresh_seq(
     n_modes: usize,
     mode: usize,
     l: &mut [f64],
+    inv_diag: &mut [f64],
     w: &mut [f64],
     active: &mut Vec<usize>,
     inv_det: f64,
@@ -2646,14 +2841,16 @@ fn thresh_seq(
         n_modes,
         mode + 1,
         l,
+        inv_diag,
         w,
         active,
         inv_det,
         quad,
         sign,
     );
-    let (id_inc, q_inc) =
-        extend_cholesky_real_displaced(m_mat, mu, dim, l, w, active, mode, inv_det, quad);
+    let (id_inc, q_inc) = extend_cholesky_real_displaced(
+        m_mat, mu, dim, l, inv_diag, w, active, mode, inv_det, quad,
+    );
     active.push(mode);
     let inc = thresh_seq(
         m_mat,
@@ -2662,6 +2859,7 @@ fn thresh_seq(
         n_modes,
         mode + 1,
         l,
+        inv_diag,
         w,
         active,
         id_inc,
@@ -2673,25 +2871,28 @@ fn thresh_seq(
 }
 
 /// Evaluate `Σ_{Z ⊆ clicks} (−1)^{|Z|} P_vac(zeros ∪ Z)` starting from a
-/// pre-factored Cholesky factor `l` / `w` of `zeros` (used by the incremental
-/// threshold GBS chain-rule sampler).
+/// pre-factored Cholesky factor `l` / `inv_diag` / `w` of `zeros` (used by the
+/// incremental threshold GBS chain-rule sampler).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn threshold_from_partial_cholesky(
     m_mat: &[f64],
     mu: &[f64],
     dim: usize,
     l: &mut [f64],
+    inv_diag: &mut [f64],
     w: &mut [f64],
     active: &mut Vec<usize>,
     clicks: &[usize],
     inv_det: f64,
     quad: f64,
 ) -> f64 {
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         m_mat: &[f64],
         mu: &[f64],
         dim: usize,
         l: &mut [f64],
+        inv_diag: &mut [f64],
         w: &mut [f64],
         active: &mut Vec<usize>,
         clicks: &[usize],
@@ -2708,6 +2909,7 @@ pub(crate) fn threshold_from_partial_cholesky(
             mu,
             dim,
             l,
+            inv_diag,
             w,
             active,
             clicks,
@@ -2717,14 +2919,16 @@ pub(crate) fn threshold_from_partial_cholesky(
             sign,
         );
         let mode = clicks[idx];
-        let (id_inc, q_inc) =
-            extend_cholesky_real_displaced(m_mat, mu, dim, l, w, active, mode, inv_det, quad);
+        let (id_inc, q_inc) = extend_cholesky_real_displaced(
+            m_mat, mu, dim, l, inv_diag, w, active, mode, inv_det, quad,
+        );
         active.push(mode);
         let inc = rec(
             m_mat,
             mu,
             dim,
             l,
+            inv_diag,
             w,
             active,
             clicks,
@@ -2736,7 +2940,9 @@ pub(crate) fn threshold_from_partial_cholesky(
         active.pop();
         exc + inc
     }
-    rec(m_mat, mu, dim, l, w, active, clicks, 0, inv_det, quad, 1.0)
+    rec(
+        m_mat, mu, dim, l, inv_diag, w, active, clicks, 0, inv_det, quad, 1.0,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2746,6 +2952,7 @@ pub(crate) fn extend_cholesky_real_displaced(
     mu: &[f64],
     dim: usize,
     l: &mut [f64],
+    inv_diag: &mut [f64],
     w: &mut [f64],
     active: &[usize],
     mode: usize,
@@ -2759,56 +2966,56 @@ pub(crate) fn extend_cholesky_real_displaced(
     let row1 = (p + 1) * dim;
 
     let mut norm0 = 0.0;
+    let mut norm1 = 0.0;
     let mut dot_w0 = 0.0;
+    let mut dot_w1 = 0.0;
     for (ai, &am) in active.iter().enumerate() {
+        let am2 = 2 * am;
         for off in 0..2 {
             let c = 2 * ai + off;
-            let mut s = m_mat[m0 * dim + 2 * am + off];
+            let mut s0 = m_mat[m0 * dim + am2 + off];
+            let mut s1 = m_mat[m1 * dim + am2 + off];
             let crow = c * dim;
             for k in 0..c {
-                s -= l[row0 + k] * l[crow + k];
+                let lck = l[crow + k];
+                s0 -= l[row0 + k] * lck;
+                s1 -= l[row1 + k] * lck;
             }
-            let val = s / l[crow + c];
-            l[row0 + c] = val;
-            norm0 += val * val;
-            dot_w0 += val * w[c];
+            let inv_d = inv_diag[c];
+            let v0 = s0 * inv_d;
+            let v1 = s1 * inv_d;
+            l[row0 + c] = v0;
+            l[row1 + c] = v1;
+            norm0 += v0 * v0;
+            norm1 += v1 * v1;
+            let wc = w[c];
+            dot_w0 += v0 * wc;
+            dot_w1 += v1 * wc;
         }
     }
     let d0 = (m_mat[m0 * dim + m0] - norm0).max(0.0).sqrt();
+    let inv_d0 = 1.0 / d0;
     l[row0 + p] = d0;
-    let wp0 = (mu[m0] - dot_w0) / d0;
+    inv_diag[p] = inv_d0;
+    let wp0 = (mu[m0] - dot_w0) * inv_d0;
     w[p] = wp0;
 
-    let mut norm1 = 0.0;
-    let mut dot_w1 = 0.0;
-    for (ai, &am) in active.iter().enumerate() {
-        for off in 0..2 {
-            let c = 2 * ai + off;
-            let mut s = m_mat[m1 * dim + 2 * am + off];
-            let crow = c * dim;
-            for k in 0..c {
-                s -= l[row1 + k] * l[crow + k];
-            }
-            let val = s / l[crow + c];
-            l[row1 + c] = val;
-            norm1 += val * val;
-            dot_w1 += val * w[c];
-        }
-    }
     let mut s = m_mat[m1 * dim + m0];
     for k in 0..p {
         s -= l[row1 + k] * l[row0 + k];
     }
-    let l10 = s / d0;
+    let l10 = s * inv_d0;
     l[row1 + p] = l10;
     norm1 += l10 * l10;
     dot_w1 += l10 * wp0;
     let d1 = (m_mat[m1 * dim + m1] - norm1).max(0.0).sqrt();
+    let inv_d1 = 1.0 / d1;
     l[row1 + p + 1] = d1;
-    let wp1 = (mu[m1] - dot_w1) / d1;
+    inv_diag[p + 1] = inv_d1;
+    let wp1 = (mu[m1] - dot_w1) * inv_d1;
     w[p + 1] = wp1;
 
-    (inv_det / (d0 * d1), quad + wp0 * wp0 + wp1 * wp1)
+    (inv_det * (inv_d0 * inv_d1), quad + wp0 * wp0 + wp1 * wp1)
 }
 
 #[cfg(test)]

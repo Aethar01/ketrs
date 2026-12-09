@@ -400,40 +400,62 @@ impl FixedNFockState {
 
         let sqrt_table: Vec<f64> = (0..=n_photons).map(|k| (k as f64).sqrt()).collect();
 
-        // Ping-pong buffers of sizes up to D(m, N).
-        let mut cur = vec![C64::new(1.0, 0.0)];
+        // Ping-pong two pre-allocated buffers without per-step allocation or
+        // zero-filling (`slos_step` with `accumulate = false` overwrites every entry).
+        let zero = C64::new(0.0, 0.0);
+        let max_a = if n_photons.is_multiple_of(2) {
+            dims.dim(m, n_photons)
+        } else {
+            dims.dim(m, n_photons - 1)
+        };
+        let max_b = if n_photons.is_multiple_of(2) {
+            dims.dim(m, n_photons - 1)
+        } else {
+            dims.dim(m, n_photons)
+        };
+        let mut buf_a = vec![zero; max_a];
+        let mut buf_b = vec![zero; max_b];
+        buf_a[0] = C64::new(1.0, 0.0);
+        let mut cur_dim = 1usize;
         let mut step = 0usize;
+        let mut col = vec![zero; m];
+        let mut scaled_col = vec![zero; m];
         for (in_mode, &count) in input.iter().enumerate() {
             if count == 0 {
                 continue;
             }
             // Extract column `in_mode` of `unitary`: col[i] = U[i, in_mode].
-            let col: Vec<C64> = (0..m).map(|i| unitary[i * m + in_mode]).collect();
+            for i in 0..m {
+                col[i] = unitary[i * m + in_mode];
+            }
             for rep in 1..=count {
                 step += 1;
                 let inv_rep_sqrt = 1.0 / sqrt_table[rep];
-                let scaled_col: Vec<C64> = col.iter().map(|&z| z * inv_rep_sqrt).collect();
+                for (dst, &z) in scaled_col.iter_mut().zip(&col) {
+                    *dst = z * inv_rep_sqrt;
+                }
                 let next_dim = dims.dim(m, step);
-                let mut next = vec![C64::new(0.0, 0.0); next_dim];
                 slos_step(
                     m,
                     step,
                     &scaled_col,
-                    &cur,
-                    &mut next,
+                    &buf_a[..cur_dim],
+                    &mut buf_b[..next_dim],
                     &dims,
                     &sqrt_table,
                     false,
                 );
-                cur = next;
+                std::mem::swap(&mut buf_a, &mut buf_b);
+                cur_dim = next_dim;
             }
         }
+        debug_assert_eq!(buf_a.len(), cur_dim);
 
         Ok(FixedNFockState {
             n_modes: m,
             n_photons,
             dims,
-            amps: cur,
+            amps: buf_a,
         })
     }
 
@@ -743,110 +765,19 @@ impl FixedNFockState {
     }
 
     /// Apply an arbitrary `2 × 2` passive unitary `u2 = [u00, u01, u10, u11]`
-    /// on `(a, b)` in place.
+    /// on `(a, b)` in place using incremental colexicographic offsets (zero
+    /// `pattern_index` calls) and top-level rayon parallelism above `GATE_PAR_MIN_DIM`.
     fn apply_two_mode_unitary(&mut self, u2: &[C64; 4], a: usize, b: usize) {
         let blocks = build_two_mode_blocks(u2, self.n_photons);
-        let m = self.n_modes;
-        let n = self.n_photons;
-
-        // Fast path when m == 2: one single matrix-vector product!
-        if m == 2 {
-            let block = &blocks[n];
-            let s1 = n + 1;
-            let mut out = vec![C64::new(0.0, 0.0); s1];
-            // In our colex basis on 2 modes: index p is (n_0 = n - p, n_1 = p).
-            // In `blocks[n]`, row/col k is (n_a = k, n_b = n - k).
-            for out_k in 0..s1 {
-                let dst_idx = if a == 0 { n - out_k } else { out_k };
-                let mut acc = C64::new(0.0, 0.0);
-                let row = out_k * s1;
-                for in_k in 0..s1 {
-                    let src_idx = if a == 0 { n - in_k } else { in_k };
-                    acc += block[row + in_k] * self.amps[src_idx];
-                }
-                out[dst_idx] = acc;
-            }
-            self.amps = out;
-            return;
-        }
-
-        // General m >= 3: iterate over all fixed occupations of the other m - 2
-        // modes (sum r = 0..=N -> s = N - r photons in (a, b)).
-        let other_modes: Vec<usize> = (0..m).filter(|&i| i != a && i != b).collect();
-        let mut pat = vec![0usize; m];
-        let mut buf_in = vec![C64::new(0.0, 0.0); n + 1];
-        let mut idxs = vec![0usize; n + 1];
-
-        #[allow(clippy::too_many_arguments)]
-        fn walk_other(
-            pos: usize,
-            other_modes: &[usize],
-            rem_budget: usize,
-            a: usize,
-            b: usize,
-            pat: &mut [usize],
-            dims: &DimTable,
-            blocks: &[Vec<C64>],
-            amps: &mut [C64],
-            buf_in: &mut [C64],
-            idxs: &mut [usize],
-        ) {
-            if pos == other_modes.len() {
-                let s = rem_budget;
-                if s == 0 {
-                    return;
-                }
-                let s1 = s + 1;
-                for k in 0..s1 {
-                    pat[a] = k;
-                    pat[b] = s - k;
-                    let idx = pattern_index(dims, pat);
-                    idxs[k] = idx;
-                    buf_in[k] = amps[idx];
-                }
-                let block = &blocks[s];
-                for out_k in 0..s1 {
-                    let row = out_k * s1;
-                    let mut acc = C64::new(0.0, 0.0);
-                    for in_k in 0..s1 {
-                        acc += block[row + in_k] * buf_in[in_k];
-                    }
-                    amps[idxs[out_k]] = acc;
-                }
-                return;
-            }
-            let mode = other_modes[pos];
-            for occ in 0..=rem_budget {
-                pat[mode] = occ;
-                walk_other(
-                    pos + 1,
-                    other_modes,
-                    rem_budget - occ,
-                    a,
-                    b,
-                    pat,
-                    dims,
-                    blocks,
-                    amps,
-                    buf_in,
-                    idxs,
-                );
-            }
-            pat[mode] = 0;
-        }
-
-        walk_other(
-            0,
-            &other_modes,
-            n,
+        apply_two_mode_blocks_incremental(
+            self.n_modes,
+            self.n_photons,
             a,
             b,
-            &mut pat,
             &self.dims,
             &blocks,
             &mut self.amps,
-            &mut buf_in,
-            &mut idxs,
+            true,
         );
     }
 
@@ -894,7 +825,6 @@ impl FixedNFockState {
         let new_n = n - outcome;
         let new_dims = DimTable::new(self.n_modes, new_n)?;
         let mut new_amps = vec![C64::new(0.0, 0.0); new_dims.dim(self.n_modes, new_n)];
-        let mut pat = vec![0usize; self.n_modes];
         project_and_reset_mode(
             self.n_modes,
             n,
@@ -903,7 +833,6 @@ impl FixedNFockState {
             inv_norm,
             &self.dims,
             &new_dims,
-            &mut pat,
             &self.amps,
             &mut new_amps,
         );
@@ -1418,6 +1347,222 @@ pub(crate) fn visit_mode_occ(
     }
 }
 
+/// Apply precomputed `(s + 1) × (s + 1)` two-mode blocks on `(a, b)` in the
+/// recursive colexicographic basis using incremental offset tracking (zero
+/// `pattern_index` calls), contiguous inner-slice tiling for modes `< min(a, b)`,
+/// and optional top-level rayon parallelism above `GATE_PAR_MIN_DIM`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_two_mode_blocks_incremental(
+    m: usize,
+    n: usize,
+    a: usize,
+    b: usize,
+    dims: &DimTable,
+    blocks: &[Vec<C64>],
+    amps: &mut [C64],
+    allow_par: bool,
+) {
+    const LOW_TILE: usize = 64;
+    if n == 0 || m < 2 {
+        return;
+    }
+    let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_mid(
+        above_mode: usize,
+        rem_mid: usize,
+        lo: usize,
+        swapped: bool,
+        dims: &DimTable,
+        blocks: &[Vec<C64>],
+        blk: &mut [C64],
+        offs: &[usize],
+        starts: &mut [usize],
+        buf_in: &mut Vec<C64>,
+    ) {
+        if rem_mid == 0 {
+            return;
+        }
+        let mid = above_mode - 1;
+        if mid > lo {
+            let mut next_offs = vec![0usize; rem_mid + 1];
+            for p in 0..=rem_mid {
+                let next_rem = rem_mid - p;
+                if next_rem == 0 {
+                    continue;
+                }
+                for k in 0..=next_rem {
+                    let r = rem_mid - k;
+                    next_offs[k] = offs[k] + (dims.dim(mid + 1, r) - dims.dim(mid + 1, r - p));
+                }
+                walk_mid(
+                    mid,
+                    next_rem,
+                    lo,
+                    swapped,
+                    dims,
+                    blocks,
+                    blk,
+                    &next_offs[..=next_rem],
+                    starts,
+                    buf_in,
+                );
+            }
+            return;
+        }
+
+        // `mid == lo`: `offs[k]` points to the `(lo + 1)`-mode subblock for `n_hi = k`
+        // with `rem_mid - k` remaining photons.
+        let s_start = if lo == 0 { rem_mid } else { 1 };
+        let zero = C64::new(0.0, 0.0);
+        for (s, block) in blocks.iter().enumerate().take(rem_mid + 1).skip(s_start) {
+            let n_below = rem_mid - s;
+            let low_len = dims.dim(lo, n_below);
+            let s1 = s + 1;
+
+            if lo == 0 {
+                for (k, &off_k) in offs.iter().enumerate().take(s1) {
+                    let idx = if swapped { k } else { s - k };
+                    starts[idx] = off_k;
+                }
+            } else {
+                let d_below = dims.dim(lo + 1, n_below);
+                for (k, &off_k) in offs.iter().enumerate().take(s1) {
+                    let rem_at_lo = rem_mid - k;
+                    let off_lo = dims.dim(lo + 1, rem_at_lo) - d_below;
+                    let idx = if swapped { k } else { s - k };
+                    starts[idx] = off_k + off_lo;
+                }
+            }
+
+            if low_len == 1 {
+                if buf_in.len() < s1 {
+                    buf_in.resize(s1, zero);
+                }
+                for k in 0..s1 {
+                    buf_in[k] = blk[starts[k]];
+                }
+                for out_k in 0..s1 {
+                    let row = &block[out_k * s1..(out_k + 1) * s1];
+                    let mut acc = zero;
+                    for (&m_val, &v) in row.iter().zip(&buf_in[..s1]) {
+                        acc += m_val * v;
+                    }
+                    blk[starts[out_k]] = acc;
+                }
+            } else {
+                let tile_cap = low_len.min(LOW_TILE);
+                let need = s1 * tile_cap;
+                if buf_in.len() < need {
+                    buf_in.resize(need, zero);
+                }
+                for i0 in (0..low_len).step_by(LOW_TILE) {
+                    let tile = (low_len - i0).min(LOW_TILE);
+                    for k in 0..s1 {
+                        let src_off = starts[k] + i0;
+                        buf_in[k * tile..(k + 1) * tile]
+                            .copy_from_slice(&blk[src_off..src_off + tile]);
+                    }
+                    for out_k in 0..s1 {
+                        let row = &block[out_k * s1..(out_k + 1) * s1];
+                        let dst_off = starts[out_k] + i0;
+                        let dst = &mut blk[dst_off..dst_off + tile];
+                        dst.fill(zero);
+                        for (in_k, &m_val) in row.iter().enumerate() {
+                            if m_val.re == 0.0 && m_val.im == 0.0 {
+                                continue;
+                            }
+                            let src = &buf_in[in_k * tile..(in_k + 1) * tile];
+                            for (y, &x) in dst.iter_mut().zip(src) {
+                                *y += m_val * x;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_above_hi(
+        cur_m: usize,
+        rem: usize,
+        lo: usize,
+        hi: usize,
+        swapped: bool,
+        dims: &DimTable,
+        blocks: &[Vec<C64>],
+        blk: &mut [C64],
+        allow_par: bool,
+    ) {
+        if rem == 0 {
+            return;
+        }
+        let cur_mode = cur_m - 1;
+        if cur_mode > hi {
+            if allow_par && blk.len() >= GATE_PAR_MIN_DIM {
+                let mut slices: Vec<(usize, &mut [C64])> = Vec::with_capacity(rem + 1);
+                let mut rest = blk;
+                for p in 0..=rem {
+                    let len = dims.dim(cur_m - 1, rem - p);
+                    let (head, tail) = rest.split_at_mut(len);
+                    if rem - p > 0 {
+                        slices.push((rem - p, head));
+                    }
+                    rest = tail;
+                }
+                slices.into_par_iter().for_each(|(sub_rem, sub_blk)| {
+                    walk_above_hi(cur_m - 1, sub_rem, lo, hi, swapped, dims, blocks, sub_blk, true);
+                });
+            } else {
+                let mut off = 0usize;
+                for p in 0..=rem {
+                    let len = dims.dim(cur_m - 1, rem - p);
+                    if rem - p > 0 {
+                        walk_above_hi(
+                            cur_m - 1,
+                            rem - p,
+                            lo,
+                            hi,
+                            swapped,
+                            dims,
+                            blocks,
+                            &mut blk[off..off + len],
+                            allow_par,
+                        );
+                    }
+                    off += len;
+                }
+            }
+            return;
+        }
+
+        // `cur_mode == hi`: initialize offsets for each `n_hi = k in 0..=rem`.
+        let total = dims.dim(hi + 1, rem);
+        let mut offs = vec![0usize; rem + 1];
+        for (k, slot) in offs.iter_mut().enumerate() {
+            *slot = total - dims.dim(hi + 1, rem - k);
+        }
+        let mut starts = vec![0usize; rem + 1];
+        let mut buf_in = Vec::with_capacity((rem + 1) * 4);
+        walk_mid(
+            hi,
+            rem,
+            lo,
+            swapped,
+            dims,
+            blocks,
+            blk,
+            &offs,
+            &mut starts,
+            &mut buf_in,
+        );
+    }
+
+    walk_above_hi(m, n, lo, hi, swapped, dims, blocks, amps, allow_par);
+}
+
 pub(crate) fn apply_diagonal_one_mode(
     m: usize,
     n: usize,
@@ -1431,17 +1576,48 @@ pub(crate) fn apply_diagonal_one_mode(
         return;
     }
     let cur_mode = m - 1;
+    let one = C64::new(1.0, 0.0);
     if cur_mode == target {
-        let mut off = 0usize;
-        for (p, &ph) in phases[..=n].iter().enumerate() {
-            let len = dims.dim(m - 1, n - p);
-            if ph != C64::new(1.0, 0.0) {
-                for z in &mut amps[off..off + len] {
+        if amps.len() >= GATE_PAR_MIN_DIM {
+            let mut slices: Vec<(C64, &mut [C64])> = Vec::with_capacity(n + 1);
+            let mut rest = amps;
+            for (p, &ph) in phases[..=n].iter().enumerate() {
+                let len = dims.dim(m - 1, n - p);
+                let (head, tail) = rest.split_at_mut(len);
+                if ph != one {
+                    slices.push((ph, head));
+                }
+                rest = tail;
+            }
+            slices.into_par_iter().for_each(|(ph, blk)| {
+                for z in blk.iter_mut() {
                     *z *= ph;
                 }
+            });
+        } else {
+            let mut off = 0usize;
+            for (p, &ph) in phases[..=n].iter().enumerate() {
+                let len = dims.dim(m - 1, n - p);
+                if ph != one {
+                    for z in &mut amps[off..off + len] {
+                        *z *= ph;
+                    }
+                }
+                off += len;
             }
-            off += len;
         }
+    } else if amps.len() >= GATE_PAR_MIN_DIM {
+        let mut slices: Vec<(usize, &mut [C64])> = Vec::with_capacity(n + 1);
+        let mut rest = amps;
+        for p in 0..=n {
+            let len = dims.dim(m - 1, n - p);
+            let (head, tail) = rest.split_at_mut(len);
+            slices.push((n - p, head));
+            rest = tail;
+        }
+        slices.into_par_iter().for_each(|(sub_n, blk)| {
+            apply_diagonal_one_mode(m - 1, sub_n, target, dims, phases, blk);
+        });
     } else {
         let mut off = 0usize;
         for p in 0..=n {
@@ -1470,31 +1646,87 @@ pub(crate) fn apply_cross_kerr_rec(
     dims: &DimTable,
     amps: &mut [C64],
 ) {
+    if kappa == 0.0 || (hi_occ == 0 && n < 2) {
+        return;
+    }
+    let stride = n + 1;
+    let max_hi = if hi_occ > 0 { hi_occ.max(n) } else { n };
+    let mut table = vec![C64::new(1.0, 0.0); (max_hi + 1) * stride];
+    for h in 1..=max_hi {
+        let row = h * stride;
+        let hk = kappa * (h as f64);
+        for l in 1..=n {
+            table[row + l] = C64::from_polar(1.0, hk * (l as f64));
+        }
+    }
+    apply_cross_kerr_table(m, n, lo, hi, hi_occ, stride, &table, dims, amps);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_kerr_table(
+    m: usize,
+    n: usize,
+    lo: usize,
+    hi: usize,
+    hi_occ: usize,
+    stride: usize,
+    table: &[C64],
+    dims: &DimTable,
+    amps: &mut [C64],
+) {
     if m == 1 {
         // Must be lo == 0.
         if hi_occ > 0 && n > 0 {
-            amps[0] *= C64::from_polar(1.0, kappa * ((hi_occ * n) as f64));
+            amps[0] *= table[hi_occ * stride + n];
         }
         return;
     }
     let cur_mode = m - 1;
+    if amps.len() >= GATE_PAR_MIN_DIM {
+        let mut slices: Vec<(usize, &mut [C64])> = Vec::with_capacity(n + 1);
+        let mut rest = amps;
+        for p in 0..=n {
+            let len = dims.dim(m - 1, n - p);
+            let (head, tail) = rest.split_at_mut(len);
+            slices.push((p, head));
+            rest = tail;
+        }
+        slices.into_par_iter().for_each(|(p, blk)| {
+            if cur_mode == hi {
+                if p > 0 && n - p > 0 {
+                    apply_cross_kerr_table(m - 1, n - p, lo, hi, p, stride, table, dims, blk);
+                }
+            } else if cur_mode == lo {
+                if p > 0 && hi_occ > 0 {
+                    let ph = table[hi_occ * stride + p];
+                    for z in blk.iter_mut() {
+                        *z *= ph;
+                    }
+                }
+            } else {
+                apply_cross_kerr_table(m - 1, n - p, lo, hi, hi_occ, stride, table, dims, blk);
+            }
+        });
+        return;
+    }
+
     let mut off = 0usize;
     for p in 0..=n {
         let len = dims.dim(m - 1, n - p);
         let blk = &mut amps[off..off + len];
         if cur_mode == hi {
-            if p > 0 {
-                apply_cross_kerr_rec(m - 1, n - p, lo, hi, p, kappa, dims, blk);
+            if p > 0 && n - p > 0 {
+                apply_cross_kerr_table(m - 1, n - p, lo, hi, p, stride, table, dims, blk);
             }
         } else if cur_mode == lo {
             if p > 0 && hi_occ > 0 {
-                let ph = C64::from_polar(1.0, kappa * ((hi_occ * p) as f64));
+                let ph = table[hi_occ * stride + p];
                 for z in blk.iter_mut() {
                     *z *= ph;
                 }
             }
         } else {
-            apply_cross_kerr_rec(m - 1, n - p, lo, hi, hi_occ, kappa, dims, blk);
+            apply_cross_kerr_table(m - 1, n - p, lo, hi, hi_occ, stride, table, dims, blk);
         }
         off += len;
     }
@@ -1509,80 +1741,79 @@ fn project_and_reset_mode(
     inv_norm: f64,
     old_dims: &DimTable,
     new_dims: &DimTable,
-    pat: &mut [usize],
     old_amps: &[C64],
     new_amps: &mut [C64],
 ) {
-    // Enumerate old basis states with pat[target] == outcome and write into
-    // new_amps with pat[target] = 0.
+    // Incremental dual-offset walk: at `cur == target`, all modes `0..target`
+    // have identical remaining photon counts in old and new states, reducing to
+    // a single contiguous scaled copy (zero `pattern_index` calls).
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         mode_count: usize,
-        rem: usize,
+        old_rem: usize,
+        new_rem: usize,
         target: usize,
         outcome: usize,
         inv_norm: f64,
         old_dims: &DimTable,
         new_dims: &DimTable,
-        pat: &mut [usize],
-        old_amps: &[C64],
-        new_amps: &mut [C64],
-        old_off: usize,
+        old_slice: &[C64],
+        new_slice: &mut [C64],
     ) {
         if mode_count == 1 {
             if target == 0 {
-                if rem != outcome {
-                    return;
+                if old_rem == outcome {
+                    new_slice[0] = old_slice[0] * inv_norm;
                 }
-                pat[0] = 0;
             } else {
-                pat[0] = rem;
+                new_slice[0] = old_slice[0] * inv_norm;
             }
-            let new_idx = pattern_index(new_dims, pat);
-            new_amps[new_idx] = old_amps[old_off] * inv_norm;
             return;
         }
         let cur = mode_count - 1;
-        let mut off = old_off;
-        for p in 0..=rem {
-            let len = old_dims.dim(mode_count - 1, rem - p);
-            if cur == target {
-                if p == outcome {
-                    pat[cur] = 0;
-                    walk(
-                        mode_count - 1,
-                        rem - p,
-                        target,
-                        outcome,
-                        inv_norm,
-                        old_dims,
-                        new_dims,
-                        pat,
-                        old_amps,
-                        new_amps,
-                        off,
-                    );
-                }
-            } else {
-                pat[cur] = p;
-                walk(
-                    mode_count - 1,
-                    rem - p,
-                    target,
-                    outcome,
-                    inv_norm,
-                    old_dims,
-                    new_dims,
-                    pat,
-                    old_amps,
-                    new_amps,
-                    off,
-                );
+        if cur == target {
+            debug_assert_eq!(old_rem - outcome, new_rem);
+            let old_off = old_dims.dim(mode_count, old_rem) - old_dims.dim(mode_count, new_rem);
+            let len = old_dims.dim(cur, new_rem);
+            let src = &old_slice[old_off..old_off + len];
+            let dst = &mut new_slice[..len];
+            for (y, &x) in dst.iter_mut().zip(src) {
+                *y = x * inv_norm;
             }
-            off += len;
+            return;
+        }
+        let mut old_off = 0usize;
+        let mut new_off = 0usize;
+        for p in 0..=new_rem {
+            let old_len = old_dims.dim(cur, old_rem - p);
+            let new_len = new_dims.dim(cur, new_rem - p);
+            walk(
+                cur,
+                old_rem - p,
+                new_rem - p,
+                target,
+                outcome,
+                inv_norm,
+                old_dims,
+                new_dims,
+                &old_slice[old_off..old_off + old_len],
+                &mut new_slice[new_off..new_off + new_len],
+            );
+            old_off += old_len;
+            new_off += new_len;
         }
     }
     walk(
-        m, n, target, outcome, inv_norm, old_dims, new_dims, pat, old_amps, new_amps, 0,
+        m,
+        n,
+        n - outcome,
+        target,
+        outcome,
+        inv_norm,
+        old_dims,
+        new_dims,
+        old_amps,
+        new_amps,
     );
 }
 
@@ -1726,5 +1957,74 @@ mod tests {
     fn basis_dim_and_dim_table_guard_against_overflow() {
         assert_eq!(FixedNFockState::basis_dim(200, 200), usize::MAX);
         assert!(FixedNFockState::from_fock(&vec![1; 100]).is_err());
+    }
+
+    #[test]
+    fn incremental_two_mode_parallel_and_measure_all_orderings() {
+        // 4 modes, 3 photons: verify every ordered pair (a, b) after Kerr (forces
+        // incremental two-mode path) and every measured mode against FockState.
+        let mut c = ModeCircuit::new(4);
+        c.set_input(0, ModeState::Fock(1)).unwrap();
+        c.set_input(1, ModeState::Fock(1)).unwrap();
+        c.set_input(2, ModeState::Fock(1)).unwrap();
+        c.kerr(0.4, 0)
+            .beam_splitter(0.5, 0.2, 0, 1)
+            .beam_splitter(0.4, -0.3, 2, 0)
+            .beam_splitter(0.6, 0.5, 1, 3)
+            .beam_splitter(0.35, -0.4, 3, 2)
+            .cross_kerr(0.7, 3, 1)
+            .cross_kerr(-0.3, 0, 2);
+
+        let st = FixedNFockState::from_circuit(&c).unwrap();
+        let fock = crate::cv::FockState::from_circuit(&c, 4).unwrap();
+        for pat in st.basis() {
+            close_c(
+                st.amplitude(&pat).unwrap(),
+                fock.amplitude(&pat).unwrap(),
+                1e-11,
+            );
+        }
+
+        // Verify project_and_reset_mode on every mode 0..4 preserves exact conditional state.
+        for mode in 0..4 {
+            let mut st_m = st.clone();
+            let mut rng = StdRng::seed_from_u64(500 + mode as u64);
+            let k = st_m.measure_photons(mode, &mut rng).unwrap();
+            let norm: f64 = st_m.amplitudes().iter().map(|z| z.norm_sqr()).sum();
+            assert!((norm - 1.0).abs() < 1e-11, "mode={mode} k={k} norm={norm}");
+            let prob_k: f64 = st
+                .basis()
+                .iter()
+                .filter(|p| p[mode] == k)
+                .map(|p| st.probability(p).unwrap())
+                .sum();
+            let inv = 1.0 / prob_k.sqrt();
+            for mut pat in st.basis() {
+                if pat[mode] == k {
+                    let want = st.amplitude(&pat).unwrap() * inv;
+                    pat[mode] = 0;
+                    let got = st_m.amplitude(&pat).unwrap();
+                    close_c(got, want, 1e-11);
+                }
+            }
+        }
+
+        // Parallel threshold test: C(9 + 8 - 1, 8) = 12870 >= GATE_PAR_MIN_DIM.
+        let mut st_big = FixedNFockState::from_fock(&[1, 1, 1, 1, 1, 1, 1, 1, 0]).unwrap();
+        assert!(st_big.dim() >= GATE_PAR_MIN_DIM);
+        st_big.beam_splitter(0.45, 0.25, 1, 4).unwrap();
+        st_big.rotation(0.6, 3).unwrap();
+        st_big.cross_kerr(0.35, 2, 6).unwrap();
+        // Exact inverse restores initial basis state!
+        st_big.cross_kerr(-0.35, 6, 2).unwrap();
+        st_big.rotation(-0.6, 3).unwrap();
+        st_big.beam_splitter(-0.45, 0.25, 1, 4).unwrap();
+        let norm: f64 = st_big.amplitudes().iter().map(|z| z.norm_sqr()).sum();
+        assert!((norm - 1.0).abs() < 1e-11);
+        close_c(
+            st_big.amplitude(&[1, 1, 1, 1, 1, 1, 1, 1, 0]).unwrap(),
+            C64::new(1.0, 0.0),
+            1e-11,
+        );
     }
 }

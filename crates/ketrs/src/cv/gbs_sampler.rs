@@ -60,19 +60,32 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
 
     // Order modes by increasing single-mode click probability so high-click
     // modes come last (keeps |S_k| small on early steps).
+    // Uses exact 2×2 closed-form vacuum probability for each mode directly
+    // from `cov` and `means` (no reduced-state allocation or Cholesky).
+    let dim = 2 * m;
+    let cov = state.cov();
+    let means = state.means();
     let mut order: Vec<usize> = (0..m).collect();
     let click_probs: Vec<f64> = (0..m)
         .map(|i| {
-            let p0 = state.reduced(&[i]).unwrap().vacuum_probability();
+            let a = 0.5 * (cov[i * dim + i] + 1.0);
+            let b = 0.5 * cov[i * dim + (m + i)];
+            let c = 0.5 * (cov[(m + i) * dim + (m + i)] + 1.0);
+            let det = a * c - b * b;
+            let p0 = if det > 0.0 && det.is_finite() {
+                let mx = means[i];
+                let mp = means[m + i];
+                let quad = (c * mx * mx - 2.0 * b * mx * mp + a * mp * mp) / det;
+                (-0.25 * quad).exp() / det.sqrt()
+            } else {
+                0.0
+            };
             1.0 - p0
         })
         .collect();
     order.sort_by(|&a, &b| click_probs[a].total_cmp(&click_probs[b]));
 
     // Build interleaved M = (V + I) / 2 and μ in `order` once across all shots.
-    let dim = 2 * m;
-    let cov = state.cov();
-    let means = state.means();
     let mut idx = Vec::with_capacity(dim);
     for &mode in &order {
         idx.push(mode);
@@ -91,25 +104,60 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
         }
     }
 
-    let draw_one = |local_rng: &mut StdRng| -> Vec<bool> {
-        // Maintain incremental Cholesky factor of all non-clicking modes so far.
-        let mut l = vec![0.0; dim * dim];
-        let mut w = vec![0.0; dim];
-        let mut zeros: Vec<usize> = Vec::with_capacity(m);
-        let mut clicks: Vec<usize> = Vec::with_capacity(m);
+    struct ThresholdShotScratch {
+        l: Vec<f64>,
+        inv_diag: Vec<f64>,
+        w: Vec<f64>,
+        zeros: Vec<usize>,
+        clicks: Vec<usize>,
+        res_sorted: Vec<bool>,
+    }
+    impl ThresholdShotScratch {
+        fn new(m: usize, dim: usize) -> Self {
+            ThresholdShotScratch {
+                l: vec![0.0; dim * dim],
+                inv_diag: vec![0.0; dim],
+                w: vec![0.0; dim],
+                zeros: Vec::with_capacity(m),
+                clicks: Vec::with_capacity(m),
+                res_sorted: vec![false; m],
+            }
+        }
+    }
+
+    let draw_one = |local_rng: &mut StdRng, sc: &mut ThresholdShotScratch| -> Vec<bool> {
+        sc.zeros.clear();
+        sc.clicks.clear();
         let mut inv_det_z = 1.0f64;
         let mut quad_z = 0.0f64;
         let mut p_prev = 1.0f64;
-        let mut res_sorted = vec![false; m];
 
-        for (k, slot) in res_sorted.iter_mut().enumerate() {
+        for (k, slot) in sc.res_sorted.iter_mut().enumerate() {
             // Tentatively extend the non-clicking Cholesky factor with mode `k`.
             let (id_try, q_try) = extend_cholesky_real_displaced(
-                &m_mat, &mu_inter, dim, &mut l, &mut w, &zeros, k, inv_det_z, quad_z,
+                &m_mat,
+                &mu_inter,
+                dim,
+                &mut sc.l,
+                &mut sc.inv_diag,
+                &mut sc.w,
+                &sc.zeros,
+                k,
+                inv_det_z,
+                quad_z,
             );
-            zeros.push(k);
+            sc.zeros.push(k);
             let p0 = threshold_from_partial_cholesky(
-                &m_mat, &mu_inter, dim, &mut l, &mut w, &mut zeros, &clicks, id_try, q_try,
+                &m_mat,
+                &mu_inter,
+                dim,
+                &mut sc.l,
+                &mut sc.inv_diag,
+                &mut sc.w,
+                &mut sc.zeros,
+                &sc.clicks,
+                id_try,
+                q_try,
             )
             .clamp(0.0, p_prev);
 
@@ -122,8 +170,8 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
                 *slot = false;
             } else {
                 // Mode k clicked: revert `zeros` and add k to `clicks`.
-                zeros.pop();
-                clicks.push(k);
+                sc.zeros.pop();
+                sc.clicks.push(k);
                 p_prev = (p_prev - p0).max(1e-300);
                 *slot = true;
             }
@@ -131,7 +179,7 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
 
         let mut out = vec![false; m];
         for (pos, &orig_mode) in order.iter().enumerate() {
-            out[orig_mode] = res_sorted[pos];
+            out[orig_mode] = sc.res_sorted[pos];
         }
         out
     };
@@ -140,16 +188,20 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
         let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
         Ok(seeds
             .into_par_iter()
-            .map(|seed| {
-                let mut local_rng = StdRng::seed_from_u64(seed);
-                draw_one(&mut local_rng)
-            })
+            .map_init(
+                || ThresholdShotScratch::new(m, dim),
+                |sc, seed| {
+                    let mut local_rng = StdRng::seed_from_u64(seed);
+                    draw_one(&mut local_rng, sc)
+                },
+            )
             .collect())
     } else {
+        let mut sc = ThresholdShotScratch::new(m, dim);
         let mut out = Vec::with_capacity(shots);
         for _ in 0..shots {
             let mut local_rng = StdRng::seed_from_u64(rng.random());
-            out.push(draw_one(&mut local_rng));
+            out.push(draw_one(&mut local_rng, &mut sc));
         }
         Ok(out)
     }
@@ -252,198 +304,228 @@ pub fn sample_gbs_pnr<R: Rng + ?Sized>(
     // shots can spread their large Glynn grid across idle worker cores.
     let inner_parallel = true;
 
-    let draw_one = |local_rng: &mut StdRng| -> Result<Vec<usize>, Error> {
-        // Step 0: draw pure displacement μ_shot = μ + L_W z_w (if mixed),
-        // stored in interleaved mode order `(x_0, p_0, …, x_{m-1}, p_{m-1})`.
-        let mut mu_k = base_mu_inter.clone();
-        if let Some(lw) = &w_chol {
-            let mut z_w = vec![0.0; dim];
-            for zi in &mut z_w {
+    struct PnrShotScratch {
+        mu_k: Vec<f64>,
+        z_w: Vec<f64>,
+        z_het: Vec<f64>,
+        sampled: Vec<usize>,
+        probs: Vec<f64>,
+        active: Vec<usize>,
+        bfs_queue: Vec<usize>,
+        visited: Vec<u32>,
+        visit_stamp: u32,
+        b_sub: Vec<C64>,
+        g_sub: Vec<C64>,
+        fixed_rep: Vec<usize>,
+    }
+    impl PnrShotScratch {
+        fn new(m: usize, dim: usize, cutoff: usize, has_w: bool) -> Self {
+            PnrShotScratch {
+                mu_k: vec![0.0; dim],
+                z_w: if has_w { vec![0.0; dim] } else { Vec::new() },
+                z_het: vec![0.0; dim],
+                sampled: vec![0usize; m],
+                probs: Vec::with_capacity(cutoff + 1),
+                active: Vec::with_capacity(m),
+                bfs_queue: Vec::with_capacity(m),
+                visited: vec![0u32; m],
+                visit_stamp: 0,
+                b_sub: Vec::with_capacity(m * m),
+                g_sub: Vec::with_capacity(m),
+                fixed_rep: Vec::with_capacity(m),
+            }
+        }
+    }
+
+    let draw_one =
+        |local_rng: &mut StdRng, sc: &mut PnrShotScratch| -> Result<Vec<usize>, Error> {
+            // Step 0: draw pure displacement μ_shot = μ + L_W z_w (if mixed),
+            // stored in interleaved mode order `(x_0, p_0, …, x_{m-1}, p_{m-1})`.
+            sc.mu_k.copy_from_slice(&base_mu_inter);
+            if let Some(lw) = &w_chol {
+                for zi in &mut sc.z_w {
+                    *zi = StandardNormal.sample(local_rng);
+                }
+                for mode in 0..m {
+                    let mut add_x = 0.0;
+                    let row_x = mode * dim;
+                    for (c, &zc) in sc.z_w[..=mode].iter().enumerate() {
+                        add_x += lw[row_x + c] * zc;
+                    }
+                    sc.mu_k[2 * mode] += add_x;
+
+                    let p_row_idx = m + mode;
+                    let mut add_p = 0.0;
+                    let row_p = p_row_idx * dim;
+                    for (c, &zc) in sc.z_w[..=p_row_idx].iter().enumerate() {
+                        add_p += lw[row_p + c] * zc;
+                    }
+                    sc.mu_k[2 * mode + 1] += add_p;
+                }
+            }
+
+            // Step 1: draw standard normal heterodyne innovations z[2..2m] for modes
+            // 1..m, and form initial μ^{(0)} = μ_shot + U_{:, 2..2m} z[2..2m].
+            for zi in &mut sc.z_het[2..] {
                 *zi = StandardNormal.sample(local_rng);
             }
-            for mode in 0..m {
-                let mut add_x = 0.0;
-                let row_x = mode * dim;
-                for (c, &zc) in z_w[..=mode].iter().enumerate() {
-                    add_x += lw[row_x + c] * zc;
-                }
-                mu_k[2 * mode] += add_x;
-
-                let p_row_idx = m + mode;
-                let mut add_p = 0.0;
-                let row_p = p_row_idx * dim;
-                for (c, &zc) in z_w[..=p_row_idx].iter().enumerate() {
-                    add_p += lw[row_p + c] * zc;
-                }
-                mu_k[2 * mode + 1] += add_p;
-            }
-        }
-
-        // Step 1: draw standard normal heterodyne innovations z[2..2m] for modes
-        // 1..m, and form initial μ^{(0)} = μ_shot + U_{:, 2..2m} z[2..2m].
-        let mut z_het = vec![0.0; dim];
-        for zi in &mut z_het[2..] {
-            *zi = StandardNormal.sample(local_rng);
-        }
-        for (c, &zc) in z_het.iter().enumerate().skip(2) {
-            let col_off = c * dim;
-            let r_start = pre.u_col_first_row[c];
-            for (r, slot) in mu_k[r_start..=c].iter_mut().enumerate() {
-                *slot += pre.u_cols[col_off + r_start + r] * zc;
-            }
-        }
-
-        // Step 2: sample n_0, ..., n_{m-1} sequentially.
-        let mut sampled = vec![0usize; m];
-        let mut n_prev = 0usize;
-        let mut probs = Vec::with_capacity(cutoff + 1);
-        let mut active = Vec::with_capacity(m);
-        let mut bfs_queue = Vec::with_capacity(m);
-        let mut visited = vec![0u32; m];
-        let mut visit_stamp = 0u32;
-        let mut b_sub = Vec::with_capacity(m * m);
-        let mut g_sub = Vec::with_capacity(m);
-        let mut fixed_rep = Vec::with_capacity(m);
-
-        for k in 0..m {
-            // Moving from k-1 to k drops mode k from the conditioned suffix C:
-            // subtract columns 2k and 2k+1 of U from mu_k in O(band).
-            if k > 0 {
-                for c in [2 * k, 2 * k + 1] {
-                    let zc = z_het[c];
-                    let col_off = c * dim;
-                    let r_start = pre.u_col_first_row[c];
-                    for (r, slot) in mu_k[r_start..=c].iter_mut().enumerate() {
-                        *slot -= pre.u_cols[col_off + r_start + r] * zc;
-                    }
+            for (c, &zc) in sc.z_het.iter().enumerate().skip(2) {
+                let col_off = c * dim;
+                let r_start = pre.u_col_first_row[c];
+                for (r, slot) in sc.mu_k[r_start..=c].iter_mut().enumerate() {
+                    *slot += pre.u_cols[col_off + r_start + r] * zc;
                 }
             }
-            let a_dim = 2 * (k + 1);
 
-            // Collect the connected component of mode `k` inside the active
-            // set `{j < k : sampled[j] > 0} ∪ {k}` under `B`. Any disconnected
-            // active component factors out of the loop hafnian identically and
-            // cancels on normalisation.
-            active.clear();
-            if n_prev == 0 {
-                active.push(k);
-            } else {
-                visit_stamp = visit_stamp.wrapping_add(1);
-                if visit_stamp == 0 {
-                    visited.fill(0);
-                    visit_stamp = 1;
-                }
-                bfs_queue.clear();
-                visited[k] = visit_stamp;
-                bfs_queue.push(k);
-                let mut head = 0usize;
-                while head < bfs_queue.len() {
-                    let u = bfs_queue[head];
-                    head += 1;
-                    active.push(u);
-                    for &v in &pre.b_adj[u] {
-                        if v < k && sampled[v] > 0 && visited[v] != visit_stamp {
-                            visited[v] = visit_stamp;
-                            bfs_queue.push(v);
+            // Step 2: sample n_0, ..., n_{m-1} sequentially.
+            sc.sampled.fill(0);
+            let mut n_prev = 0usize;
+
+            for k in 0..m {
+                // Moving from k-1 to k drops mode k from the conditioned suffix C:
+                // subtract columns 2k and 2k+1 of U from mu_k in O(band).
+                if k > 0 {
+                    for c in [2 * k, 2 * k + 1] {
+                        let zc = sc.z_het[c];
+                        let col_off = c * dim;
+                        let r_start = pre.u_col_first_row[c];
+                        for (r, slot) in sc.mu_k[r_start..=c].iter_mut().enumerate() {
+                            *slot -= pre.u_cols[col_off + r_start + r] * zc;
                         }
                     }
                 }
-                if active.len() > 1 {
-                    active.sort_unstable();
-                }
-            }
+                let a_dim = 2 * (k + 1);
 
-            probs.clear();
-            let mut sum_w = 0.0f64;
-
-            if active.len() == 1 {
-                // Fast path: 1-mode Hermite recurrence in O(cutoff).
-                let gamma_k = compute_gamma1_entry(&pre, dim, &mu_k, a_dim, k);
-                let hs = hermite_1mode_normalized(pre.b_mat[k * m + k], gamma_k, cutoff);
-                for h in hs {
-                    let w = h.norm_sqr();
-                    probs.push(w);
-                    sum_w += w;
-                }
-            } else {
-                // Batched active-mode normalized loop hafnian over `active`
-                // (sorted ascending, so variable mode `k` is last).
-                let ka = active.len();
-                debug_assert_eq!(active[ka - 1], k);
-                b_sub.clear();
-                g_sub.clear();
-                fixed_rep.clear();
-                for &mr in &active[..ka - 1] {
-                    fixed_rep.push(sampled[mr]);
-                }
-                for &mr in &active {
-                    g_sub.push(compute_gamma1_entry(&pre, dim, &mu_k, a_dim, mr));
-                    let row = mr * m;
-                    for &mc in &active {
-                        b_sub.push(pre.b_mat[row + mc]);
+                // Collect the connected component of mode `k` inside the active
+                // set `{j < k : sampled[j] > 0} ∪ {k}` under `B`. Any disconnected
+                // active component factors out of the loop hafnian identically and
+                // cancels on normalisation.
+                sc.active.clear();
+                if n_prev == 0 {
+                    sc.active.push(k);
+                } else {
+                    sc.visit_stamp = sc.visit_stamp.wrapping_add(1);
+                    if sc.visit_stamp == 0 {
+                        sc.visited.fill(0);
+                        sc.visit_stamp = 1;
+                    }
+                    let stamp = sc.visit_stamp;
+                    sc.bfs_queue.clear();
+                    sc.visited[k] = stamp;
+                    sc.bfs_queue.push(k);
+                    let mut head = 0usize;
+                    while head < sc.bfs_queue.len() {
+                        let u = sc.bfs_queue[head];
+                        head += 1;
+                        sc.active.push(u);
+                        for &v in &pre.b_adj[u] {
+                            if v < k && sc.sampled[v] > 0 && sc.visited[v] != stamp {
+                                sc.visited[v] = stamp;
+                                sc.bfs_queue.push(v);
+                            }
+                        }
+                    }
+                    if sc.active.len() > 1 {
+                        sc.active.sort_unstable();
                     }
                 }
-                debug_assert_eq!(b_sub.len(), ka * ka);
-                let hs = loop_hafnian_batch_normalized_unchecked(
-                    &b_sub,
-                    &g_sub,
-                    &fixed_rep,
-                    cutoff,
-                    inner_parallel,
-                );
-                for h in hs {
-                    let w = h.norm_sqr();
-                    probs.push(w);
-                    sum_w += w;
+
+                sc.probs.clear();
+                let mut sum_w = 0.0f64;
+
+                if sc.active.len() == 1 {
+                    // Fast path: 1-mode Hermite recurrence in O(cutoff).
+                    let gamma_k = compute_gamma1_entry(&pre, dim, &sc.mu_k, a_dim, k);
+                    let hs = hermite_1mode_normalized(pre.b_mat[k * m + k], gamma_k, cutoff);
+                    for h in hs {
+                        let w = h.norm_sqr();
+                        sc.probs.push(w);
+                        sum_w += w;
+                    }
+                } else {
+                    // Batched active-mode normalized loop hafnian over `active`
+                    // (sorted ascending, so variable mode `k` is last).
+                    let ka = sc.active.len();
+                    debug_assert_eq!(sc.active[ka - 1], k);
+                    sc.b_sub.clear();
+                    sc.g_sub.clear();
+                    sc.fixed_rep.clear();
+                    for &mr in &sc.active[..ka - 1] {
+                        sc.fixed_rep.push(sc.sampled[mr]);
+                    }
+                    for &mr in &sc.active {
+                        sc.g_sub.push(compute_gamma1_entry(&pre, dim, &sc.mu_k, a_dim, mr));
+                        let row = mr * m;
+                        for &mc in &sc.active {
+                            sc.b_sub.push(pre.b_mat[row + mc]);
+                        }
+                    }
+                    debug_assert_eq!(sc.b_sub.len(), ka * ka);
+                    let hs = loop_hafnian_batch_normalized_unchecked(
+                        &sc.b_sub,
+                        &sc.g_sub,
+                        &sc.fixed_rep,
+                        cutoff,
+                        inner_parallel,
+                    );
+                    for h in hs {
+                        let w = h.norm_sqr();
+                        sc.probs.push(w);
+                        sum_w += w;
+                    }
                 }
-            }
 
-            if !sum_w.is_finite() || sum_w <= 0.0 {
-                return Err(Error::NotConverged(format!(
-                    "GBS PNR conditional distribution at mode {k} has invalid total weight {sum_w}"
-                )));
-            }
-
-            let u = local_rng.random::<f64>() * sum_w;
-            let mut cum = 0.0;
-            let last_nonzero = probs.iter().rposition(|&w| w > 0.0).unwrap_or(0);
-            let mut chosen = last_nonzero;
-            for (nk, &w) in probs.iter().enumerate() {
-                cum += w;
-                if u < cum {
-                    chosen = nk;
-                    break;
+                if !sum_w.is_finite() || sum_w <= 0.0 {
+                    return Err(Error::NotConverged(format!(
+                        "GBS PNR conditional distribution at mode {k} has invalid total weight {sum_w}"
+                    )));
                 }
-            }
-            sampled[k] = chosen;
-            n_prev += chosen;
-        }
 
-        if preserve_banded_order {
-            Ok(sampled)
-        } else {
-            let mut out = vec![0usize; m];
-            for (pos, &orig_mode) in order.iter().enumerate() {
-                out[orig_mode] = sampled[pos];
+                let u = local_rng.random::<f64>() * sum_w;
+                let mut cum = 0.0;
+                let last_nonzero = sc.probs.iter().rposition(|&w| w > 0.0).unwrap_or(0);
+                let mut chosen = last_nonzero;
+                for (nk, &w) in sc.probs.iter().enumerate() {
+                    cum += w;
+                    if u < cum {
+                        chosen = nk;
+                        break;
+                    }
+                }
+                sc.sampled[k] = chosen;
+                n_prev += chosen;
             }
-            Ok(out)
-        }
-    };
 
+            if preserve_banded_order {
+                Ok(sc.sampled.clone())
+            } else {
+                let mut out = vec![0usize; m];
+                for (pos, &orig_mode) in order.iter().enumerate() {
+                    out[orig_mode] = sc.sampled[pos];
+                }
+                Ok(out)
+            }
+        };
+
+    let has_w = w_chol.is_some();
     if shots >= GBS_PAR_MIN_SHOTS {
         let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
         seeds
             .into_par_iter()
-            .map(|seed| {
-                let mut local_rng = StdRng::seed_from_u64(seed);
-                draw_one(&mut local_rng)
-            })
+            .map_init(
+                || PnrShotScratch::new(m, dim, cutoff, has_w),
+                |sc, seed| {
+                    let mut local_rng = StdRng::seed_from_u64(seed);
+                    draw_one(&mut local_rng, sc)
+                },
+            )
             .collect()
     } else {
+        let mut sc = PnrShotScratch::new(m, dim, cutoff, has_w);
         let mut out = Vec::with_capacity(shots);
         for _ in 0..shots {
             let mut local_rng = StdRng::seed_from_u64(rng.random());
-            out.push(draw_one(&mut local_rng)?);
+            out.push(draw_one(&mut local_rng, &mut sc)?);
         }
         Ok(out)
     }

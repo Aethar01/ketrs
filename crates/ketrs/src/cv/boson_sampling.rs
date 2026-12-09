@@ -127,9 +127,28 @@ impl BosonSampler {
             ));
         }
 
-        // Fast faer GEMM: G = U† U.
-        let u_mat = Mat::from_fn(m, m, |r, c| matrix[r * m + c]);
-        let g = u_mat.adjoint() * &u_mat;
+        // Compute Gram matrix G = U† U (faer GEMM for m >= 16, direct loop for small m).
+        let mut g_flat = vec![C64::new(0.0, 0.0); m * m];
+        if m >= 16 {
+            let u_mat = Mat::from_fn(m, m, |r, c| matrix[r * m + c]);
+            let g = u_mat.adjoint() * &u_mat;
+            for i in 0..m {
+                for j in 0..m {
+                    g_flat[i * m + j] = g[(i, j)];
+                }
+            }
+        } else {
+            for r in 0..m {
+                let row = &matrix[r * m..(r + 1) * m];
+                for i in 0..m {
+                    let ui = row[i].conj();
+                    let g_row = &mut g_flat[i * m..(i + 1) * m];
+                    for (dst, &uj) in g_row.iter_mut().zip(row) {
+                        *dst += ui * uj;
+                    }
+                }
+            }
+        }
 
         let mut max_unitary_err = 0.0f64;
         for i in 0..m {
@@ -139,7 +158,7 @@ impl BosonSampler {
                 } else {
                     C64::new(0.0, 0.0)
                 };
-                let err = (g[(i, j)] - want).norm();
+                let err = (g_flat[i * m + j] - want).norm();
                 if !err.is_finite() {
                     return Err(Error::InvalidArgument(
                         "boson_sample matrix Gram product is not finite".into(),
@@ -157,9 +176,9 @@ impl BosonSampler {
             // Check contraction U†U ≼ I via Hermitian eigendecomposition of G.
             let g_herm = Mat::from_fn(m, m, |r, c| {
                 if r == c {
-                    C64::new(g[(r, r)].re, 0.0)
+                    C64::new(g_flat[r * m + r].re, 0.0)
                 } else {
-                    0.5 * (g[(r, c)] + g[(c, r)].conj())
+                    0.5 * (g_flat[r * m + c] + g_flat[c * m + r].conj())
                 }
             });
             let eig = g_herm.self_adjoint_eigen(Side::Lower).map_err(|_| {
@@ -347,8 +366,10 @@ impl BosonSampler {
         };
         let has_nonuniform_loss = self.w_rows > m;
 
-        let draw_one = |local_rng: &mut StdRng, par_single: bool| -> Result<Vec<usize>, Error> {
-            let mut perm_modes = in_modes.clone();
+        let draw_one = |local_rng: &mut StdRng,
+                        sc: &mut BosonShotScratch,
+                        par_single: bool|
+         -> Result<Vec<usize>, Error> {
             let max_tries = if k_min > 0 && has_nonuniform_loss {
                 if options.distinguishable || total_n <= 10 {
                     20_000
@@ -375,17 +396,16 @@ impl BosonSampler {
                 if k_surv < total_n {
                     for i in 0..k_surv {
                         let j = local_rng.random_range(i..total_n);
-                        perm_modes.swap(i, j);
+                        sc.perm_modes.swap(i, j);
                     }
                 } else {
-                    perm_modes.shuffle(local_rng);
+                    sc.perm_modes.shuffle(local_rng);
                 }
-                let active_in = &perm_modes[..k_surv];
 
                 let (occ, detected) = if options.distinguishable {
-                    self.sample_distinguishable_once(active_in, local_rng)
+                    self.sample_distinguishable_once(&sc.perm_modes[..k_surv], local_rng)
                 } else {
-                    self.sample_indistinguishable_once(active_in, local_rng, par_single)?
+                    self.sample_indistinguishable_once(k_surv, local_rng, sc, par_single)?
                 };
 
                 if detected >= k_min {
@@ -404,16 +424,20 @@ impl BosonSampler {
             let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
             seeds
                 .into_par_iter()
-                .map(|seed| {
-                    let mut local_rng = StdRng::seed_from_u64(seed);
-                    draw_one(&mut local_rng, false)
-                })
+                .map_init(
+                    || BosonShotScratch::new(&in_modes, self.w_rows),
+                    |sc, seed| {
+                        let mut local_rng = StdRng::seed_from_u64(seed);
+                        draw_one(&mut local_rng, sc, false)
+                    },
+                )
                 .collect()
         } else {
+            let mut sc = BosonShotScratch::new(&in_modes, self.w_rows);
             let mut out = Vec::with_capacity(shots);
             for _ in 0..shots {
                 let mut local_rng = StdRng::seed_from_u64(rng.random());
-                out.push(draw_one(&mut local_rng, true)?);
+                out.push(draw_one(&mut local_rng, &mut sc, true)?);
             }
             Ok(out)
         }
@@ -471,24 +495,22 @@ impl BosonSampler {
 
     /// Exact Clifford & Clifford (2020 Algorithm B) indistinguishable draw on
     /// the `(m + r) × m` isometry `self.w_mat` for permuted surviving input
-    /// modes `active_in`.
+    /// modes `sc.perm_modes[..n]`.
     fn sample_indistinguishable_once(
         &self,
-        active_in: &[usize],
+        n: usize,
         rng: &mut StdRng,
+        sc: &mut BosonShotScratch,
         par_single: bool,
     ) -> Result<(Vec<usize>, usize), Error> {
         let m = self.n_modes;
-        let rows = self.w_rows;
-        let n = active_in.len();
 
-        let mut sampled_rows = Vec::with_capacity(n);
-        let mut weights = vec![0.0f64; rows];
+        sc.sampled_rows.clear();
 
         // Step k = 1: p_i = |W[i, active_in[0]]|².
-        let c_first = active_in[0];
+        let c_first = sc.perm_modes[0];
         let mut total_w = 0.0;
-        for (i, w_slot) in weights.iter_mut().enumerate() {
+        for (i, w_slot) in sc.weights.iter_mut().enumerate() {
             let w = self.w_mat[i * m + c_first].norm_sqr();
             *w_slot = w;
             total_w += w;
@@ -498,41 +520,38 @@ impl BosonSampler {
                 "boson sampling step 1 produced invalid total weight {total_w}"
             )));
         }
-        let r0 = pick_discrete(&weights, total_w, rng);
-        sampled_rows.push(r0);
+        let r0 = pick_discrete(&sc.weights, total_w, rng);
+        sc.sampled_rows.push(r0);
 
         // Track unique output rows & multiplicities incrementally across steps.
-        let mut unique_rows: Vec<usize> = Vec::with_capacity(n);
-        let mut row_mults: Vec<usize> = Vec::with_capacity(n);
-        unique_rows.push(r0);
-        row_mults.push(1);
+        sc.unique_rows.clear();
+        sc.row_mults.clear();
+        sc.unique_rows.push(r0);
+        sc.row_mults.push(1);
 
         // Track unique input columns & multiplicities incrementally across steps.
-        let mut unique_cols: Vec<usize> = Vec::with_capacity(n);
-        let mut col_mults: Vec<usize> = Vec::with_capacity(n);
-        unique_cols.push(c_first);
-        col_mults.push(1);
-
-        let mut cofactors_unique = vec![C64::new(0.0, 0.0); n];
-        let mut cofactors_l1 = vec![0.0f64; n];
+        sc.unique_cols.clear();
+        sc.col_mults.clear();
+        sc.unique_cols.push(c_first);
+        sc.col_mults.push(1);
 
         // Steps k = 2..=n.
         for k in 2..=n {
-            let next_in_mode = active_in[k - 1];
-            if let Some(pos) = unique_cols.iter().position(|&c| c == next_in_mode) {
-                col_mults[pos] += 1;
+            let next_in_mode = sc.perm_modes[k - 1];
+            if let Some(pos) = sc.unique_cols.iter().position(|&c| c == next_in_mode) {
+                sc.col_mults[pos] += 1;
             } else {
-                unique_cols.push(next_in_mode);
-                col_mults.push(1);
+                sc.unique_cols.push(next_in_mode);
+                sc.col_mults.push(1);
             }
 
-            let p = unique_cols.len();
+            let p = sc.unique_cols.len();
             if p == 1 {
                 // All k input columns are identical -> rank-1 matrix!
                 // Output distribution for step k is simply |W[i, col0]|².
-                let c0 = unique_cols[0];
+                let c0 = sc.unique_cols[0];
                 let mut sum_w = 0.0;
-                for (i, w_slot) in weights.iter_mut().enumerate() {
+                for (i, w_slot) in sc.weights.iter_mut().enumerate() {
                     let w = self.w_mat[i * m + c0].norm_sqr();
                     *w_slot = w;
                     sum_w += w;
@@ -542,56 +561,56 @@ impl BosonSampler {
                         "boson sampling step {k} produced invalid total weight {sum_w}"
                     )));
                 }
-                let rk = pick_discrete(&weights, sum_w, rng);
-                sampled_rows.push(rk);
-                if let Some(pos) = unique_rows.iter().position(|&r| r == rk) {
-                    row_mults[pos] += 1;
+                let rk = pick_discrete(&sc.weights, sum_w, rng);
+                sc.sampled_rows.push(rk);
+                if let Some(pos) = sc.unique_rows.iter().position(|&r| r == rk) {
+                    sc.row_mults[pos] += 1;
                 } else {
-                    unique_rows.push(rk);
-                    row_mults.push(1);
+                    sc.unique_rows.push(rk);
+                    sc.row_mults.push(1);
                 }
                 continue;
             }
 
             // Build compressed `q × p` matrix `u_sub` where `q = unique_rows.len()`
             // and `p = unique_cols.len()`.
-            let q = unique_rows.len();
-            let mut u_sub = Vec::with_capacity(q * p);
-            for &rm in &unique_rows {
+            sc.u_sub.clear();
+            for &rm in &sc.unique_rows {
                 let row_off = rm * m;
-                for &cm in &unique_cols {
-                    u_sub.push(self.w_mat[row_off + cm]);
+                for &cm in &sc.unique_cols {
+                    sc.u_sub.push(self.w_mat[row_off + cm]);
                 }
             }
 
             // Compute unique Laplace cofactors `cofactors_unique[0..p]` and their
             // Glynn L1 magnitudes using whichever side has smaller mixed-radix cost.
             simultaneous_laplace_permanents_compressed(
-                &u_sub,
-                &row_mults,
-                &col_mults,
+                &sc.u_sub,
+                &sc.row_mults,
+                &sc.col_mults,
                 k,
-                &mut cofactors_unique[..p],
-                &mut cofactors_l1[..p],
+                &mut sc.cofactors_unique[..p],
+                &mut sc.cofactors_l1[..p],
+                &mut sc.laplace,
                 par_single,
             )?;
 
             // p_i ∝ |Σ_{u=0}^{p-1} m_u * W[i, unique_cols[u]] * cofactors_unique[u]|².
             let mut max_l1 = 0.0f64;
-            for (u, &mult) in col_mults.iter().enumerate() {
+            for (u, &mult) in sc.col_mults.iter().enumerate() {
                 let mf = mult as f64;
-                cofactors_unique[u] *= mf;
-                let l1_scaled = cofactors_l1[u] * mf;
+                sc.cofactors_unique[u] *= mf;
+                let l1_scaled = sc.cofactors_l1[u] * mf;
                 if !l1_scaled.is_finite() || l1_scaled > max_l1 {
                     max_l1 = l1_scaled;
                 }
             }
             let mut sum_w = 0.0;
-            for (i, w_slot) in weights.iter_mut().enumerate() {
+            for (i, w_slot) in sc.weights.iter_mut().enumerate() {
                 let row_off = i * m;
                 let mut amp = C64::new(0.0, 0.0);
-                for (u, &cm) in unique_cols.iter().enumerate() {
-                    amp += self.w_mat[row_off + cm] * cofactors_unique[u];
+                for (u, &cm) in sc.unique_cols.iter().enumerate() {
+                    amp += self.w_mat[row_off + cm] * sc.cofactors_unique[u];
                 }
                 let w = amp.norm_sqr();
                 *w_slot = w;
@@ -608,19 +627,19 @@ impl BosonSampler {
                      WindowSampler for high per-mode photon multiplicities"
                 )));
             }
-            let rk = pick_discrete(&weights, sum_w, rng);
-            sampled_rows.push(rk);
-            if let Some(pos) = unique_rows.iter().position(|&r| r == rk) {
-                row_mults[pos] += 1;
+            let rk = pick_discrete(&sc.weights, sum_w, rng);
+            sc.sampled_rows.push(rk);
+            if let Some(pos) = sc.unique_rows.iter().position(|&r| r == rk) {
+                sc.row_mults[pos] += 1;
             } else {
-                unique_rows.push(rk);
-                row_mults.push(1);
+                sc.unique_rows.push(rk);
+                sc.row_mults.push(1);
             }
         }
 
         let mut occ = vec![0usize; m];
         let mut detected = 0usize;
-        for row in sampled_rows {
+        for &row in &sc.sampled_rows {
             if row < m {
                 occ[row] += 1;
                 detected += 1;
@@ -665,64 +684,151 @@ pub fn boson_sample<R: Rng + ?Sized>(
     sampler.sample(input, shots, rng)
 }
 
+/// Reusable scratch buffers for Laplace permanent passes inside a shot.
+#[derive(Default)]
+struct LaplaceScratch {
+    two_buf: Vec<C64>,
+    s: Vec<C64>,
+    prefix: Vec<C64>,
+    pow_full: Vec<C64>,
+    pow_m1: Vec<C64>,
+    t_mat: Vec<C64>,
+    t_row_mults: Vec<usize>,
+    non_unit: Vec<usize>,
+}
+
+/// Per-thread reusable scratch buffers hoisted across shots in [`BosonSampler`].
+struct BosonShotScratch {
+    perm_modes: Vec<usize>,
+    sampled_rows: Vec<usize>,
+    weights: Vec<f64>,
+    unique_rows: Vec<usize>,
+    row_mults: Vec<usize>,
+    unique_cols: Vec<usize>,
+    col_mults: Vec<usize>,
+    cofactors_unique: Vec<C64>,
+    cofactors_l1: Vec<f64>,
+    u_sub: Vec<C64>,
+    laplace: LaplaceScratch,
+}
+
+impl BosonShotScratch {
+    fn new(in_modes: &[usize], w_rows: usize) -> Self {
+        let n = in_modes.len();
+        BosonShotScratch {
+            perm_modes: in_modes.to_vec(),
+            sampled_rows: Vec::with_capacity(n),
+            weights: vec![0.0f64; w_rows],
+            unique_rows: Vec::with_capacity(n),
+            row_mults: Vec::with_capacity(n),
+            unique_cols: Vec::with_capacity(n),
+            col_mults: Vec::with_capacity(n),
+            cofactors_unique: vec![C64::new(0.0, 0.0); n],
+            cofactors_l1: vec![0.0f64; n],
+            u_sub: Vec::with_capacity(n * n),
+            laplace: LaplaceScratch::default(),
+        }
+    }
+}
+
 fn glynn_permanent(a: &[C64], n: usize) -> C64 {
     // Glynn's formula: perm(A) = 2^{-(n-1)} Σ_{δ_0=+1, δ_1..δ_{n-1} ∈ {±1}} (∏ δ_r) ∏_c (Σ_r δ_r A_{r, c}).
     let n_bits = n - 1;
     let total: usize = 1usize << n_bits;
 
-    let two_a: Vec<C64> = a.iter().map(|&z| z * 2.0).collect();
+    let two_a_re: Vec<f64> = a.iter().map(|z| z.re * 2.0).collect();
+    let two_a_im: Vec<f64> = a.iter().map(|z| z.im * 2.0).collect();
 
     let eval_range = |start: usize, end: usize| -> C64 {
-        let mut s = vec![C64::new(0.0, 0.0); n];
+        let mut s_re_stack = [0.0f64; 64];
+        let mut s_im_stack = [0.0f64; 64];
+        let mut s_re_vec;
+        let mut s_im_vec;
+        let (s_re, s_im): (&mut [f64], &mut [f64]) = if n <= 64 {
+            (&mut s_re_stack[..n], &mut s_im_stack[..n])
+        } else {
+            s_re_vec = vec![0.0f64; n];
+            s_im_vec = vec![0.0f64; n];
+            (&mut s_re_vec[..], &mut s_im_vec[..])
+        };
+
         let mut gray = start ^ (start >> 1);
         let mut sign = if (gray.count_ones() as usize).is_multiple_of(2) {
             1.0f64
         } else {
             -1.0f64
         };
-        s.copy_from_slice(&a[0..n]);
+        for j in 0..n {
+            s_re[j] = a[j].re;
+            s_im[j] = a[j].im;
+        }
         for r in 1..n {
             let bit = (gray >> (r - 1)) & 1;
             let row = &a[r * n..(r + 1) * n];
             if bit == 0 {
-                for (sj, &val) in s.iter_mut().zip(row) {
-                    *sj += val;
+                for j in 0..n {
+                    s_re[j] += row[j].re;
+                    s_im[j] += row[j].im;
                 }
             } else {
-                for (sj, &val) in s.iter_mut().zip(row) {
-                    *sj -= val;
+                for j in 0..n {
+                    s_re[j] -= row[j].re;
+                    s_im[j] -= row[j].im;
                 }
             }
         }
 
-        let mut acc = C64::new(0.0, 0.0);
-        for step in start..end {
-            let mut prod = C64::new(sign, 0.0);
-            for &sj in &s {
-                prod *= sj;
-            }
-            acc += prod;
-
-            let next = step + 1;
-            if next < end {
-                let next_gray = next ^ (next >> 1);
-                let diff = gray ^ next_gray;
-                let bit_idx = diff.trailing_zeros() as usize;
-                let row = &two_a[(bit_idx + 1) * n..(bit_idx + 2) * n];
-                if (next_gray >> bit_idx) & 1 == 1 {
-                    for (sj, &v2) in s.iter_mut().zip(row) {
-                        *sj -= v2;
-                    }
-                } else {
-                    for (sj, &v2) in s.iter_mut().zip(row) {
-                        *sj += v2;
-                    }
-                }
-                gray = next_gray;
-                sign = -sign;
-            }
+        // Initial step `start`.
+        let mut pr = sign;
+        let mut pi = 0.0f64;
+        for j in 0..n {
+            let sr = s_re[j];
+            let si = s_im[j];
+            let nr = pr * sr - pi * si;
+            let ni = pr * si + pi * sr;
+            pr = nr;
+            pi = ni;
         }
-        acc
+        let mut acc_re = pr;
+        let mut acc_im = pi;
+
+        // Remaining steps: fuse Gray-code `s ±= two_a` update with `prod *= s[j]`.
+        for next in (start + 1)..end {
+            let bit_idx = next.trailing_zeros() as usize;
+            gray ^= 1usize << bit_idx;
+            sign = -sign;
+            let base = (bit_idx + 1) * n;
+            let row_re = &two_a_re[base..base + n];
+            let row_im = &two_a_im[base..base + n];
+            let mut pr = sign;
+            let mut pi = 0.0f64;
+            if (gray >> bit_idx) & 1 == 1 {
+                for j in 0..n {
+                    let sr = s_re[j] - row_re[j];
+                    let si = s_im[j] - row_im[j];
+                    s_re[j] = sr;
+                    s_im[j] = si;
+                    let nr = pr * sr - pi * si;
+                    let ni = pr * si + pi * sr;
+                    pr = nr;
+                    pi = ni;
+                }
+            } else {
+                for j in 0..n {
+                    let sr = s_re[j] + row_re[j];
+                    let si = s_im[j] + row_im[j];
+                    s_re[j] = sr;
+                    s_im[j] = si;
+                    let nr = pr * sr - pi * si;
+                    let ni = pr * si + pi * sr;
+                    pr = nr;
+                    pi = ni;
+                }
+            }
+            acc_re += pr;
+            acc_im += pi;
+        }
+        C64::new(acc_re, acc_im)
     };
 
     let sum = if n >= PERM_PAR_MIN_N {
@@ -962,6 +1068,7 @@ fn glynn_permanent_compressed(
 ///
 /// Automatically compares the mixed-radix Gray-code cost along rows vs along
 /// transposed columns and executes the cheaper direction.
+#[allow(clippy::too_many_arguments)]
 fn simultaneous_laplace_permanents_compressed(
     u_sub: &[C64],
     row_mults: &[usize],
@@ -969,6 +1076,7 @@ fn simultaneous_laplace_permanents_compressed(
     k: usize,
     out: &mut [C64],
     out_l1: &mut [f64],
+    scratch: &mut LaplaceScratch,
     par_single: bool,
 ) -> Result<(), Error> {
     let q = row_mults.len();
@@ -1007,22 +1115,25 @@ fn simultaneous_laplace_permanents_compressed(
     // If column-side multiplicity compression is strictly cheaper, evaluate the
     // `p` unique cofactors via transposed compressed Glynn permanents!
     if col_work < row_work {
-        let mut t_mat = Vec::with_capacity(p * q);
-        let mut t_row_mults = Vec::with_capacity(p);
         for u in 0..p {
-            t_mat.clear();
-            t_row_mults.clear();
+            scratch.t_mat.clear();
+            scratch.t_row_mults.clear();
             for (v, &mv) in col_mults.iter().enumerate() {
                 let eff = if v == u { mv - 1 } else { mv };
                 if eff > 0 {
-                    t_row_mults.push(eff);
+                    scratch.t_row_mults.push(eff);
                     for i in 0..q {
-                        t_mat.push(u_sub[i * p + v]);
+                        scratch.t_mat.push(u_sub[i * p + v]);
                     }
                 }
             }
-            let (val, l1) =
-                glynn_permanent_compressed(&t_mat, &t_row_mults, row_mults, k - 1, par_single)?;
+            let (val, l1) = glynn_permanent_compressed(
+                &scratch.t_mat,
+                &scratch.t_row_mults,
+                row_mults,
+                k - 1,
+                par_single,
+            )?;
             out[u] = val;
             out_l1[u] = l1;
         }
@@ -1032,7 +1143,7 @@ fn simultaneous_laplace_permanents_compressed(
     // Fast path when all row multiplicities are 1 and all column multiplicities
     // are 1 (classic collision-free binary Gray code with bit ops).
     if q == k - 1 && p == k {
-        return simultaneous_laplace_permanents_binary(u_sub, k, out, out_l1, par_single);
+        return simultaneous_laplace_permanents_binary(u_sub, k, out, out_l1, scratch, par_single);
     }
 
     if row_half > MAX_GLYNN_GRID_STEPS || row_half > (usize::MAX as u128) {
@@ -1044,97 +1155,100 @@ fn simultaneous_laplace_permanents_compressed(
     // Row-compressed simultaneous mixed-radix Gray-code Laplace pass!
     let half = (row_half as usize).max(1);
     let binoms = build_binom_tables(row_mults);
-    let non_unit: Vec<usize> = row_mults
-        .iter()
-        .enumerate()
-        .filter(|&(_, &r)| r > 1)
-        .map(|(i, _)| i)
-        .collect();
-    let two_u: Vec<C64> = u_sub.iter().map(|&z| z * 2.0).collect();
-
-    let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
-        let (mut a, mut d, mut dir) = decode_mixed_gray(start, row_mults);
-        let mut s = vec![C64::new(0.0, 0.0); p];
-        let mut pow_full = vec![C64::new(0.0, 0.0); p];
-        let mut pow_m1 = vec![C64::new(0.0, 0.0); p];
-        let mut prefix = vec![C64::new(0.0, 0.0); p];
-        let mut local_out = vec![C64::new(0.0, 0.0); p];
-        let mut local_l1 = vec![0.0f64; p];
-
-        let mut parity = 0usize;
-        for i in 0..q {
-            parity ^= d[i] & 1;
-            let coeff = (row_mults[i] as f64) - 2.0 * (d[i] as f64);
-            if coeff != 0.0 {
-                let row = &u_sub[i * p..(i + 1) * p];
-                for (su, &v) in s.iter_mut().zip(row) {
-                    *su += v * coeff;
-                }
-            }
+    scratch.non_unit.clear();
+    for (i, &r) in row_mults.iter().enumerate() {
+        if r > 1 {
+            scratch.non_unit.push(i);
         }
-        let mut sign = if parity == 0 { 1.0f64 } else { -1.0f64 };
-        let mut binom_prod = 1.0f64;
-        for &i in &non_unit {
-            binom_prod *= binoms[i][d[i]];
-        }
-
-        for step in start..end {
-            for u in 0..p {
-                let mu = col_mults[u];
-                let pm1 = cpow_usize(s[u], mu - 1);
-                pow_m1[u] = pm1;
-                pow_full[u] = pm1 * s[u];
-            }
-            let mut pref = C64::new(sign * binom_prod, 0.0);
-            for u in 0..p {
-                prefix[u] = pref;
-                pref *= pow_full[u];
-            }
-            let mut suf = C64::new(1.0, 0.0);
-            for u in (0..p).rev() {
-                let term = prefix[u] * pow_m1[u] * suf;
-                local_out[u] += term;
-                local_l1[u] += term.norm();
-                suf *= pow_full[u];
-            }
-
-            if step + 1 < end {
-                let mut idx = 0usize;
-                while a[idx] == row_mults[idx] {
-                    a[idx] = 0;
-                    dir[idx] = -dir[idx];
-                    idx += 1;
-                }
-                a[idx] += 1;
-                let delta = dir[idx];
-                d[idx] = (d[idx] as isize + delta) as usize;
-                let row2 = &two_u[idx * p..(idx + 1) * p];
-                if delta > 0 {
-                    for (su, &v2) in s.iter_mut().zip(row2) {
-                        *su -= v2;
-                    }
-                } else {
-                    for (su, &v2) in s.iter_mut().zip(row2) {
-                        *su += v2;
-                    }
-                }
-                sign = -sign;
-                if row_mults[idx] > 1 {
-                    binom_prod = 1.0;
-                    for &i in &non_unit {
-                        binom_prod *= binoms[i][d[i]];
-                    }
-                }
-            }
-        }
-        (local_out, local_l1)
-    };
-
+    }
+    scratch.two_buf.clear();
+    scratch.two_buf.extend(u_sub.iter().map(|&z| z * 2.0));
     let scale = 0.5f64.powi((k - 2) as i32);
-    let (summed, l1_summed) = if par_single && half >= GRID_PAR_MIN_STEPS {
+
+    if par_single && half >= GRID_PAR_MIN_STEPS {
+        let non_unit = &scratch.non_unit;
+        let two_u = &scratch.two_buf;
+        let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
+            let (mut a, mut d, mut dir) = decode_mixed_gray(start, row_mults);
+            let mut s = vec![C64::new(0.0, 0.0); p];
+            let mut pow_full = vec![C64::new(0.0, 0.0); p];
+            let mut pow_m1 = vec![C64::new(0.0, 0.0); p];
+            let mut prefix = vec![C64::new(0.0, 0.0); p];
+            let mut local_out = vec![C64::new(0.0, 0.0); p];
+            let mut local_l1 = vec![0.0f64; p];
+
+            let mut parity = 0usize;
+            for i in 0..q {
+                parity ^= d[i] & 1;
+                let coeff = (row_mults[i] as f64) - 2.0 * (d[i] as f64);
+                if coeff != 0.0 {
+                    let row = &u_sub[i * p..(i + 1) * p];
+                    for (su, &v) in s.iter_mut().zip(row) {
+                        *su += v * coeff;
+                    }
+                }
+            }
+            let mut sign = if parity == 0 { 1.0f64 } else { -1.0f64 };
+            let mut binom_prod = 1.0f64;
+            for &i in non_unit {
+                binom_prod *= binoms[i][d[i]];
+            }
+
+            for step in start..end {
+                for u in 0..p {
+                    let mu = col_mults[u];
+                    let pm1 = cpow_usize(s[u], mu - 1);
+                    pow_m1[u] = pm1;
+                    pow_full[u] = pm1 * s[u];
+                }
+                let mut pref = C64::new(sign * binom_prod, 0.0);
+                for u in 0..p {
+                    prefix[u] = pref;
+                    pref *= pow_full[u];
+                }
+                let mut suf = C64::new(1.0, 0.0);
+                for u in (0..p).rev() {
+                    let term = prefix[u] * pow_m1[u] * suf;
+                    local_out[u] += term;
+                    local_l1[u] += term.norm();
+                    suf *= pow_full[u];
+                }
+
+                if step + 1 < end {
+                    let mut idx = 0usize;
+                    while a[idx] == row_mults[idx] {
+                        a[idx] = 0;
+                        dir[idx] = -dir[idx];
+                        idx += 1;
+                    }
+                    a[idx] += 1;
+                    let delta = dir[idx];
+                    d[idx] = (d[idx] as isize + delta) as usize;
+                    let row2 = &two_u[idx * p..(idx + 1) * p];
+                    if delta > 0 {
+                        for (su, &v2) in s.iter_mut().zip(row2) {
+                            *su -= v2;
+                        }
+                    } else {
+                        for (su, &v2) in s.iter_mut().zip(row2) {
+                            *su += v2;
+                        }
+                    }
+                    sign = -sign;
+                    if row_mults[idx] > 1 {
+                        binom_prod = 1.0;
+                        for &i in non_unit {
+                            binom_prod *= binoms[i][d[i]];
+                        }
+                    }
+                }
+            }
+            (local_out, local_l1)
+        };
+
         let n_chunks = (rayon::current_num_threads() * 4).max(8).min(half);
         let chunk_sz = half.div_ceil(n_chunks);
-        (0..n_chunks)
+        let (summed, l1_summed) = (0..n_chunks)
             .into_par_iter()
             .map(|c| {
                 let start = c * chunk_sz;
@@ -1156,16 +1270,99 @@ fn simultaneous_laplace_permanents_compressed(
                     }
                     (a, la)
                 },
-            )
-    } else {
-        eval_range(0, half)
-    };
-
-    for (dst, val) in out.iter_mut().zip(summed) {
-        *dst = val * scale;
+            );
+        for (dst, val) in out.iter_mut().zip(summed) {
+            *dst = val * scale;
+        }
+        for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
+            *dst = val * scale;
+        }
+        return Ok(());
     }
-    for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
-        *dst = val * scale;
+
+    // Sequential path: reuse scratch buffers directly into `out` / `out_l1`.
+    let zero = C64::new(0.0, 0.0);
+    scratch.s.resize(p, zero);
+    scratch.s[..p].fill(zero);
+    scratch.pow_full.resize(p, zero);
+    scratch.pow_m1.resize(p, zero);
+    scratch.prefix.resize(p, zero);
+    out.fill(zero);
+    out_l1.fill(0.0);
+
+    let (mut a, mut d, mut dir) = decode_mixed_gray(0, row_mults);
+    let mut parity = 0usize;
+    for i in 0..q {
+        parity ^= d[i] & 1;
+        let coeff = (row_mults[i] as f64) - 2.0 * (d[i] as f64);
+        if coeff != 0.0 {
+            let row = &u_sub[i * p..(i + 1) * p];
+            for (su, &v) in scratch.s[..p].iter_mut().zip(row) {
+                *su += v * coeff;
+            }
+        }
+    }
+    let mut sign = if parity == 0 { 1.0f64 } else { -1.0f64 };
+    let mut binom_prod = 1.0f64;
+    for &i in &scratch.non_unit {
+        binom_prod *= binoms[i][d[i]];
+    }
+
+    for step in 0..half {
+        for u in 0..p {
+            let mu = col_mults[u];
+            let pm1 = cpow_usize(scratch.s[u], mu - 1);
+            scratch.pow_m1[u] = pm1;
+            scratch.pow_full[u] = pm1 * scratch.s[u];
+        }
+        let mut pref = C64::new(sign * binom_prod, 0.0);
+        for u in 0..p {
+            scratch.prefix[u] = pref;
+            pref *= scratch.pow_full[u];
+        }
+        let mut suf = C64::new(1.0, 0.0);
+        for u in (0..p).rev() {
+            let term = scratch.prefix[u] * scratch.pow_m1[u] * suf;
+            out[u] += term;
+            out_l1[u] += term.norm();
+            suf *= scratch.pow_full[u];
+        }
+
+        if step + 1 < half {
+            let mut idx = 0usize;
+            while a[idx] == row_mults[idx] {
+                a[idx] = 0;
+                dir[idx] = -dir[idx];
+                idx += 1;
+            }
+            a[idx] += 1;
+            let delta = dir[idx];
+            d[idx] = (d[idx] as isize + delta) as usize;
+            let row2 = &scratch.two_buf[idx * p..(idx + 1) * p];
+            if delta > 0 {
+                for (su, &v2) in scratch.s[..p].iter_mut().zip(row2) {
+                    *su -= v2;
+                }
+            } else {
+                for (su, &v2) in scratch.s[..p].iter_mut().zip(row2) {
+                    *su += v2;
+                }
+            }
+            sign = -sign;
+            if row_mults[idx] > 1 {
+                binom_prod = 1.0;
+                for &i in &scratch.non_unit {
+                    binom_prod *= binoms[i][d[i]];
+                }
+            }
+        }
+    }
+
+    for dst in out.iter_mut() {
+        *dst *= scale;
+    }
+    for dst in out_l1.iter_mut() {
+        *dst *= scale;
     }
     Ok(())
 }
@@ -1177,6 +1374,7 @@ fn simultaneous_laplace_permanents_binary(
     k: usize,
     out: &mut [C64],
     out_l1: &mut [f64],
+    scratch: &mut LaplaceScratch,
     par_single: bool,
 ) -> Result<(), Error> {
     let n_rows = k - 1;
@@ -1187,36 +1385,40 @@ fn simultaneous_laplace_permanents_binary(
         )));
     }
     let total: usize = 1usize << n_bits;
-    let two_b: Vec<C64> = b.iter().map(|&z| z * 2.0).collect();
+    scratch.two_buf.clear();
+    scratch.two_buf.extend(b.iter().map(|&z| z * 2.0));
+    let scale = 0.5f64.powi(n_bits as i32);
 
-    let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
-        let mut s = vec![C64::new(0.0, 0.0); k];
-        let mut prefix = vec![C64::new(0.0, 0.0); k];
-        let mut local_out = vec![C64::new(0.0, 0.0); k];
-        let mut local_l1 = vec![0.0f64; k];
+    if par_single && k >= PERM_PAR_MIN_N {
+        let two_b = &scratch.two_buf;
+        let eval_range = |start: usize, end: usize| -> (Vec<C64>, Vec<f64>) {
+            let mut s = vec![C64::new(0.0, 0.0); k];
+            let mut prefix = vec![C64::new(0.0, 0.0); k];
+            let mut local_out = vec![C64::new(0.0, 0.0); k];
+            let mut local_l1 = vec![0.0f64; k];
 
-        let mut gray = start ^ (start >> 1);
-        let mut sign = if (gray.count_ones() as usize).is_multiple_of(2) {
-            1.0f64
-        } else {
-            -1.0f64
-        };
-        s.copy_from_slice(&b[0..k]);
-        for r in 1..n_rows {
-            let bit = (gray >> (r - 1)) & 1;
-            let row = &b[r * k..(r + 1) * k];
-            if bit == 0 {
-                for (sj, &v) in s.iter_mut().zip(row) {
-                    *sj += v;
-                }
+            let mut gray = start ^ (start >> 1);
+            let mut sign = if (gray.count_ones() as usize).is_multiple_of(2) {
+                1.0f64
             } else {
-                for (sj, &v) in s.iter_mut().zip(row) {
-                    *sj -= v;
+                -1.0f64
+            };
+            s.copy_from_slice(&b[0..k]);
+            for r in 1..n_rows {
+                let bit = (gray >> (r - 1)) & 1;
+                let row = &b[r * k..(r + 1) * k];
+                if bit == 0 {
+                    for (sj, &v) in s.iter_mut().zip(row) {
+                        *sj += v;
+                    }
+                } else {
+                    for (sj, &v) in s.iter_mut().zip(row) {
+                        *sj -= v;
+                    }
                 }
             }
-        }
 
-        for step in start..end {
+            // Initial step `start`.
             let mut p = C64::new(sign, 0.0);
             for j in 0..k {
                 prefix[j] = p;
@@ -1230,33 +1432,42 @@ fn simultaneous_laplace_permanents_binary(
                 suf *= s[j];
             }
 
-            let next = step + 1;
-            if next < end {
-                let next_gray = next ^ (next >> 1);
-                let diff = gray ^ next_gray;
-                let bit_idx = diff.trailing_zeros() as usize;
+            // Remaining steps: fuse `s ±= two_b` with `prefix` pass.
+            for next in (start + 1)..end {
+                let bit_idx = next.trailing_zeros() as usize;
+                gray ^= 1usize << bit_idx;
+                sign = -sign;
                 let row = &two_b[(bit_idx + 1) * k..(bit_idx + 2) * k];
-                if (next_gray >> bit_idx) & 1 == 1 {
-                    for (sj, &v2) in s.iter_mut().zip(row) {
-                        *sj -= v2;
+                let mut p = C64::new(sign, 0.0);
+                if (gray >> bit_idx) & 1 == 1 {
+                    for j in 0..k {
+                        let sj = s[j] - row[j];
+                        s[j] = sj;
+                        prefix[j] = p;
+                        p *= sj;
                     }
                 } else {
-                    for (sj, &v2) in s.iter_mut().zip(row) {
-                        *sj += v2;
+                    for j in 0..k {
+                        let sj = s[j] + row[j];
+                        s[j] = sj;
+                        prefix[j] = p;
+                        p *= sj;
                     }
                 }
-                gray = next_gray;
-                sign = -sign;
+                let mut suf = C64::new(1.0, 0.0);
+                for j in (0..k).rev() {
+                    let term = prefix[j] * suf;
+                    local_out[j] += term;
+                    local_l1[j] += term.norm();
+                    suf *= s[j];
+                }
             }
-        }
-        (local_out, local_l1)
-    };
+            (local_out, local_l1)
+        };
 
-    let scale = 0.5f64.powi(n_bits as i32);
-    let (summed, l1_summed) = if par_single && k >= PERM_PAR_MIN_N {
         let n_chunks = (rayon::current_num_threads() * 4).max(8).min(total);
         let chunk_sz = total.div_ceil(n_chunks);
-        (0..n_chunks)
+        let (summed, l1_summed) = (0..n_chunks)
             .into_par_iter()
             .map(|c| {
                 let start = c * chunk_sz;
@@ -1278,16 +1489,86 @@ fn simultaneous_laplace_permanents_binary(
                     }
                     (a, la)
                 },
-            )
-    } else {
-        eval_range(0, total)
-    };
-
-    for (dst, val) in out.iter_mut().zip(summed) {
-        *dst = val * scale;
+            );
+        for (dst, val) in out.iter_mut().zip(summed) {
+            *dst = val * scale;
+        }
+        for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
+            *dst = val * scale;
+        }
+        return Ok(());
     }
-    for (dst, val) in out_l1.iter_mut().zip(l1_summed) {
-        *dst = val * scale;
+
+    // Sequential path: reuse scratch buffers with zero per-step allocations.
+    let zero = C64::new(0.0, 0.0);
+    scratch.s.resize(k, zero);
+    scratch.prefix.resize(k, zero);
+    let s = &mut scratch.s[..k];
+    let prefix = &mut scratch.prefix[..k];
+    let two_b = &scratch.two_buf;
+    out.fill(zero);
+    out_l1.fill(0.0);
+
+    let mut gray = 0usize;
+    let mut sign = 1.0f64;
+    s.copy_from_slice(&b[0..k]);
+    for r in 1..n_rows {
+        let row = &b[r * k..(r + 1) * k];
+        for (sj, &v) in s.iter_mut().zip(row) {
+            *sj += v;
+        }
+    }
+
+    // Step 0.
+    let mut p = C64::new(sign, 0.0);
+    for j in 0..k {
+        prefix[j] = p;
+        p *= s[j];
+    }
+    let mut suf = C64::new(1.0, 0.0);
+    for j in (0..k).rev() {
+        let term = prefix[j] * suf;
+        out[j] += term;
+        out_l1[j] += term.norm();
+        suf *= s[j];
+    }
+
+    // Remaining steps: fuse `s ±= two_b` with `prefix` pass.
+    for next in 1..total {
+        let bit_idx = next.trailing_zeros() as usize;
+        gray ^= 1usize << bit_idx;
+        sign = -sign;
+        let row = &two_b[(bit_idx + 1) * k..(bit_idx + 2) * k];
+        let mut p = C64::new(sign, 0.0);
+        if (gray >> bit_idx) & 1 == 1 {
+            for j in 0..k {
+                let sj = s[j] - row[j];
+                s[j] = sj;
+                prefix[j] = p;
+                p *= sj;
+            }
+        } else {
+            for j in 0..k {
+                let sj = s[j] + row[j];
+                s[j] = sj;
+                prefix[j] = p;
+                p *= sj;
+            }
+        }
+        let mut suf = C64::new(1.0, 0.0);
+        for j in (0..k).rev() {
+            let term = prefix[j] * suf;
+            out[j] += term;
+            out_l1[j] += term.norm();
+            suf *= s[j];
+        }
+    }
+
+    for dst in out.iter_mut() {
+        *dst *= scale;
+    }
+    for dst in out_l1.iter_mut() {
+        *dst *= scale;
     }
     Ok(())
 }
@@ -1446,6 +1727,7 @@ mod tests {
                 .collect();
             let mut got = vec![C64::new(0.0, 0.0); p];
             let mut got_l1 = vec![0.0f64; p];
+            let mut laplace_sc = LaplaceScratch::default();
             simultaneous_laplace_permanents_compressed(
                 &u_sub,
                 row_m,
@@ -1453,6 +1735,7 @@ mod tests {
                 k,
                 &mut got,
                 &mut got_l1,
+                &mut laplace_sc,
                 false,
             )
             .unwrap();
@@ -1730,6 +2013,7 @@ mod tests {
         let u_huge = vec![C64::new(0.1, 0.0); 64 * 64];
         let mut out = vec![C64::new(0.0, 0.0); 64];
         let mut out_l1 = vec![0.0; 64];
+        let mut laplace_sc = LaplaceScratch::default();
         assert!(
             simultaneous_laplace_permanents_compressed(
                 &u_huge,
@@ -1738,6 +2022,7 @@ mod tests {
                 65,
                 &mut out,
                 &mut out_l1,
+                &mut laplace_sc,
                 false,
             )
             .is_err()
