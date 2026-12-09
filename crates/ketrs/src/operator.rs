@@ -965,9 +965,9 @@ mod tests {
                 let p1 = encoding.decode((q_idx >> 1) & 3);
                 let p2 = encoding.decode((q_idx >> 3) & 7);
                 if p0 < dims[0] && p1 < dims[1] && p2 < dims[2] {
-                    let be = (p0 * dims[1] + p1) * dims[2] + p2;
+                    let le = p0 + dims[0] * (p1 + dims[1] * p2);
                     assert!(
-                        (sv_q.amplitudes()[q_idx] - amps_native[be]).norm() < 1e-10,
+                        (sv_q.amplitudes()[q_idx] - amps_native[le]).norm() < 1e-10,
                         "{encoding:?} amplitude mismatch at ({p0},{p1},{p2})"
                     );
                 } else {
@@ -996,9 +996,9 @@ mod tests {
                     let q_idx = Encoding::Gray.encode(p0)
                         | (Encoding::Gray.encode(p1) << 1)
                         | (Encoding::Gray.encode(p2) << 3);
-                    let be = (p0 * dims[1] + p1) * dims[2] + p2;
+                    let le = p0 + dims[0] * (p1 + dims[1] * p2);
                     max_diff =
-                        max_diff.max((sv_trotter.amplitudes()[q_idx] - amps_native[be]).norm());
+                        max_diff.max((sv_trotter.amplitudes()[q_idx] - amps_native[le]).norm());
                 }
             }
         }

@@ -609,6 +609,7 @@ fn conjugate(op: &Operation, shift: usize) -> Operation {
         }
         Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
         | Operation::Evolve { .. } => {
             unreachable!("rejected by check_qubit_only")
         }

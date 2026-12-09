@@ -124,6 +124,7 @@ pub fn reference_run(circ: &Circuit) -> Vec<C64> {
             Operation::PauliRotation { .. }
             | Operation::QuditUnitary1 { .. }
             | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
             | Operation::Evolve { .. } => unreachable!(),
         }
     }

@@ -37,7 +37,7 @@ pub mod sparse;
 pub mod statevector;
 mod trajectory;
 
-pub use circuit::{Circuit, Operation};
+pub use circuit::{Circuit, Operation, QuditRotationKind};
 pub use classical::{BinaryOp, Condition, Expr, Instruction};
 pub use density::{Channel, DensityMatrix, NoiseModel};
 pub use error::Error;

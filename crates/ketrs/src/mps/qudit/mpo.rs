@@ -718,9 +718,10 @@ impl QuditMpo {
             .collect()
     }
 
-    /// Expand the MPO into a full dense `D × D` matrix (site 0 most significant,
-    /// matching Kronecker order `O_0 ⊗ O_1 ⊗ … ⊗ O_{n-1}`). Intended for small
-    /// chains and exact-diagonalisation tests.
+    /// Expand the MPO into a full dense `D × D` matrix in **little-endian**
+    /// mixed-radix order (`index = p_0 + d_0 * (p_1 + …)`, matching
+    /// `Statevector`, `QuditStatevector`, `QuditMps::to_statevector`, and
+    /// Qiskit). Intended for small chains and exact-diagonalisation tests.
     pub fn to_dense_matrix(&self) -> Result<(usize, Vec<C64>), Error> {
         let mut total_dim = 1usize;
         for s in &self.sites {
@@ -733,7 +734,47 @@ impl QuditMpo {
                 )));
             }
         }
-        // Maintain per right-bond `b` a `(cur_dim × cur_dim)` matrix.
+        // Contract right-to-left so site 0 is least significant (`O_{n-1} ⊗ … ⊗ O_0`).
+        let mut cur_dim = 1usize;
+        let mut blocks: Vec<Vec<C64>> = vec![vec![ONE]];
+        for site in self.sites.iter().rev() {
+            let d = site.phys;
+            let next_dim = cur_dim * d;
+            let mut next_blocks = vec![vec![ZERO; next_dim * next_dim]; site.left];
+            for e in &site.entries {
+                let src = &blocks[e.right];
+                let dst = &mut next_blocks[e.left];
+                for r0 in 0..cur_dim {
+                    let dst_row = (r0 * d + e.p_out) * next_dim;
+                    let src_row = r0 * cur_dim;
+                    for c0 in 0..cur_dim {
+                        let v = src[src_row + c0];
+                        if v != ZERO {
+                            dst[dst_row + c0 * d + e.p_in] += e.coeff * v;
+                        }
+                    }
+                }
+            }
+            blocks = next_blocks;
+            cur_dim = next_dim;
+        }
+        Ok((total_dim, blocks.pop().expect("left boundary == 1")))
+    }
+
+    /// Expand the MPO into a full dense `D × D` matrix in **big-endian**
+    /// Kronecker order (`O_0 ⊗ O_1 ⊗ … ⊗ O_{n-1}`, site 0 most significant).
+    pub fn to_dense_matrix_msb(&self) -> Result<(usize, Vec<C64>), Error> {
+        let mut total_dim = 1usize;
+        for s in &self.sites {
+            total_dim = total_dim
+                .checked_mul(s.phys)
+                .ok_or_else(|| Error::InvalidArgument("Hilbert-space dimension overflow".into()))?;
+            if total_dim > 16_384 {
+                return Err(Error::InvalidArgument(format!(
+                    "dense MPO matrix dimension {total_dim} exceeds limit 16384"
+                )));
+            }
+        }
         let mut cur_dim = 1usize;
         let mut blocks: Vec<Vec<C64>> = vec![vec![ONE]];
         for site in &self.sites {

@@ -9,6 +9,21 @@ use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::parameter::{Angle, Parameter};
 use num_complex::Complex64 as C64;
 
+/// Parameterisable rotation family on mixed-dimension qudit sites (`d != 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuditRotationKind {
+    /// Spin-`s` rotation `exp(-i θ S_x)` (`s = (d - 1)/2`).
+    Rx,
+    /// Spin-`s` rotation `exp(-i θ S_y)` (`s = (d - 1)/2`).
+    Ry,
+    /// Spin-`s` rotation `exp(-i θ S_z)` (`s = (d - 1)/2`).
+    Rz,
+    /// Single-site diagonal phase `|j⟩ → exp(i θ j) |j⟩`.
+    Phase,
+    /// Two-site controlled phase `|a, b⟩ → exp(i θ a b) |a, b⟩`.
+    CPhase,
+}
+
 /// One step of a circuit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operation {
@@ -88,6 +103,17 @@ pub enum Operation {
         /// Row-major `(d_a · d_b) × (d_a · d_b)` unitary matrix.
         matrix: Vec<C64>,
     },
+    /// Parameterisable qudit rotation (`Rx`, `Ry`, `Rz`, `Phase`, or `CPhase`)
+    /// on 1 or 2 sites. On qubit (`d = 2`) sites, native `Gate` / `Controlled`
+    /// variants are emitted instead.
+    QuditRotation {
+        /// Rotation family.
+        kind: QuditRotationKind,
+        /// Target site `[site]` (1-site) or `[control, target]` (`CPhase`).
+        sites: Vec<usize>,
+        /// Rotation angle θ.
+        theta: f64,
+    },
     /// Continuous-time Hamiltonian evolution `exp(-i H time)` under a
     /// [`QuditMpo`].
     Evolve {
@@ -120,6 +146,7 @@ impl Operation {
             }
             Operation::QuditUnitary1 { target, .. } => vec![*target],
             Operation::QuditUnitary2 { sites, .. } => sites.to_vec(),
+            Operation::QuditRotation { sites, .. } => sites.clone(),
             Operation::Evolve { mpo, .. } => (0..mpo.n_sites()).collect(),
         }
     }
@@ -131,6 +158,7 @@ impl Operation {
             self,
             Operation::QuditUnitary1 { .. }
                 | Operation::QuditUnitary2 { .. }
+                | Operation::QuditRotation { .. }
                 | Operation::Evolve { .. }
         )
     }
@@ -298,6 +326,11 @@ impl Operation {
                 sites: sites.map(|q| map[q]),
                 matrix: matrix.clone(),
             },
+            Operation::QuditRotation { kind, sites, theta } => Operation::QuditRotation {
+                kind: *kind,
+                sites: sites.iter().map(m).collect(),
+                theta: *theta,
+            },
             Operation::Evolve { mpo, time, steps } => Operation::Evolve {
                 mpo: mpo.clone(),
                 time: *time,
@@ -317,6 +350,7 @@ impl Operation {
             Operation::Swap(a, b) => *a.max(b),
             Operation::Unitary2 { qubits, .. } => qubits[0].max(qubits[1]),
             Operation::QuditUnitary2 { sites, .. } => sites[0].max(sites[1]),
+            Operation::QuditRotation { sites, .. } => sites.iter().copied().max().unwrap_or(0),
             Operation::PauliRotation { pauli, .. } => pauli.min_qubits().saturating_sub(1),
             Operation::Evolve { mpo, .. } => mpo.n_sites().saturating_sub(1),
             Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
@@ -391,6 +425,23 @@ impl Operation {
                     )));
                 }
             }
+            Operation::QuditRotation { kind, sites, theta } => {
+                if !theta.is_finite() {
+                    return Err(Error::InvalidArgument(
+                        "rotation angle must be finite".into(),
+                    ));
+                }
+                let expected = match kind {
+                    QuditRotationKind::CPhase => 2,
+                    _ => 1,
+                };
+                if sites.len() != expected {
+                    return Err(Error::InvalidArgument(format!(
+                        "{kind:?} expects {expected} site(s), got {}",
+                        sites.len()
+                    )));
+                }
+            }
             Operation::Evolve { mpo, time, .. } => {
                 if !time.is_finite() {
                     return Err(Error::InvalidArgument(
@@ -423,7 +474,9 @@ impl Operation {
                     _ => unreachable!("only rotations take parameters"),
                 }
             }
-            Operation::PauliRotation { theta, .. } => *theta = value,
+            Operation::PauliRotation { theta, .. } | Operation::QuditRotation { theta, .. } => {
+                *theta = value
+            }
             _ => unreachable!("only rotations take parameters"),
         }
     }
@@ -489,6 +542,11 @@ impl Operation {
                     matrix: inv,
                 }
             }
+            Operation::QuditRotation { kind, sites, theta } => Operation::QuditRotation {
+                kind: *kind,
+                sites: sites.clone(),
+                theta: -*theta,
+            },
             Operation::Evolve { mpo, time, steps } => Operation::Evolve {
                 mpo: mpo.clone(),
                 time: -*time,
@@ -1175,6 +1233,7 @@ impl Circuit {
                 }
                 Operation::QuditUnitary1 { .. }
                 | Operation::QuditUnitary2 { .. }
+                | Operation::QuditRotation { .. }
                 | Operation::Evolve { .. } => {
                     unreachable!("rejected by check_qubit_only")
                 }
@@ -1363,71 +1422,59 @@ impl Circuit {
         self.gate(Gate::Tdg, q)
     }
     /// X rotation `exp(-i θ S_x)` (`s = (d - 1)/2`, matching `RX(θ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn rx(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
         let angle = theta.into();
         if self.dims.get(q) == Some(&2) {
             self.gate_rotation(angle, q, Gate::Rx)
         } else {
-            let v = match angle {
-                Angle::Value(v) => v,
-                Angle::Linear { .. } => {
-                    panic!("parametric rotations are only supported on qubit (d=2) sites")
-                }
-            };
-            let d = self.site_dim(q).expect("site out of range");
-            let matrix = qudit_gates::spin_rx_matrix(d, v).expect("invalid angle");
-            self.add(Operation::QuditUnitary1 { target: q, matrix })
+            self.add_rotation(angle, |theta| Operation::QuditRotation {
+                kind: QuditRotationKind::Rx,
+                sites: vec![q],
+                theta,
+            })
         }
     }
     /// Y rotation `exp(-i θ S_y)` (`s = (d - 1)/2`, matching `RY(θ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn ry(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
         let angle = theta.into();
         if self.dims.get(q) == Some(&2) {
             self.gate_rotation(angle, q, Gate::Ry)
         } else {
-            let v = match angle {
-                Angle::Value(v) => v,
-                Angle::Linear { .. } => {
-                    panic!("parametric rotations are only supported on qubit (d=2) sites")
-                }
-            };
-            let d = self.site_dim(q).expect("site out of range");
-            let matrix = qudit_gates::spin_ry_matrix(d, v).expect("invalid angle");
-            self.add(Operation::QuditUnitary1 { target: q, matrix })
+            self.add_rotation(angle, |theta| Operation::QuditRotation {
+                kind: QuditRotationKind::Ry,
+                sites: vec![q],
+                theta,
+            })
         }
     }
     /// Z rotation `exp(-i θ S_z)` (`s = (d - 1)/2`, matching `RZ(θ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn rz(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
         let angle = theta.into();
         if self.dims.get(q) == Some(&2) {
             self.gate_rotation(angle, q, Gate::Rz)
         } else {
-            let v = match angle {
-                Angle::Value(v) => v,
-                Angle::Linear { .. } => {
-                    panic!("parametric rotations are only supported on qubit (d=2) sites")
-                }
-            };
-            let d = self.site_dim(q).expect("site out of range");
-            let matrix = qudit_gates::spin_rz_matrix(d, v).expect("invalid angle");
-            self.add(Operation::QuditUnitary1 { target: q, matrix })
+            self.add_rotation(angle, |theta| Operation::QuditRotation {
+                kind: QuditRotationKind::Rz,
+                sites: vec![q],
+                theta,
+            })
         }
     }
     /// Phase gate `|j⟩ → exp(i λ j) |j⟩` (matches `P(λ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn p(&mut self, lambda: impl Into<Angle>, q: usize) -> &mut Self {
         let angle = lambda.into();
         if self.dims.get(q) == Some(&2) {
             self.gate_rotation(angle, q, Gate::Phase)
         } else {
-            let v = match angle {
-                Angle::Value(v) => v,
-                Angle::Linear { .. } => {
-                    panic!("parametric rotations are only supported on qubit (d=2) sites")
-                }
-            };
-            let d = self.site_dim(q).expect("site out of range");
-            let matrix = qudit_gates::phase_matrix(d, v).expect("invalid angle");
-            self.add(Operation::QuditUnitary1 { target: q, matrix })
+            self.add_rotation(angle, |theta| Operation::QuditRotation {
+                kind: QuditRotationKind::Phase,
+                sites: vec![q],
+                theta,
+            })
         }
     }
     /// Generic single-qubit rotation.
@@ -1468,23 +1515,16 @@ impl Circuit {
         }
     }
     /// Controlled phase `|a, b⟩ → exp(i λ a b) |a, b⟩` (matches `CP(λ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn cp(&mut self, lambda: impl Into<Angle>, control: usize, target: usize) -> &mut Self {
         let angle = lambda.into();
         if self.dims.get(control) == Some(&2) && self.dims.get(target) == Some(&2) {
             self.controlled_rotation(angle, control, target, Gate::Phase)
         } else {
-            let v = match angle {
-                Angle::Value(v) => v,
-                Angle::Linear { .. } => {
-                    panic!("parametric rotations are only supported on qubit (d=2) sites")
-                }
-            };
-            let da = self.site_dim(control).expect("control out of range");
-            let db = self.site_dim(target).expect("target out of range");
-            let matrix = qudit_gates::cphase_matrix(da, db, v).expect("invalid angle");
-            self.add(Operation::QuditUnitary2 {
-                sites: [control, target],
-                matrix,
+            self.add_rotation(angle, |theta| Operation::QuditRotation {
+                kind: QuditRotationKind::CPhase,
+                sites: vec![control, target],
+                theta,
             })
         }
     }

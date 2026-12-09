@@ -144,6 +144,55 @@ impl Expr {
         self.eval(bits) != 0
     }
 
+    /// Evaluate the expression over integer-valued classical slots `values`
+    /// (for mixed-dimension qudit measurement outcomes `0..d-1`). Reduces
+    /// identically to [`eval`](Self::eval) when every slot holds `0` or `1`.
+    pub fn eval_values(&self, values: &[u64]) -> u64 {
+        match self {
+            Expr::Bit(c) => values[*c],
+            Expr::Register(cs) => {
+                if cs.len() == 1 {
+                    values[cs[0]]
+                } else {
+                    cs.iter()
+                        .enumerate()
+                        .fold(0, |acc, (k, &c)| acc | ((values[c] & 1) << k))
+                }
+            }
+            Expr::Value(v) => *v,
+            Expr::Not(e) => (e.eval_values(values) == 0) as u64,
+            Expr::BitNot { value, width } => {
+                let mask = if *width >= 64 {
+                    u64::MAX
+                } else {
+                    (1 << width) - 1
+                };
+                !value.eval_values(values) & mask
+            }
+            Expr::Binary { op, left, right } => {
+                let (a, b) = (left.eval_values(values), right.eval_values(values));
+                match op {
+                    BinaryOp::And => (a != 0 && b != 0) as u64,
+                    BinaryOp::Or => (a != 0 || b != 0) as u64,
+                    BinaryOp::BitAnd => a & b,
+                    BinaryOp::BitOr => a | b,
+                    BinaryOp::BitXor => a ^ b,
+                    BinaryOp::Equal => (a == b) as u64,
+                    BinaryOp::NotEqual => (a != b) as u64,
+                    BinaryOp::Less => (a < b) as u64,
+                    BinaryOp::LessEqual => (a <= b) as u64,
+                    BinaryOp::Greater => (a > b) as u64,
+                    BinaryOp::GreaterEqual => (a >= b) as u64,
+                }
+            }
+        }
+    }
+
+    /// Whether the expression is nonzero for integer-valued classical slots.
+    pub fn holds_values(&self, values: &[u64]) -> bool {
+        self.eval_values(values) != 0
+    }
+
     /// Every classical bit the expression reads, and the widest register.
     fn bits_read(&self, out: &mut Vec<usize>) -> usize {
         match self {

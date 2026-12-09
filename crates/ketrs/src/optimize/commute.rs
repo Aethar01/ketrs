@@ -31,6 +31,7 @@ pub(crate) fn op_is_diagonal(op: &Operation, is_param: bool, tol: f64) -> bool {
         | Operation::ControlledSwap { .. }
         | Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
         | Operation::Evolve { .. } => false,
     }
 }
@@ -320,6 +321,7 @@ fn gate_commutes_with_op(
         }
         Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
         | Operation::Evolve { .. } => false,
     }
 }

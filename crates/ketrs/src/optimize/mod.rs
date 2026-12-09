@@ -723,6 +723,13 @@ fn op_name(op: &Operation) -> &'static str {
         },
         Operation::QuditUnitary1 { .. } => "qudit_unitary1",
         Operation::QuditUnitary2 { .. } => "qudit_unitary2",
+        Operation::QuditRotation { kind, .. } => match kind {
+            crate::circuit::QuditRotationKind::Rx => "rx",
+            crate::circuit::QuditRotationKind::Ry => "ry",
+            crate::circuit::QuditRotationKind::Rz => "rz",
+            crate::circuit::QuditRotationKind::Phase => "p",
+            crate::circuit::QuditRotationKind::CPhase => "cp",
+        },
         Operation::Evolve { .. } => "evolve",
     }
 }
