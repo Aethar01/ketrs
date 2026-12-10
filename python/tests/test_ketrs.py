@@ -377,7 +377,9 @@ def test_sparse_operator_rejects_bad_input():
     with pytest.raises(ValueError, match="qubits"):
         ketrs.Statevector(3).expectation(op)
     with pytest.raises(ValueError, match="SparseOperator"):
-        ketrs.lowest_eigenstates(op, 2)
+        ketrs.DensityMatrix(2).expectation(op)
+    with pytest.raises(ValueError, match="SparseOperator"):
+        ketrs.lowest_eigenstates(op, 3)
 
 NUMPY_DTYPE = {"complex": "complex128", "real": "float64", "complex64": "complex64", "float32": "float32"}
 
