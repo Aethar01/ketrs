@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 (2026-12-10)
+
+### Maintenance
+
+- Updated `Cargo.lock` dependencies to replace yanked crates (`pin-project-lite` `0.2.17` -> `0.2.19`, `serde` / `serde_core` / `serde_derive` `1.0.229` -> `1.0.230`) and bring Rust 1.88-compatible lockfile packages up to date.
+- Updated `criterion` dev-dependency from `0.7` to `0.8`.
+
 ## 0.3.0 (2026-12-10)
 
 ### Continuous-Variable (Qumodes) & Hybrids
