@@ -1,6 +1,7 @@
 //! Statevector methods for [`SparseOperator`]s.
 
 use super::DenseState;
+use super::eigen::{EigenOptions, Eigenstate, lowest_eigenvectors};
 use super::evolve::{BASIS_MEMORY, KRYLOV_MAX, krylov_evolve};
 use super::krylov::LinearOperator;
 use crate::error::Error;
@@ -39,6 +40,31 @@ impl<T: Scalar> DenseState<T> {
             n_qubits: self.n_qubits,
             amps: out,
         })
+    }
+
+    /// The `k` lowest eigenstates of a sparse Hermitian operator `op`, in
+    /// increasing energy, by matrix-free Lanczos with deflation.
+    pub fn lowest_eigenstates_sparse(
+        op: &SparseOperator,
+        k: usize,
+        options: &EigenOptions,
+    ) -> Result<Vec<Eigenstate<Self>>, Error> {
+        if T::from_complex(num_complex::Complex64::new(0.0, 1.0)).is_none() && !op.is_real() {
+            return Err(Error::NotReal(
+                "a complex sparse operator needs a complex dtype".into(),
+            ));
+        }
+        let n_qubits = op.n_qubits();
+        let dim = 1usize << n_qubits;
+        let prepared = op.prepare::<T>();
+        Ok(lowest_eigenvectors(&prepared, dim, k, options)?
+            .into_iter()
+            .map(|(energy, amps, residual)| Eigenstate {
+                energy,
+                state: DenseState { n_qubits, amps },
+                residual,
+            })
+            .collect())
     }
 }
 

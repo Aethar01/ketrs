@@ -805,6 +805,18 @@ class SectorStatevector:
         ...
 
     @staticmethod
+    def from_circuit(
+        circuit: Circuit,
+        basis: SectorBasis,
+        state: int,
+        seed: int | None = None,
+        dtype: DType = "complex",
+        encoding: Encoding | None = None,
+    ) -> SectorStatevector:
+        """Run a sector-conserving `circuit` from basis state `state` inside `basis`."""
+        ...
+
+    @staticmethod
     def from_dense(
         basis: SectorBasis, state: Statevector, seed: int | None = None
     ) -> SectorStatevector:
@@ -857,7 +869,11 @@ class SectorStatevector:
         ...
 
     def apply_pauli_sum(self, hamiltonian: Observable) -> SectorStatevector:
-        """Return `H|ψ⟩` for a sector-conserving Hamiltonian."""
+        """Return `H|ψ⟩` for a sector-conserving Hamiltonian (alias for `apply_operator`)."""
+        ...
+
+    def apply_operator(self, operator: Observable) -> SectorStatevector:
+        """Apply a sector-conserving linear operator to this state, returning `H|ψ⟩`."""
         ...
 
     def evolve(self, hamiltonian: Observable, time: float) -> None:
@@ -947,6 +963,16 @@ class DensityMatrix:
         ...
 
     @staticmethod
+    def from_circuit(
+        circuit: Circuit,
+        noise: NoiseModel | None = None,
+        seed: int | None = None,
+        encoding: Encoding | None = None,
+    ) -> DensityMatrix:
+        """Run `circuit` on `|0…0⟩⟨0…0|`, optionally applying `noise` after every gate."""
+        ...
+
+    @staticmethod
     def from_statevector(
         state: Statevector, seed: int | None = None
     ) -> DensityMatrix:
@@ -966,12 +992,12 @@ class DensityMatrix:
         ...
 
     def __repr__(self) -> str: ...
-    def run(self, circuit: Circuit) -> None:
-        """Apply a unitary circuit: `ρ -> U ρ U†`."""
+    def run(self, circuit: Circuit, noise: NoiseModel | None = None) -> None:
+        """Apply a unitary circuit (`ρ -> U ρ U†`), or with `noise` apply per-gate channels."""
         ...
 
     def run_noisy(self, circuit: Circuit, noise: NoiseModel) -> None:
-        """Run `circuit` applying `noise` after every gate."""
+        """Alias for `run(circuit, noise=noise)`."""
         ...
 
     def apply_channel(self, channel: Channel, qubits: Sequence[int]) -> None:
@@ -1000,6 +1026,10 @@ class DensityMatrix:
 
     def fidelity(self, state: Statevector) -> float:
         """Return `⟨ψ|ρ|ψ⟩` against a pure `complex128` `Statevector`."""
+        ...
+
+    def sample(self, shots: int) -> NDArray[np.uintp]:
+        """Draw `shots` basis-state indices from the diagonal probabilities."""
         ...
 
     def sample_counts(self, shots: int) -> dict[str, int]:
@@ -1061,6 +1091,8 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
     ) -> None: ...
     @overload
     def __init__(
@@ -1069,6 +1101,8 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
     ) -> None: ...
     @overload
     def __init__(
@@ -1078,6 +1112,7 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         seed: int | None = None,
+        gpu: bool = False,
     ) -> None: ...
     @staticmethod
     def from_circuit(
@@ -1085,6 +1120,8 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
     ) -> MPS:
         """Run `circuit` on `|0…0⟩` (dispatches automatically between qubit and qudit MPS)."""
         ...
@@ -1096,6 +1133,8 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-12,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
     ) -> MPS:
         """Computational-basis product state `|indices[0], …, indices[n-1]⟩` for arbitrary `dims`."""
         ...
@@ -1115,6 +1154,8 @@ class MPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         real: bool = True,
+        *,
+        gpu: bool = False,
     ) -> MPS:
         """Create a random normalised MPS with bond dimension up to `bond`."""
         ...
@@ -1289,6 +1330,15 @@ class MPS:
         """Stoudenmire-White zip-up `H|ψ⟩` (accepts `MPO` or `Operator`)."""
         ...
 
+    def apply_operator(
+        self,
+        operator: Observable,
+        max_bond: int | None = None,
+        cutoff: float = 0.0,
+    ) -> MPS:
+        """Apply any linear operator (`PauliSum`, `Operator`, `MPO`, etc.) via zip-up contraction."""
+        ...
+
     def enrich_krylov(
         self,
         mpo: MPO | Operator,
@@ -1380,6 +1430,8 @@ class PeriodicMPS:
         transfer_rank: int | None = None,
         transfer_cutoff: float = 1e-12,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
     ) -> None:
         """Initialise `|0…0⟩` on a closed ring of `n_qubits` qubits."""
         ...
@@ -1390,6 +1442,9 @@ class PeriodicMPS:
         max_bond: int = 64,
         cutoff: float = 1e-14,
         seed: int | None = None,
+        *,
+        gpu: bool = False,
+        encoding: Encoding | None = None,
     ) -> PeriodicMPS:
         """Run `circuit` on `|0…0⟩` on the periodic ring."""
         ...
@@ -1406,6 +1461,8 @@ class PeriodicMPS:
         seed: int = 0,
         max_bond: int = 64,
         cutoff: float = 1e-14,
+        *,
+        gpu: bool = False,
     ) -> PeriodicMPS:
         """Create a random normalised periodic MPS with bond dimension `bond` on every ring bond."""
         ...
@@ -1418,6 +1475,11 @@ class PeriodicMPS:
     @property
     def bond_dimensions(self) -> list[int]:
         """Bond dimensions of every ring bond (length `n_qubits`; last entry is the `(n - 1, 0)` seam)."""
+        ...
+
+    @property
+    def bond_dims(self) -> list[int]:
+        """Alias for `bond_dimensions`."""
         ...
 
     @property
@@ -1578,7 +1640,7 @@ class GpuStatevector:
 
     Works on any NVIDIA, AMD, or Intel GPU with a Vulkan 1.2 driver (no CUDA or ROCm).
     Supports up to 31 qubits across split GPU buffers (memory permitting).
-    Available in builds compiled with the `gpu` feature (included in Linux and Windows wheels).
+    Available in builds compiled with the `gpu` feature (included in Linux, Windows, and macOS wheels).
     """
 
     def __init__(
@@ -1602,6 +1664,7 @@ class GpuStatevector:
         circuit: Circuit,
         seed: int | None = None,
         dtype: GpuDType | None = None,
+        encoding: Encoding | None = None,
     ) -> GpuStatevector:
         """Run `circuit` from `|0…0⟩` on the GPU."""
         ...
@@ -1656,7 +1719,11 @@ class GpuStatevector:
         ...
 
     def apply_pauli_sum(self, hamiltonian: Observable) -> GpuStatevector:
-        """Compute `H|ψ⟩` as a new `GpuStatevector` on the GPU."""
+        """Compute `H|ψ⟩` as a new `GpuStatevector` on the GPU (alias for `apply_operator`)."""
+        ...
+
+    def apply_operator(self, operator: Observable) -> GpuStatevector:
+        """Apply a linear operator on the GPU, returning `H|ψ⟩` as a new `GpuStatevector`."""
         ...
 
     def expectation_gradient(
@@ -1696,7 +1763,7 @@ def gpu_device() -> str | None:
 
 def lowest_eigenstates(
     hamiltonian: Observable,
-    n_qubits: int,
+    n_qubits: int | None = None,
     k: int = 1,
     dtype: DType = "complex",
     tolerance: float = 1e-9,
@@ -1706,6 +1773,8 @@ def lowest_eigenstates(
 ) -> list[Eigenstate]:
     """Compute the `k` lowest eigenstates of `hamiltonian` by matrix-free Lanczos with deflation.
 
+    Accepts `PauliSum`, `SparseOperator`, `Operator`, `MPO`, or Pauli labels/lists.
+    `n_qubits` is inferred automatically from `hamiltonian` (or `sector`) when omitted.
     Pass `sector` to solve inside a conserved `SectorBasis` subspace.
     """
     ...
@@ -2621,7 +2690,11 @@ class MPO:
     @property
     def site_dims(self) -> list[int]: ...
     @property
+    def dims(self) -> list[int]: ...
+    @property
     def bond_dims(self) -> list[int]: ...
+    @property
+    def bond_dimensions(self) -> list[int]: ...
     @property
     def max_bond(self) -> int: ...
     @property

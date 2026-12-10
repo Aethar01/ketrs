@@ -1,8 +1,8 @@
 //! Python bindings for GPU statevectors.
 
 use super::{
-    Observable, PyCircuit, PyStatevector, State, clbit_counts, is_writeable, rng_from_seed,
-    to_py_err,
+    Observable, PyCircuit, PyStatevector, State, clbit_counts, is_writeable, maybe_lower_circuit,
+    rng_from_seed, to_py_err,
 };
 use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector};
 use numpy::{PyArray1, PyReadonlyArray1};
@@ -78,22 +78,27 @@ impl PyGpuStatevector {
     }
 
     /// Run `circuit` on `|0…0⟩`.
+    ///
+    /// Pass `encoding="binary"` or `"gray"` to lower a mixed-dimension circuit
+    /// to pure qubits automatically.
     #[staticmethod]
-    #[pyo3(signature = (circuit, seed=None, dtype=None))]
+    #[pyo3(signature = (circuit, seed=None, dtype=None, encoding=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         seed: Option<u64>,
         dtype: Option<&str>,
+        encoding: Option<&str>,
     ) -> PyResult<Self> {
+        let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
         let ctx = py.detach(context)?;
         let precision = precision(&ctx, dtype)?;
-        let circ: &Circuit = &circuit.inner;
+        let circ_ref: &Circuit = &circ;
         let inner = py
             .detach(|| {
                 let mut state =
-                    GpuStatevector::zero_with_precision(&ctx, circ.n_qubits(), precision)?;
-                state.run(circ)?;
+                    GpuStatevector::zero_with_precision(&ctx, circ_ref.n_qubits(), precision)?;
+                state.run(circ_ref)?;
                 Ok::<_, ketrs::Error>(state)
             })
             .map_err(to_py_err)?;
@@ -233,7 +238,12 @@ impl PyGpuStatevector {
 
     /// `H|ψ⟩` as a new GPU state, computed on the GPU.
     fn apply_pauli_sum(&mut self, py: Python<'_>, hamiltonian: Observable) -> PyResult<Self> {
-        let sum = hamiltonian.into_sum()?;
+        self.apply_operator(py, hamiltonian)
+    }
+
+    /// Apply a linear operator on the GPU, returning `H|ψ⟩` as a new `GpuStatevector`.
+    fn apply_operator(&mut self, py: Python<'_>, operator: Observable) -> PyResult<Self> {
+        let sum = operator.into_sum()?;
         let state = &mut self.inner;
         let applied = py
             .detach(|| state.apply_pauli_sum(&sum))

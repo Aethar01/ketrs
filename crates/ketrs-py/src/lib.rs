@@ -2459,19 +2459,47 @@ impl PyEigenstate {
     }
 }
 
-/// The `k` lowest eigenstates of `hamiltonian` on `n_qubits` qubits, in
-/// increasing energy, by matrix-free Lanczos iteration with deflation.
-/// Degenerate eigenvalues appear once per independent eigenvector.
+/// Optionally lower a mixed-dimension circuit to pure qubits when `encoding` is
+/// supplied (`"binary"` or `"gray"`). When `encoding` is `None`, borrows `circ`
+/// as-is so qubit-only engines keep their explicit safety error.
+pub(crate) fn maybe_lower_circuit<'a>(
+    circ: &'a Circuit,
+    encoding: Option<&str>,
+) -> PyResult<std::borrow::Cow<'a, Circuit>> {
+    match encoding {
+        None => Ok(std::borrow::Cow::Borrowed(circ)),
+        Some(enc) => {
+            if circ.is_qubit_only() {
+                // Validate the encoding string even on pure-qubit circuits so
+                // typos don't silently pass.
+                let _ = qudit::parse_encoding(enc)?;
+                Ok(std::borrow::Cow::Borrowed(circ))
+            } else {
+                let encoding = qudit::parse_encoding(enc)?;
+                let lowered = circ.to_qubit_circuit_with(encoding).map_err(to_py_err)?;
+                Ok(std::borrow::Cow::Owned(lowered))
+            }
+        }
+    }
+}
+
+/// The `k` lowest eigenstates of `hamiltonian`, in increasing energy, by
+/// matrix-free Lanczos iteration with deflation. Degenerate eigenvalues appear
+/// once per independent eigenvector.
+///
+/// Accepts `PauliSum`, `SparseOperator`, `Operator`, `MPO`, a Pauli string, or
+/// a list of `(label, coefficient)` pairs. `n_qubits` is inferred automatically
+/// from `hamiltonian` (or `sector`) when omitted.
 ///
 /// With `sector`, solve within that `SectorBasis`, which `hamiltonian` must
 /// conserve: far less memory and time when a symmetry applies.
 #[pyfunction]
-#[pyo3(signature = (hamiltonian, n_qubits, k=1, dtype="complex", tolerance=1e-9, max_iterations=1000, seed=0, sector=None))]
+#[pyo3(signature = (hamiltonian, n_qubits=None, k=1, dtype="complex", tolerance=1e-9, max_iterations=1000, seed=0, sector=None))]
 #[allow(clippy::too_many_arguments)]
 fn lowest_eigenstates(
     py: Python<'_>,
     hamiltonian: Observable,
-    n_qubits: usize,
+    n_qubits: Option<usize>,
     k: usize,
     dtype: &str,
     tolerance: f64,
@@ -2479,12 +2507,102 @@ fn lowest_eigenstates(
     seed: u64,
     sector: Option<PyRef<'_, PySectorBasis>>,
 ) -> PyResult<Vec<PyEigenstate>> {
-    let sum = hamiltonian.into_sum()?;
     let options = EigenOptions {
         tolerance,
         max_iterations,
         seed,
     };
+
+    // Mixed-dimension (or explicit MPO) path when no qubit symmetry sector is given.
+    let qudit_mpo = match &hamiltonian {
+        Observable::Mpo(mpo) if sector.is_none() => Some(mpo.inner.clone()),
+        Observable::Op(op) if sector.is_none() && (!op.inner.is_qubit() || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())) => {
+            Some(op.inner.mpo().map_err(to_py_err)?.clone())
+        }
+        _ => None,
+    };
+    if let Some(mpo) = qudit_mpo {
+        if let Some(n) = n_qubits
+            && n != mpo.n_sites()
+        {
+            return Err(PyValueError::new_err(format!(
+                "n_qubits={n} does not match operator width {}",
+                mpo.n_sites()
+            )));
+        }
+        let found = py
+            .detach(|| QuditStatevector::lowest_eigenstates(&mpo, k, &options))
+            .map_err(to_py_err)?;
+        return found
+            .into_iter()
+            .map(|e| {
+                Ok(PyEigenstate {
+                    energy: e.energy,
+                    residual: e.residual,
+                    state: Py::new(py, PyStatevector::wrap_qudit(e.state, rng_from_seed(None)))?
+                        .into_any(),
+                })
+            })
+            .collect();
+    }
+
+    // SparseOperator path (direct or wrapped in Operator) when no sector is given.
+    let sparse_op: Option<std::sync::Arc<SparseOperator>> = match &hamiltonian {
+        Observable::Sparse(sp) if sector.is_none() => Some(sp.inner.clone()),
+        Observable::Op(op) if sector.is_none() => {
+            op.inner.as_sparse().cloned().map(std::sync::Arc::new)
+        }
+        _ => None,
+    };
+    if let Some(sp) = sparse_op {
+        if let Some(n) = n_qubits
+            && n != sp.n_qubits()
+        {
+            return Err(PyValueError::new_err(format!(
+                "n_qubits={n} does not match SparseOperator width {}",
+                sp.n_qubits()
+            )));
+        }
+        let found = match DType::parse(dtype)? {
+            DType::Complex => eigenstates_sparse(py, &sp, k, &options, State::Complex)?,
+            DType::Real => eigenstates_sparse(py, &sp, k, &options, State::Real)?,
+            DType::Complex32 => eigenstates_sparse(py, &sp, k, &options, State::Complex32)?,
+            DType::Real32 => eigenstates_sparse(py, &sp, k, &options, State::Real32)?,
+        };
+        return found
+            .into_iter()
+            .map(|(energy, residual, state)| {
+                Ok(PyEigenstate {
+                    energy,
+                    residual,
+                    state: Py::new(py, PyStatevector::wrap(state, rng_from_seed(None)))?.into_any(),
+                })
+            })
+            .collect();
+    }
+
+    let inferred_from_op = match &hamiltonian {
+        Observable::Op(op) => Some(op.inner.n_sites()),
+        Observable::Mpo(mpo) => Some(mpo.inner.n_sites()),
+        Observable::Sparse(sp) => Some(sp.inner.n_qubits()),
+        _ => None,
+    };
+    let sum = hamiltonian.into_sum()?;
+    let n_qubits = match (n_qubits, sector.as_ref(), inferred_from_op) {
+        (Some(n), _, _) => n,
+        (None, Some(sec), _) => sec.inner.n_qubits(),
+        (None, None, Some(n)) => n,
+        (None, None, None) => {
+            let n = sum.min_qubits();
+            if n == 0 {
+                return Err(PyValueError::new_err(
+                    "cannot infer n_qubits from an empty or identity-only Hamiltonian; pass n_qubits explicitly",
+                ));
+            }
+            n
+        }
+    };
+
     if let Some(sector) = sector {
         let basis = sector.inner.clone();
         if basis.n_qubits() != n_qubits {
@@ -2523,6 +2641,22 @@ fn lowest_eigenstates(
             })
         })
         .collect()
+}
+
+/// `DenseState::<T>::lowest_eigenstates_sparse`, each state wrapped by `wrap`.
+fn eigenstates_sparse<T: Scalar>(
+    py: Python<'_>,
+    op: &SparseOperator,
+    k: usize,
+    options: &EigenOptions,
+    wrap: fn(DenseState<T>) -> State,
+) -> PyResult<Vec<(f64, f64, State)>> {
+    Ok(py
+        .detach(|| DenseState::<T>::lowest_eigenstates_sparse(op, k, options))
+        .map_err(to_py_err)?
+        .into_iter()
+        .map(|e| (e.energy, e.residual, wrap(e.state)))
+        .collect())
 }
 
 /// `DenseState::<T>::lowest_eigenstates`, each state wrapped by `wrap`.

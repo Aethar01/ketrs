@@ -1,7 +1,8 @@
 //! Python bindings for symmetry-sector simulation.
 
 use super::{
-    DType, Observable, PyCircuit, PyStatevector, State, SvInner, rng_from_seed, to_py_err,
+    DType, Observable, PyCircuit, PyStatevector, State, SvInner, maybe_lower_circuit,
+    rng_from_seed, to_py_err,
 };
 use ketrs::statevector::Eigenstate;
 use ketrs::{
@@ -186,6 +187,31 @@ impl PySectorStatevector {
         })
     }
 
+    /// Run a sector-conserving `circuit` starting from computational basis
+    /// state `state` inside `basis`.
+    #[staticmethod]
+    #[pyo3(signature = (circuit, basis, state, seed=None, dtype="complex", encoding=None))]
+    fn from_circuit(
+        py: Python<'_>,
+        circuit: PyRef<'_, PyCircuit>,
+        basis: PyRef<'_, PySectorBasis>,
+        state: usize,
+        seed: Option<u64>,
+        dtype: &str,
+        encoding: Option<&str>,
+    ) -> PyResult<Self> {
+        let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
+        let b = basis.inner.clone();
+        let dtype = DType::parse(dtype)?;
+        let st = by_dtype!(Kind, dtype, T => {
+            py.detach(|| SectorState::<T>::from_circuit(b, state, &circ)).map_err(to_py_err)?
+        });
+        Ok(PySectorStatevector {
+            state: st,
+            rng: rng_from_seed(seed),
+        })
+    }
+
     /// The part of a full `Statevector` inside `basis` (not renormalised).
     #[staticmethod]
     #[pyo3(signature = (basis, state, seed=None))]
@@ -280,7 +306,12 @@ impl PySectorStatevector {
 
     /// `H|ψ⟩`; `H` must conserve the sector.
     fn apply_pauli_sum(&self, py: Python<'_>, hamiltonian: Observable) -> PyResult<Self> {
-        let sum = hamiltonian.into_sum()?;
+        self.apply_operator(py, hamiltonian)
+    }
+
+    /// Apply a sector-conserving linear operator to this state, returning `H|ψ⟩`.
+    fn apply_operator(&self, py: Python<'_>, operator: Observable) -> PyResult<Self> {
+        let sum = operator.into_sum()?;
         let state = convert!(Kind => Kind, &self.state, s => {
             py.detach(|| s.apply_pauli_sum(&sum)).map_err(to_py_err)?
         });

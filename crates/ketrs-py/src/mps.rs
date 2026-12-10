@@ -1,8 +1,8 @@
 //! Python bindings for matrix product states.
 
 use super::{
-    CircuitSpec, Observable, PyCircuit, PyStatevector, State, clbit_counts, qudit, rng_from_seed,
-    to_py_err,
+    CircuitSpec, Observable, PyCircuit, PyStatevector, State, clbit_counts, maybe_lower_circuit,
+    qudit, rng_from_seed, to_py_err,
 };
 use ketrs::{
     Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PeriodicMps, QuditDmrgOptions,
@@ -240,13 +240,14 @@ enum Projection {
 impl PyMps {
     /// `|0…0⟩` on `n_qubits` qubits (default `d = 2`) or mixed-dimension sites `dims`.
     #[new]
-    #[pyo3(signature = (n_qubits=None, max_bond=64, cutoff=1e-14, seed=None, *, dims=None))]
+    #[pyo3(signature = (n_qubits=None, max_bond=64, cutoff=1e-14, seed=None, *, dims=None, gpu=false))]
     fn new(
         n_qubits: Option<CircuitSpec>,
         max_bond: usize,
         cutoff: f64,
         seed: Option<u64>,
         dims: Option<Vec<usize>>,
+        gpu: bool,
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let inner = match (n_qubits, dims) {
@@ -280,22 +281,27 @@ impl PyMps {
                 ));
             }
         };
-        Ok(PyMps {
+        let mut mps = PyMps {
             inner,
             rng: rng_from_seed(seed),
-        })
+        };
+        if gpu {
+            mps.set_gpu(true)?;
+        }
+        Ok(mps)
     }
 
     /// Run `circuit` on `|0…0⟩` (dispatches automatically between the qubit
     /// `Mps` fast path and the mixed-dimension `QuditMps` engine).
     #[staticmethod]
-    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None))]
+    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None, *, gpu=false))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         max_bond: usize,
         cutoff: f64,
         seed: Option<u64>,
+        gpu: bool,
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = &circuit.inner;
@@ -310,22 +316,27 @@ impl PyMps {
                     .map_err(to_py_err)?,
             )
         };
-        Ok(PyMps {
+        let mut mps = PyMps {
             inner,
             rng: rng_from_seed(seed),
-        })
+        };
+        if gpu {
+            mps.set_gpu(true)?;
+        }
+        Ok(mps)
     }
 
     /// Computational-basis product state `|indices[0], …, indices[n-1]⟩` for
     /// arbitrary per-site dimensions `dims`.
     #[staticmethod]
-    #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-12, seed=None))]
+    #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-12, seed=None, *, gpu=false))]
     fn product_state(
         dims: Vec<usize>,
         indices: Vec<usize>,
         max_bond: usize,
         cutoff: f64,
         seed: Option<u64>,
+        gpu: bool,
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         if !dims.is_empty() && dims.iter().all(|&d| d == 2) {
@@ -348,17 +359,25 @@ impl PyMps {
                 }
             }
             let mps = Mps::from_circuit(&circ, opts).map_err(to_py_err)?;
-            return Ok(PyMps {
+            let mut out = PyMps {
                 inner: MpsInner::Qubit(mps),
                 rng: rng_from_seed(seed),
-            });
+            };
+            if gpu {
+                out.set_gpu(true)?;
+            }
+            return Ok(out);
         }
         let mut q = QuditMps::product_state(&dims, &indices).map_err(to_py_err)?;
         q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
-        Ok(PyMps {
+        let mut out = PyMps {
             inner: MpsInner::Qudit(q),
             rng: rng_from_seed(seed),
-        })
+        };
+        if gpu {
+            out.set_gpu(true)?;
+        }
+        Ok(out)
     }
 
     /// Construct from per-site 3D NumPy tensors `(chi_L, d_i, chi_R)`.
@@ -375,7 +394,8 @@ impl PyMps {
     /// A random normalised MPS with bonds up to `bond`. Accepts either
     /// `n_qubits` (`int`) or mixed-dimension `dims` (`Sequence[int]`).
     #[staticmethod]
-    #[pyo3(signature = (n_qubits, bond=8, seed=0, max_bond=64, cutoff=1e-14, real=true))]
+    #[pyo3(signature = (n_qubits, bond=8, seed=0, max_bond=64, cutoff=1e-14, real=true, *, gpu=false))]
+    #[allow(clippy::too_many_arguments)]
     fn random(
         py: Python<'_>,
         n_qubits: CircuitSpec,
@@ -384,6 +404,7 @@ impl PyMps {
         max_bond: usize,
         cutoff: f64,
         real: bool,
+        gpu: bool,
     ) -> PyResult<Self> {
         if bond == 0 {
             return Err(PyValueError::new_err("need at least one bond"));
@@ -412,10 +433,14 @@ impl PyMps {
                 }
             }
         };
-        Ok(PyMps {
+        let mut out = PyMps {
             inner,
             rng: rng_from_seed(Some(seed)),
-        })
+        };
+        if gpu {
+            out.set_gpu(true)?;
+        }
+        Ok(out)
     }
 
     /// Find the ground state of `hamiltonian` (`PauliSum`, `Operator`,
@@ -1052,6 +1077,28 @@ impl PyMps {
         })
     }
 
+    /// Apply any linear operator (`PauliSum`, `Operator`, `MPO`, Pauli label,
+    /// or term list) via Stoudenmire-White zip-up contraction, returning `O|ψ⟩`.
+    #[pyo3(signature = (operator, max_bond=None, cutoff=0.0))]
+    fn apply_operator(
+        &self,
+        py: Python<'_>,
+        operator: Observable,
+        max_bond: Option<usize>,
+        cutoff: f64,
+    ) -> PyResult<Self> {
+        let q = self.inner.as_qudit_clone()?;
+        let h = operator.into_mpo(&q.dims())?;
+        let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
+        let out = py
+            .detach(|| q.apply_mpo(&h, mb, cutoff))
+            .map_err(to_py_err)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(out),
+            rng: self.rng.clone(),
+        })
+    }
+
     /// Krylov global subspace expansion (zero state perturbation).
     #[pyo3(signature = (mpo, eps=1e-5, max_bond=None))]
     fn enrich_krylov(
@@ -1271,7 +1318,7 @@ struct PyPeriodicMps {
 impl PyPeriodicMps {
     /// `|0…0⟩` on a periodic ring of `n_qubits` qubits.
     #[new]
-    #[pyo3(signature = (n_qubits, max_bond=64, cutoff=1e-14, transfer_rank=None, transfer_cutoff=1e-12, seed=None))]
+    #[pyo3(signature = (n_qubits, max_bond=64, cutoff=1e-14, transfer_rank=None, transfer_cutoff=1e-12, seed=None, *, gpu=false))]
     fn new(
         n_qubits: usize,
         max_bond: usize,
@@ -1279,6 +1326,7 @@ impl PyPeriodicMps {
         transfer_rank: Option<usize>,
         transfer_cutoff: f64,
         seed: Option<u64>,
+        gpu: bool,
     ) -> PyResult<Self> {
         if n_qubits == 0 {
             return Err(PyValueError::new_err(
@@ -1293,30 +1341,43 @@ impl PyPeriodicMps {
         let mut inner = PeriodicMps::zero(n_qubits, options(max_bond, cutoff)?);
         inner.set_transfer_rank(transfer_rank);
         inner.set_transfer_cutoff(transfer_cutoff);
-        Ok(PyPeriodicMps {
+        let mut pmps = PyPeriodicMps {
             inner,
             rng: rng_from_seed(seed),
-        })
+        };
+        if gpu {
+            pmps.set_gpu(true)?;
+        }
+        Ok(pmps)
     }
 
     /// Run `circuit` on `|0…0⟩` on the periodic ring.
+    ///
+    /// Pass `encoding="binary"` or `"gray"` to lower a mixed-dimension circuit
+    /// to pure qubits automatically.
     #[staticmethod]
-    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None))]
+    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None, *, gpu=false, encoding=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         max_bond: usize,
         cutoff: f64,
         seed: Option<u64>,
+        gpu: bool,
+        encoding: Option<&str>,
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
-        let circ = &circuit.inner;
-        Ok(PyPeriodicMps {
+        let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
+        let mut pmps = PyPeriodicMps {
             inner: py
-                .detach(|| PeriodicMps::from_circuit(circ, opts))
+                .detach(|| PeriodicMps::from_circuit(&circ, opts))
                 .map_err(to_py_err)?,
             rng: rng_from_seed(seed),
-        })
+        };
+        if gpu {
+            pmps.set_gpu(true)?;
+        }
+        Ok(pmps)
     }
 
     /// Wrap an open-boundary `MPS` as a `PeriodicMPS` with seam bond dimension 1.
@@ -1337,7 +1398,7 @@ impl PyPeriodicMps {
     /// A random normalised periodic MPS with bond dimension `bond` on every
     /// ring bond (including the `(n - 1, 0)` seam bond).
     #[staticmethod]
-    #[pyo3(signature = (n_qubits, bond=4, seed=0, max_bond=64, cutoff=1e-14))]
+    #[pyo3(signature = (n_qubits, bond=4, seed=0, max_bond=64, cutoff=1e-14, *, gpu=false))]
     fn random(
         py: Python<'_>,
         n_qubits: usize,
@@ -1345,15 +1406,20 @@ impl PyPeriodicMps {
         seed: u64,
         max_bond: usize,
         cutoff: f64,
+        gpu: bool,
     ) -> PyResult<Self> {
         if n_qubits == 0 || bond == 0 {
             return Err(PyValueError::new_err("need at least one qubit and bond"));
         }
         let opts = options(max_bond, cutoff)?;
-        Ok(PyPeriodicMps {
+        let mut pmps = PyPeriodicMps {
             inner: py.detach(|| PeriodicMps::random(n_qubits, bond, seed, opts)),
             rng: rng_from_seed(Some(seed)),
-        })
+        };
+        if gpu {
+            pmps.set_gpu(true)?;
+        }
+        Ok(pmps)
     }
 
     /// Find the ground state of `hamiltonian` on the periodic ring by two-site
@@ -1454,6 +1520,12 @@ impl PyPeriodicMps {
     /// entry being the `(n - 1, 0)` seam bond).
     #[getter]
     fn bond_dimensions(&self) -> Vec<usize> {
+        self.inner.bond_dimensions()
+    }
+
+    /// Alias for `bond_dimensions`.
+    #[getter]
+    fn bond_dims(&self) -> Vec<usize> {
         self.inner.bond_dimensions()
     }
 

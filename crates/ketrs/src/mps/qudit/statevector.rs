@@ -178,6 +178,48 @@ impl QuditStatevector {
         }
     }
 
+    /// The `k` lowest eigenstates of a Hermitian `mpo` in increasing energy, by
+    /// matrix-free Lanczos with deflation (real `f64` fast-path when
+    /// `mpo.is_real()`).
+    pub fn lowest_eigenstates(
+        mpo: &QuditMpo,
+        k: usize,
+        options: &EigenOptions,
+    ) -> Result<Vec<crate::statevector::Eigenstate<Self>>, Error> {
+        let dims = mpo.site_dims();
+        let total = validate_dims(&dims)?;
+        let op = StatevectorMpoOp { mpo };
+        if mpo.is_real() {
+            Ok(
+                crate::statevector::eigen::lowest_eigenvectors(&op, total, k, options)?
+                    .into_iter()
+                    .map(|(energy, amps, residual)| crate::statevector::Eigenstate {
+                        energy,
+                        state: QuditStatevector {
+                            dims: dims.clone(),
+                            storage: SvStorage::Real(amps),
+                        },
+                        residual,
+                    })
+                    .collect(),
+            )
+        } else {
+            Ok(
+                crate::statevector::eigen::lowest_eigenvectors(&op, total, k, options)?
+                    .into_iter()
+                    .map(|(energy, amps, residual)| crate::statevector::Eigenstate {
+                        energy,
+                        state: QuditStatevector {
+                            dims: dims.clone(),
+                            storage: SvStorage::Complex(amps),
+                        },
+                        residual,
+                    })
+                    .collect(),
+            )
+        }
+    }
+
     /// Apply every operation in `circuit` to this state in place.
     pub fn run(&mut self, circuit: &Circuit) -> Result<&mut Self, Error> {
         circuit.check_unitary()?;

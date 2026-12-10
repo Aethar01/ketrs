@@ -92,6 +92,18 @@ impl<T: Scalar> SectorState<T> {
         Ok(SectorState { basis, amps })
     }
 
+    /// Run a sector-conserving `circuit` starting from computational basis
+    /// state `state` inside `basis`.
+    pub fn from_circuit(
+        basis: Arc<SectorBasis>,
+        state: usize,
+        circuit: &Circuit,
+    ) -> Result<Self, Error> {
+        let mut s = Self::basis_state(basis, state)?;
+        s.run(circuit)?;
+        Ok(s)
+    }
+
     /// The part of `state` inside the sector (not renormalised).
     pub fn from_dense(basis: Arc<SectorBasis>, state: &DenseState<T>) -> Result<Self, Error> {
         if state.n_qubits() != basis.n_qubits() {

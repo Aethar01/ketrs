@@ -1,7 +1,8 @@
 //! Python bindings for density matrices and noise.
 
 use super::{
-    Observable, PyCircuit, PyStatevector, State, SvInner, is_writeable, rng_from_seed, to_py_err,
+    Observable, PyCircuit, PyStatevector, State, SvInner, is_writeable, maybe_lower_circuit,
+    rng_from_seed, to_py_err,
 };
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -178,6 +179,36 @@ impl PyDensityMatrix {
         }
     }
 
+    /// Run `circuit` on `|0…0⟩⟨0…0|`, optionally applying `noise` after every gate.
+    ///
+    /// Pass `encoding="binary"` or `"gray"` to lower a mixed-dimension circuit
+    /// to pure qubits automatically.
+    #[staticmethod]
+    #[pyo3(signature = (circuit, noise=None, seed=None, encoding=None))]
+    fn from_circuit(
+        py: Python<'_>,
+        circuit: PyRef<'_, PyCircuit>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
+        seed: Option<u64>,
+        encoding: Option<&str>,
+    ) -> PyResult<Self> {
+        let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
+        let inner = match noise {
+            Some(noise) => {
+                let n = &noise.inner;
+                py.detach(|| DensityMatrix::from_noisy_circuit(&circ, n))
+                    .map_err(to_py_err)?
+            }
+            None => py
+                .detach(|| DensityMatrix::from_circuit(&circ))
+                .map_err(to_py_err)?,
+        };
+        Ok(PyDensityMatrix {
+            inner,
+            rng: rng_from_seed(seed),
+        })
+    }
+
     /// |ψ⟩⟨ψ| for a complex statevector.
     #[staticmethod]
     #[pyo3(signature = (state, seed=None))]
@@ -242,13 +273,26 @@ impl PyDensityMatrix {
         format!("DensityMatrix(n_qubits={})", self.inner.n_qubits())
     }
 
-    /// Apply a unitary circuit: ρ → UρU†.
-    fn run(&mut self, py: Python<'_>, circuit: PyRef<'_, PyCircuit>) -> PyResult<()> {
+    /// Apply a unitary circuit (`ρ → UρU†`), or with `noise` apply per-gate
+    /// noise channels after every gate.
+    #[pyo3(signature = (circuit, noise=None))]
+    fn run(
+        &mut self,
+        py: Python<'_>,
+        circuit: PyRef<'_, PyCircuit>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
+    ) -> PyResult<()> {
         let (rho, circ) = (&mut self.inner, &circuit.inner);
-        py.detach(|| rho.run(circ)).map_err(to_py_err)
+        match noise {
+            Some(noise) => {
+                let n = &noise.inner;
+                py.detach(|| rho.run_noisy(circ, n)).map_err(to_py_err)
+            }
+            None => py.detach(|| rho.run(circ)).map_err(to_py_err),
+        }
     }
 
-    /// Run `circuit` with `noise` after every gate.
+    /// Alias for `run(circuit, noise=noise)`.
     fn run_noisy(
         &mut self,
         py: Python<'_>,
@@ -310,6 +354,13 @@ impl PyDensityMatrix {
             ));
         };
         py.detach(|| self.inner.fidelity(psi)).map_err(to_py_err)
+    }
+
+    /// Draw `shots` basis-state indices without modifying the density matrix.
+    fn sample<'py>(&mut self, py: Python<'py>, shots: usize) -> Bound<'py, PyArray1<usize>> {
+        let Self { inner, rng } = self;
+        let samples = py.detach(|| inner.sample(shots, rng));
+        PyArray1::from_vec(py, samples)
     }
 
     /// Counts of `shots` measurements of every qubit, as bitstrings with

@@ -773,9 +773,21 @@ impl PyQuditMpo {
         self.inner.site_dims()
     }
 
+    /// Alias for `site_dims` (matching `Circuit.dims`, `Statevector.dims`, `MPS.dims`, `Operator.dims`).
+    #[getter]
+    fn dims(&self) -> Vec<usize> {
+        self.inner.site_dims()
+    }
+
     /// Interior MPO bond dimensions (length `n_sites - 1`).
     #[getter]
     fn bond_dims(&self) -> Vec<usize> {
+        self.inner.bond_dims()
+    }
+
+    /// Alias for `bond_dims` (matching `MPS.bond_dimensions`).
+    #[getter]
+    fn bond_dimensions(&self) -> Vec<usize> {
         self.inner.bond_dims()
     }
 

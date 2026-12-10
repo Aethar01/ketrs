@@ -330,6 +330,24 @@ impl DensityMatrix {
         }
     }
 
+    /// Run a unitary `circuit` starting from `|0…0⟩⟨0…0|`.
+    pub fn from_circuit(circuit: &Circuit) -> Result<Self, Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
+        circuit.check_unitary()?;
+        let mut dm = DensityMatrix::zero(circuit.n_qubits());
+        dm.run(circuit)?;
+        Ok(dm)
+    }
+
+    /// Run `circuit` with `noise` after every gate, starting from `|0…0⟩⟨0…0|`.
+    pub fn from_noisy_circuit(circuit: &Circuit, noise: &NoiseModel) -> Result<Self, Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
+        circuit.check_unitary()?;
+        let mut dm = DensityMatrix::zero(circuit.n_qubits());
+        dm.run_noisy(circuit, noise)?;
+        Ok(dm)
+    }
+
     /// The pure state `|ψ⟩⟨ψ|`.
     pub fn from_statevector(psi: &Statevector) -> Self {
         let a = psi.amplitudes();
