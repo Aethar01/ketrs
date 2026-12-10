@@ -5,14 +5,16 @@ use super::{PyParameter, is_writeable, rng_from_seed, to_py_err};
 use ketrs::Complex64 as C64;
 use ketrs::cv::{
     Arg, BosonSampleOptions, BosonSampler, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel,
-    CvPlan, FixedNFockState, FockDensityMatrix, FockState, GaussianMixture, GaussianState,
+    CvPlan, CvState, FixedNFockState, FockDensityMatrix, FockState, GaussianMixture, GaussianState,
     HybridCircuit, HybridState, Measured, Measurement, MixtureOptions, ModeCircuit, ModeGate,
     ModeOp, ModeState, PlanOptions, TbiMeasure, TbiOptions, TwoModeGate, WindowSampler,
-    hafnian as rust_hafnian, hafnian_repeated as rust_hafnian_repeated,
-    loop_hafnian as rust_loop_hafnian, loop_hafnian_batch as rust_loop_hafnian_batch,
+    estimate_cutoff, estimate_hybrid_cutoff, hafnian as rust_hafnian,
+    hafnian_repeated as rust_hafnian_repeated, loop_hafnian as rust_loop_hafnian,
+    loop_hafnian_batch as rust_loop_hafnian_batch,
     loop_hafnian_repeated as rust_loop_hafnian_repeated, permanent as rust_permanent,
-    plan_circuit as rust_plan_circuit, pseudo_pnr as rust_pseudo_pnr,
-    sample_gbs_pnr as rust_sample_gbs_pnr, sample_gbs_threshold as rust_sample_gbs_threshold,
+    plan_circuit as rust_plan_circuit, pseudo_pnr as rust_pseudo_pnr, run_cv as rust_run_cv,
+    sample_cv as rust_sample_cv, sample_gbs_pnr as rust_sample_gbs_pnr,
+    sample_gbs_threshold as rust_sample_gbs_threshold,
     time_bin_interferometer as rust_time_bin_interferometer,
     time_bin_unitary as rust_time_bin_unitary, torontonian as rust_torontonian,
 };
@@ -850,11 +852,31 @@ impl PyGaussianState {
         })
     }
 
-    /// Run one shot of a bound Gaussian `ModeCircuit` (with homodyne/heterodyne
-    /// measurements and feed-forward), returning `(state, results)`.
+    /// Apply `circuit`'s operations to this state in place. Returns `None` if
+    /// measurement-free, or a 1-D `float64` array of measurement results.
+    fn run<'py>(
+        &mut self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    /// Run one shot of a bound Gaussian `ModeCircuit` from its `set_input`
+    /// states (with homodyne/heterodyne measurements and feed-forward),
+    /// returning `(state, results)`.
     #[staticmethod]
     #[pyo3(signature = (circuit, seed=None))]
-    fn run<'py>(
+    fn run_trajectory<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
         seed: Option<u64>,
@@ -1443,11 +1465,30 @@ impl PyFixedNFockState {
         })
     }
 
-    /// Run one shot of a bound photon-number-conserving circuit with PNR /
-    /// threshold measurements and feed-forward.
+    /// Apply `circuit`'s operations to this state in place. Returns `None` if
+    /// measurement-free, or a 1-D `float64` array of measurement results.
+    fn run<'py>(
+        &mut self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    /// Run one shot of a bound photon-number-conserving circuit from its
+    /// `set_input` states with PNR / threshold measurements and feed-forward.
     #[staticmethod]
     #[pyo3(signature = (circuit, seed=None))]
-    fn run<'py>(
+    fn run_trajectory<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
         seed: Option<u64>,
@@ -1638,14 +1679,15 @@ impl PyFockState {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, seed=None))]
+    #[pyo3(signature = (circuit, cutoff=None, seed=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let inner = py
             .detach(|| FockState::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
@@ -1655,15 +1697,35 @@ impl PyFockState {
         })
     }
 
-    #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, seed=None))]
+    /// Apply `circuit`'s operations to this state in place. Returns `None` if
+    /// measurement-free, or a 1-D `float64` array of measurement results.
     fn run<'py>(
+        &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (circuit, cutoff=None, seed=None))]
+    fn run_trajectory<'py>(
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<(Self, Bound<'py, PyArray1<f64>>)> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let mut rng = rng_from_seed(seed);
         let (inner, results) = py
             .detach(|| FockState::run(circ, cutoff, &mut rng))
@@ -1672,15 +1734,16 @@ impl PyFockState {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, shots, seed=None))]
+    #[pyo3(signature = (circuit, shots, cutoff=None, seed=None))]
     fn sample_circuit<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
         shots: usize,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
         let flat = py
@@ -1971,16 +2034,24 @@ impl PyFockDensityMatrix {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (circuit, cutoff=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+        cutoff: Option<usize>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let inner = py
             .detach(|| FockDensityMatrix::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
         Ok(PyFockDensityMatrix { inner })
+    }
+
+    /// Apply a bound, measurement-free `ModeCircuit` to this density matrix in place.
+    fn run(&mut self, py: Python<'_>, circuit: PyRef<'_, PyModeCircuit>) -> PyResult<()> {
+        let (dm, circ) = (&mut self.inner, &circuit.inner);
+        py.detach(|| dm.apply_circuit(circ)).map_err(to_py_err)
     }
 
     #[getter]
@@ -1999,6 +2070,11 @@ impl PyFockDensityMatrix {
     }
 
     fn matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
+        self.to_matrix(py)
+    }
+
+    /// Return the density matrix as a 2-D complex NumPy array.
+    fn to_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
         let dim = self.inner.dim();
         PyArray1::from_slice(py, self.inner.matrix()).reshape([dim, dim])
     }
@@ -2074,15 +2150,16 @@ impl PyWindowSampler {
     /// Sample `shots` independent measurement trajectories using the sliding
     /// window cutoff Fock engine, returning shape `(shots, n_results)`.
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, shots, seed=None))]
+    #[pyo3(signature = (circuit, shots, cutoff=None, seed=None))]
     fn sample<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
         shots: usize,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
         let flat = py
@@ -2580,11 +2657,31 @@ impl PyGaussianMixture {
         })
     }
 
-    /// Run one shot of a bound Gaussian `ModeCircuit` (with homodyne/heterodyne
-    /// measurements and feed-forward), returning `(state, results)`.
+    /// Apply `circuit`'s operations to this mixture in place. Returns `None` if
+    /// measurement-free, or a 1-D `float64` array of measurement results.
+    fn run<'py>(
+        &mut self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    /// Run one shot of a bound Gaussian `ModeCircuit` from its `set_input`
+    /// states (with homodyne/heterodyne measurements and feed-forward),
+    /// returning `(state, results)`.
     #[staticmethod]
     #[pyo3(signature = (circuit, prune_tol=1e-6, merge_tol=1e-9, fock_step=1e-3, seed=None))]
-    fn run<'py>(
+    fn run_trajectory<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
         prune_tol: f64,
@@ -2879,16 +2976,17 @@ impl PyBosonicMps {
 
     /// Run a bound, measurement-free `ModeCircuit` in the Bosonic MPS representation.
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, max_bond=64, cutoff_tol=1e-10, seed=None))]
+    #[pyo3(signature = (circuit, cutoff=None, max_bond=64, cutoff_tol=1e-10, seed=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+        cutoff: Option<usize>,
         max_bond: usize,
         cutoff_tol: f64,
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let opts = BosonicMpsOptions {
             max_bond,
             cutoff_tol,
@@ -2902,18 +3000,39 @@ impl PyBosonicMps {
         })
     }
 
-    /// Run one shot of a bound `ModeCircuit` with measurements & feed-forward.
-    #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, max_bond=64, cutoff_tol=1e-10, seed=None))]
+    /// Apply `circuit`'s operations to this MPS in place. Returns `None` if
+    /// measurement-free, or a 1-D `float64` array of measurement results.
     fn run<'py>(
+        &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    /// Run one shot of a bound `ModeCircuit` from its `set_input` states with
+    /// measurements & feed-forward.
+    #[staticmethod]
+    #[pyo3(signature = (circuit, cutoff=None, max_bond=64, cutoff_tol=1e-10, seed=None))]
+    fn run_trajectory<'py>(
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+        cutoff: Option<usize>,
         max_bond: usize,
         cutoff_tol: f64,
         seed: Option<u64>,
     ) -> PyResult<(Self, Bound<'py, PyArray1<f64>>)> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let opts = BosonicMpsOptions {
             max_bond,
             cutoff_tol,
@@ -2927,17 +3046,18 @@ impl PyBosonicMps {
 
     /// Sample `shots` independent measurement trajectories, returning shape `(shots, n_results)`.
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, shots, max_bond=64, cutoff_tol=1e-10, seed=None))]
+    #[pyo3(signature = (circuit, shots, cutoff=None, max_bond=64, cutoff_tol=1e-10, seed=None))]
     fn sample_circuit<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
         shots: usize,
+        cutoff: Option<usize>,
         max_bond: usize,
         cutoff_tol: f64,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let n_res = circ.n_results();
         let opts = BosonicMpsOptions {
             max_bond,
@@ -2965,6 +3085,11 @@ impl PyBosonicMps {
 
     #[getter]
     fn bond_dims(&self) -> Vec<usize> {
+        self.inner.bond_dims()
+    }
+
+    #[getter]
+    fn bond_dimensions(&self) -> Vec<usize> {
         self.inner.bond_dims()
     }
 
@@ -3231,6 +3356,43 @@ impl PyCvPlan {
         self.inner.window_width
     }
 
+    /// Execute a measurement-free `ModeCircuit` using this plan, returning the
+    /// planned state object (`GaussianState`, `GaussianMixture`, `FixedNFockState`,
+    /// `FockState`, `FockDensityMatrix`, or `BosonicMps`).
+    #[pyo3(signature = (circuit, seed=None))]
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+        seed: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let circ = &circuit.inner;
+        let state = py.detach(|| self.inner.run(circ)).map_err(to_py_err)?;
+        wrap_cv_state(py, state, seed)
+    }
+
+    /// Sample `shots` trajectories from `circuit` using this plan, returning
+    /// shape `(shots, n_results)`.
+    #[pyo3(signature = (circuit, shots, seed=None))]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyModeCircuit>,
+        shots: usize,
+        seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let circ = &circuit.inner;
+        let n_res = circ.n_results();
+        let mut rng = rng_from_seed(seed);
+        let flat = py
+            .detach(|| {
+                let rows = self.inner.sample(circ, shots, &mut rng)?;
+                Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+            })
+            .map_err(to_py_err)?;
+        PyArray1::from_vec(py, flat).reshape([shots, n_res])
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "CvPlan(backend={:?}, cutoff={:?}, max_bond={:?}, window_width={:?}, reason={:?})",
@@ -3271,6 +3433,122 @@ fn plan_circuit(
     })
 }
 
+fn wrap_cv_state(py: Python<'_>, state: CvState, seed: Option<u64>) -> PyResult<Py<PyAny>> {
+    match state {
+        CvState::Gaussian(inner) => Ok(Py::new(
+            py,
+            PyGaussianState {
+                inner,
+                rng: rng_from_seed(seed),
+            },
+        )?
+        .into_any()),
+        CvState::GaussianMixture(inner) => Ok(Py::new(
+            py,
+            PyGaussianMixture {
+                inner,
+                rng: rng_from_seed(seed),
+            },
+        )?
+        .into_any()),
+        CvState::FixedN(inner) => Ok(Py::new(
+            py,
+            PyFixedNFockState {
+                inner,
+                rng: rng_from_seed(seed),
+            },
+        )?
+        .into_any()),
+        CvState::Fock(inner) => Ok(Py::new(
+            py,
+            PyFockState {
+                inner,
+                rng: rng_from_seed(seed),
+            },
+        )?
+        .into_any()),
+        CvState::FockDensityMatrix(inner) => {
+            Ok(Py::new(py, PyFockDensityMatrix { inner })?.into_any())
+        }
+        CvState::BosonicMps(inner) => Ok(Py::new(
+            py,
+            PyBosonicMps {
+                inner,
+                rng: rng_from_seed(seed),
+            },
+        )?
+        .into_any()),
+    }
+}
+
+/// Automatically plan and execute a measurement-free `ModeCircuit`, returning
+/// the simulated CV state object (`GaussianState`, `GaussianMixture`,
+/// `FixedNFockState`, `FockState`, `FockDensityMatrix`, or `BosonicMps`).
+#[pyfunction]
+#[pyo3(signature = (circuit, *, cutoff=None, max_bond=64, tolerance=1e-6, prefer_backend=None, seed=None))]
+fn run_cv(
+    py: Python<'_>,
+    circuit: PyRef<'_, PyModeCircuit>,
+    cutoff: Option<usize>,
+    max_bond: usize,
+    tolerance: f64,
+    prefer_backend: Option<&str>,
+    seed: Option<u64>,
+) -> PyResult<Py<PyAny>> {
+    let prefer = match prefer_backend {
+        Some(name) => Some(CvBackend::parse(name).map_err(to_py_err)?),
+        None => None,
+    };
+    let opts = PlanOptions {
+        cutoff,
+        max_bond,
+        tolerance,
+        sampling: false,
+        prefer_backend: prefer,
+    };
+    let circ = &circuit.inner;
+    let state = py.detach(|| rust_run_cv(circ, &opts)).map_err(to_py_err)?;
+    wrap_cv_state(py, state, seed)
+}
+
+/// Automatically plan and sample `shots` trajectories from a `ModeCircuit`,
+/// returning shape `(shots, n_results)`.
+#[pyfunction]
+#[pyo3(signature = (circuit, shots, *, cutoff=None, max_bond=64, tolerance=1e-6, prefer_backend=None, seed=None))]
+#[allow(clippy::too_many_arguments)]
+fn sample_cv<'py>(
+    py: Python<'py>,
+    circuit: PyRef<'_, PyModeCircuit>,
+    shots: usize,
+    cutoff: Option<usize>,
+    max_bond: usize,
+    tolerance: f64,
+    prefer_backend: Option<&str>,
+    seed: Option<u64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let prefer = match prefer_backend {
+        Some(name) => Some(CvBackend::parse(name).map_err(to_py_err)?),
+        None => None,
+    };
+    let opts = PlanOptions {
+        cutoff,
+        max_bond,
+        tolerance,
+        sampling: true,
+        prefer_backend: prefer,
+    };
+    let circ = &circuit.inner;
+    let n_res = circ.n_results();
+    let mut rng = rng_from_seed(seed);
+    let flat = py
+        .detach(|| {
+            let rows = rust_sample_cv(circ, shots, &opts, &mut rng)?;
+            Ok::<_, ketrs::Error>(flatten_rows(rows, shots, n_res))
+        })
+        .map_err(to_py_err)?;
+    PyArray1::from_vec(py, flat).reshape([shots, n_res])
+}
+
 /// Cutoff Fock statevector resident in Vulkan GPU VRAM (double precision).
 #[cfg(feature = "gpu")]
 #[pyclass(name = "GpuFockState", module = "ketrs", unsendable)]
@@ -3293,13 +3571,15 @@ impl PyGpuFockState {
 
     /// Run a bound, measurement-free `ModeCircuit` completely on the GPU in one batch.
     #[staticmethod]
+    #[pyo3(signature = (circuit, cutoff=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyModeCircuit>,
-        cutoff: usize,
+        cutoff: Option<usize>,
     ) -> PyResult<Self> {
         let ctx = py.detach(super::gpu::context)?;
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let inner = py
             .detach(|| GpuFockState::from_circuit(&ctx, circ, cutoff))
             .map_err(to_py_err)?;
@@ -3307,15 +3587,10 @@ impl PyGpuFockState {
     }
 
     /// Apply a bound, measurement-free `ModeCircuit` to this VRAM state in one batch.
-    fn run<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        py: Python<'py>,
-        circuit: PyRef<'_, PyModeCircuit>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
+    fn run(&mut self, py: Python<'_>, circuit: PyRef<'_, PyModeCircuit>) -> PyResult<()> {
         let circ = &circuit.inner;
-        let inner = &mut slf.inner;
-        py.detach(|| inner.run(circ)).map_err(to_py_err)?;
-        Ok(slf)
+        let inner = &mut self.inner;
+        py.detach(|| inner.run(circ)).map_err(to_py_err)
     }
 
     #[getter]
@@ -3944,14 +4219,15 @@ impl PyHybridState {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, seed=None))]
+    #[pyo3(signature = (circuit, cutoff=None, seed=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyHybridCircuit>,
-        cutoff: usize,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_hybrid_cutoff(circ));
         let inner = py
             .detach(|| HybridState::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
@@ -3961,15 +4237,35 @@ impl PyHybridState {
         })
     }
 
-    #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, seed=None))]
+    /// Apply `circuit`'s operations to this hybrid state in place. Returns `None`
+    /// if measurement-free, or a 1-D `float64` array of measurement results.
     fn run<'py>(
+        &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyHybridCircuit>,
-        cutoff: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let results = py
+            .detach(|| inner.apply_circuit(circ, rng))
+            .map_err(to_py_err)?;
+        if circ.n_results() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PyArray1::from_vec(py, results)))
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (circuit, cutoff=None, seed=None))]
+    fn run_trajectory<'py>(
+        py: Python<'py>,
+        circuit: PyRef<'_, PyHybridCircuit>,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<(Self, Bound<'py, PyArray1<f64>>)> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_hybrid_cutoff(circ));
         let mut rng = rng_from_seed(seed);
         let (inner, results) = py
             .detach(|| HybridState::run(circ, cutoff, &mut rng))
@@ -3981,15 +4277,16 @@ impl PyHybridState {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (circuit, cutoff, shots, seed=None))]
+    #[pyo3(signature = (circuit, shots, cutoff=None, seed=None))]
     fn sample_circuit<'py>(
         py: Python<'py>,
         circuit: PyRef<'_, PyHybridCircuit>,
-        cutoff: usize,
         shots: usize,
+        cutoff: Option<usize>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let circ = &circuit.inner;
+        let cutoff = cutoff.unwrap_or_else(|| estimate_hybrid_cutoff(circ));
         let n_res = circ.n_results();
         let mut rng = rng_from_seed(seed);
         let flat = py
@@ -4560,6 +4857,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(permanent_gpu, m)?)?;
     }
     m.add_function(wrap_pyfunction!(plan_circuit, m)?)?;
+    m.add_function(wrap_pyfunction!(run_cv, m)?)?;
+    m.add_function(wrap_pyfunction!(sample_cv, m)?)?;
     m.add_function(wrap_pyfunction!(hafnian, m)?)?;
     m.add_function(wrap_pyfunction!(loop_hafnian, m)?)?;
     m.add_function(wrap_pyfunction!(hafnian_repeated, m)?)?;

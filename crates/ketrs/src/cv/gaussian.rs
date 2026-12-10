@@ -173,6 +173,31 @@ impl GaussianState {
         Ok((state, results))
     }
 
+    /// Apply every operation in a bound Gaussian `circuit` to this state in
+    /// place (ignoring the circuit's initial `set_input` states), returning any
+    /// measurement results.
+    pub fn apply_circuit<R: Rng + ?Sized>(
+        &mut self,
+        circuit: &ModeCircuit,
+        rng: &mut R,
+    ) -> Result<Vec<f64>, Error> {
+        if circuit.n_modes() != self.n_modes {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} modes, expected {}",
+                circuit.n_modes(),
+                self.n_modes
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
+        let mut results = Vec::with_capacity(circuit.n_results());
+        self.run_ops(circuit.ops(), &mut results, rng)?;
+        Ok(results)
+    }
+
     /// Sample `shots` independent measurement trajectories from a bound
     /// Gaussian circuit.
     ///

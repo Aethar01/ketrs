@@ -911,6 +911,25 @@ impl HybridState {
         Ok((st, results))
     }
 
+    /// Apply every operation in `circuit` to this hybrid state in place
+    /// (ignoring the circuit's initial `set_mode_input` states), returning any
+    /// measurement results.
+    pub fn apply_circuit<R: Rng + ?Sized>(
+        &mut self,
+        circuit: &HybridCircuit,
+        rng: &mut R,
+    ) -> Result<Vec<f64>, Error> {
+        if circuit.n_qubits != self.n_qubits || circuit.n_modes != self.n_modes {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has ({} qubits, {} modes), expected ({}, {})",
+                circuit.n_qubits, circuit.n_modes, self.n_qubits, self.n_modes
+            )));
+        }
+        let mut results = Vec::with_capacity(circuit.n_results);
+        self.run_ops(&circuit.ops, &mut results, rng)?;
+        Ok(results)
+    }
+
     /// Sample `shots` independent measurement trajectories from `circuit`,
     /// reusing the unitary prefix before the first measurement.
     pub fn sample<R: Rng + ?Sized>(

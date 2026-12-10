@@ -243,6 +243,31 @@ impl FixedNFockState {
         Ok((state, results))
     }
 
+    /// Apply every operation in a bound photon-number-conserving `circuit` to
+    /// this state in place (ignoring the circuit's initial `set_input` states),
+    /// returning any measurement results.
+    pub fn apply_circuit<R: Rng + ?Sized>(
+        &mut self,
+        circuit: &ModeCircuit,
+        rng: &mut R,
+    ) -> Result<Vec<f64>, Error> {
+        if circuit.n_modes() != self.n_modes {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} modes, expected {}",
+                circuit.n_modes(),
+                self.n_modes
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
+        let mut results = Vec::with_capacity(circuit.n_results());
+        self.run_ops(circuit.ops(), &mut results, rng)?;
+        Ok(results)
+    }
+
     /// Sample `shots` independent measurement outcomes from a bound
     /// photon-number-conserving circuit.
     ///
@@ -1131,7 +1156,7 @@ fn extract_fock_inputs(inputs: &[ModeState]) -> Result<Vec<usize>, Error> {
         .collect()
 }
 
-fn fuse_passive_op(u: &mut [C64], m: usize, op: &ModeOp) -> Result<(), Error> {
+pub(super) fn fuse_passive_op(u: &mut [C64], m: usize, op: &ModeOp) -> Result<(), Error> {
     match op {
         ModeOp::Gate {
             gate: ModeGate::Rotation { phi },

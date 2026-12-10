@@ -152,6 +152,31 @@ impl FockState {
         Ok((state, results))
     }
 
+    /// Apply every operation in a bound `circuit` to this state in place
+    /// (ignoring the circuit's initial `set_input` states), returning any
+    /// measurement results.
+    pub fn apply_circuit<R: Rng + ?Sized>(
+        &mut self,
+        circuit: &ModeCircuit,
+        rng: &mut R,
+    ) -> Result<Vec<f64>, Error> {
+        if circuit.n_modes() != self.n_modes {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} modes, expected {}",
+                circuit.n_modes(),
+                self.n_modes
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
+        let mut results = Vec::with_capacity(circuit.n_results());
+        self.run_ops(circuit.ops(), &mut results, rng)?;
+        Ok(results)
+    }
+
     /// Sample `shots` independent measurement trajectories from a bound circuit.
     ///
     /// Runs the unitary prefix before the first measurement once; uses a
@@ -1659,6 +1684,33 @@ impl FockDensityMatrix {
             dm.apply_op(op)?;
         }
         Ok(dm)
+    }
+
+    /// Apply every operation in a bound, measurement-free `circuit` to this
+    /// density matrix in place (ignoring the circuit's initial `set_input`
+    /// states).
+    pub fn apply_circuit(&mut self, circuit: &ModeCircuit) -> Result<(), Error> {
+        if circuit.n_modes() != self.n_modes {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} modes, expected {}",
+                circuit.n_modes(),
+                self.n_modes
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
+        if circuit.has_measurements() {
+            return Err(Error::InvalidArgument(
+                "FockDensityMatrix::apply_circuit requires a measurement-free circuit".into(),
+            ));
+        }
+        for op in circuit.ops() {
+            self.apply_op(op)?;
+        }
+        Ok(())
     }
 
     fn apply_op(&mut self, op: &ModeOp) -> Result<(), Error> {

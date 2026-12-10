@@ -29,7 +29,7 @@ def test_mode_circuit_parameters_and_feedforward():
 
     want_x = math.tanh(r_val) * 2.0 * 1.1 * math.cos(0.4)
     want_p = math.tanh(r_val) * 2.0 * 1.1 * math.sin(0.4)
-    state, res = ketrs.GaussianState.run(bound, seed=42)
+    state, res = ketrs.GaussianState.run_trajectory(bound, seed=42)
     assert res.shape == (2,)
     assert state.mean_x(2) == pytest.approx(want_x, abs=1e-11)
     assert state.mean_p(2) == pytest.approx(want_p, abs=1e-11)
@@ -200,7 +200,7 @@ def test_fock_sampling_homodyne_and_pnr_feedforward():
     c.beam_splitter(math.pi / 4.0, 0.0, 0, 1)
     m0 = c.measure_photons(0)
     c.displace(0.25 * m0, 0.0, 1)
-    st, res = ketrs.FockState.run(c, cutoff=12, seed=5)
+    st, res = ketrs.FockState.run_trajectory(c, cutoff=12, seed=5)
     assert res[0] in (0.0, 2.0)
     if res[0] == 2.0:
         assert st.mean_x(1) == pytest.approx(1.0, abs=1e-8)

@@ -60,7 +60,10 @@ pub use hybrid::{HybridCircuit, HybridOp, HybridState};
 pub use mixture::{GaussianMixture, MixtureOptions};
 pub use mps::{BosonicMps, BosonicMpsOptions};
 pub use noise::CvChannel;
-pub use planner::{CvBackend, CvPlan, PlanOptions, plan_circuit};
+pub use planner::{
+    CvBackend, CvPlan, CvState, PlanOptions, estimate_cutoff, estimate_hybrid_cutoff, plan_circuit,
+    run_cv, sample_cv,
+};
 pub use state::ModeState;
 pub use tbi::{TbiMeasure, TbiOptions, time_bin_interferometer, time_bin_unitary};
 pub use window::WindowSampler;

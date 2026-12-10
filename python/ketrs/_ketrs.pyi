@@ -1901,8 +1901,9 @@ class GaussianState:
     ) -> GaussianState: ...
     @staticmethod
     def from_circuit(circuit: ModeCircuit, seed: int | None = None) -> GaussianState: ...
+    def run(self, circuit: ModeCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
+    def run_trajectory(
         circuit: ModeCircuit, seed: int | None = None
     ) -> tuple[GaussianState, NDArray[np.float64]]: ...
     @staticmethod
@@ -1972,8 +1973,9 @@ class FixedNFockState:
     ) -> FixedNFockState: ...
     @staticmethod
     def from_circuit(circuit: ModeCircuit, seed: int | None = None) -> FixedNFockState: ...
+    def run(self, circuit: ModeCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
+    def run_trajectory(
         circuit: ModeCircuit, seed: int | None = None
     ) -> tuple[FixedNFockState, NDArray[np.float64]]: ...
     @staticmethod
@@ -2007,15 +2009,19 @@ class FockState:
     def __init__(self, n_modes: int, cutoff: int, seed: int | None = None) -> None: ...
     @staticmethod
     def from_circuit(
-        circuit: ModeCircuit, cutoff: int, seed: int | None = None
+        circuit: ModeCircuit, cutoff: int | None = None, seed: int | None = None
     ) -> FockState: ...
+    def run(self, circuit: ModeCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
-        circuit: ModeCircuit, cutoff: int, seed: int | None = None
+    def run_trajectory(
+        circuit: ModeCircuit, cutoff: int | None = None, seed: int | None = None
     ) -> tuple[FockState, NDArray[np.float64]]: ...
     @staticmethod
     def sample_circuit(
-        circuit: ModeCircuit, cutoff: int, shots: int, seed: int | None = None
+        circuit: ModeCircuit,
+        shots: int,
+        cutoff: int | None = None,
+        seed: int | None = None,
     ) -> NDArray[np.float64]: ...
     @property
     def n_modes(self) -> int: ...
@@ -2057,7 +2063,10 @@ class FockDensityMatrix:
     @staticmethod
     def from_state(state: FockState) -> FockDensityMatrix: ...
     @staticmethod
-    def from_circuit(circuit: ModeCircuit, cutoff: int) -> FockDensityMatrix: ...
+    def from_circuit(
+        circuit: ModeCircuit, cutoff: int | None = None
+    ) -> FockDensityMatrix: ...
+    def run(self, circuit: ModeCircuit) -> None: ...
     @property
     def n_modes(self) -> int: ...
     @property
@@ -2065,6 +2074,7 @@ class FockDensityMatrix:
     @property
     def dim(self) -> int: ...
     def matrix(self) -> NDArray[np.complex128]: ...
+    def to_matrix(self) -> NDArray[np.complex128]: ...
     def trace(self) -> float: ...
     def truncation_error(self) -> float: ...
     def purity(self) -> float: ...
@@ -2132,8 +2142,9 @@ class GaussianMixture:
         fock_step: float = 1e-3,
         seed: int | None = None,
     ) -> GaussianMixture: ...
+    def run(self, circuit: ModeCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
+    def run_trajectory(
         circuit: ModeCircuit,
         prune_tol: float = 1e-6,
         merge_tol: float = 1e-9,
@@ -2183,7 +2194,10 @@ class WindowSampler:
     def max_window_width(circuit: ModeCircuit) -> int: ...
     @staticmethod
     def sample(
-        circuit: ModeCircuit, cutoff: int, shots: int, seed: int | None = None
+        circuit: ModeCircuit,
+        shots: int,
+        cutoff: int | None = None,
+        seed: int | None = None,
     ) -> NDArray[np.float64]: ...
 
 def permanent(matrix: ComplexMatrix) -> complex:
@@ -2253,15 +2267,16 @@ class BosonicMps:
     @staticmethod
     def from_circuit(
         circuit: ModeCircuit,
-        cutoff: int,
+        cutoff: int | None = None,
         max_bond: int = 64,
         cutoff_tol: float = 1e-10,
         seed: int | None = None,
     ) -> BosonicMps: ...
+    def run(self, circuit: ModeCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
+    def run_trajectory(
         circuit: ModeCircuit,
-        cutoff: int,
+        cutoff: int | None = None,
         max_bond: int = 64,
         cutoff_tol: float = 1e-10,
         seed: int | None = None,
@@ -2269,8 +2284,8 @@ class BosonicMps:
     @staticmethod
     def sample_circuit(
         circuit: ModeCircuit,
-        cutoff: int,
         shots: int,
+        cutoff: int | None = None,
         max_bond: int = 64,
         cutoff_tol: float = 1e-10,
         seed: int | None = None,
@@ -2281,6 +2296,8 @@ class BosonicMps:
     def cutoff(self) -> int: ...
     @property
     def bond_dims(self) -> list[int]: ...
+    @property
+    def bond_dimensions(self) -> list[int]: ...
     @property
     def max_bond_dim(self) -> int: ...
     def norm_sqr(self) -> float: ...
@@ -2308,6 +2325,15 @@ class BosonicMps:
     def measure_heterodyne(self, mode: int) -> tuple[float, float]: ...
     def __repr__(self) -> str: ...
 
+CvState = (
+    GaussianState
+    | GaussianMixture
+    | FixedNFockState
+    | FockState
+    | FockDensityMatrix
+    | BosonicMps
+)
+
 class CvPlan:
     """Automatic backend selection output from `plan_circuit`."""
 
@@ -2321,6 +2347,14 @@ class CvPlan:
     def max_bond(self) -> int | None: ...
     @property
     def window_width(self) -> int | None: ...
+    def run(self, circuit: ModeCircuit, seed: int | None = None) -> CvState:
+        """Execute a measurement-free `ModeCircuit` using this plan."""
+        ...
+    def sample(
+        self, circuit: ModeCircuit, shots: int, seed: int | None = None
+    ) -> NDArray[np.float64]:
+        """Sample `shots` trajectories from `circuit` using this plan."""
+        ...
     def __repr__(self) -> str: ...
 
 def plan_circuit(
@@ -2334,13 +2368,40 @@ def plan_circuit(
     """Choose the fastest appropriate CV backend for `circuit`."""
     ...
 
+def run_cv(
+    circuit: ModeCircuit,
+    *,
+    cutoff: int | None = None,
+    max_bond: int = 64,
+    tolerance: float = 1e-6,
+    prefer_backend: str | None = None,
+    seed: int | None = None,
+) -> CvState:
+    """Automatically plan and execute a measurement-free `ModeCircuit`."""
+    ...
+
+def sample_cv(
+    circuit: ModeCircuit,
+    shots: int,
+    *,
+    cutoff: int | None = None,
+    max_bond: int = 64,
+    tolerance: float = 1e-6,
+    prefer_backend: str | None = None,
+    seed: int | None = None,
+) -> NDArray[np.float64]:
+    """Automatically plan and sample `shots` trajectories from a `ModeCircuit`."""
+    ...
+
 class GpuFockState:
     """Cutoff Fock statevector resident in Vulkan GPU VRAM (requires the `gpu` feature)."""
 
     def __init__(self, n_modes: int, cutoff: int) -> None: ...
     @staticmethod
-    def from_circuit(circuit: ModeCircuit, cutoff: int) -> GpuFockState: ...
-    def run(self, circuit: ModeCircuit) -> GpuFockState: ...
+    def from_circuit(
+        circuit: ModeCircuit, cutoff: int | None = None
+    ) -> GpuFockState: ...
+    def run(self, circuit: ModeCircuit) -> None: ...
     @property
     def n_modes(self) -> int: ...
     @property
@@ -2438,15 +2499,19 @@ class HybridState:
     ) -> None: ...
     @staticmethod
     def from_circuit(
-        circuit: HybridCircuit, cutoff: int, seed: int | None = None
+        circuit: HybridCircuit, cutoff: int | None = None, seed: int | None = None
     ) -> HybridState: ...
+    def run(self, circuit: HybridCircuit) -> NDArray[np.float64] | None: ...
     @staticmethod
-    def run(
-        circuit: HybridCircuit, cutoff: int, seed: int | None = None
+    def run_trajectory(
+        circuit: HybridCircuit, cutoff: int | None = None, seed: int | None = None
     ) -> tuple[HybridState, NDArray[np.float64]]: ...
     @staticmethod
     def sample_circuit(
-        circuit: HybridCircuit, cutoff: int, shots: int, seed: int | None = None
+        circuit: HybridCircuit,
+        shots: int,
+        cutoff: int | None = None,
+        seed: int | None = None,
     ) -> NDArray[np.float64]: ...
     @property
     def n_qubits(self) -> int: ...
