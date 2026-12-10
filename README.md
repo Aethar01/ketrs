@@ -22,7 +22,7 @@
 
 - **Fast out of the box:** 3–9× faster than Qiskit Aer on CPU statevectors, 18–460× faster on mid-circuit measurement circuits, 6–32× faster on MPS TEBD, and faster than The Walrus, Piquasso, Perceval, QuTiP, and Bosonic Qiskit across continuous-variable (qumode) and hybrid workloads.
 - **Vendor-neutral GPU support:** runs on NVIDIA, AMD, Intel, and Apple Silicon GPUs through Vulkan 1.2 (and MoltenVK on macOS, up to 31 qubits, plus GPU MPS sweeps, CV Fock statevectors, and permanents). No CUDA or ROCm install needed.
-- **Qubits, qumodes & hybrids:** exact statevectors, density matrices, symmetry sectors, open & periodic MPS on hundreds of qubits (DMRG, TDVP, TEBD, conserved `U(1)` / `Zₙ` charges), a full continuous-variable suite (`GaussianState`, `GaussianMixture`, `FixedNFockState`, `FockState`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, automatic `plan_circuit`), and mixed-radix qubit–qumode `HybridState`.
+- **Qubits, qudits, qumodes & hybrids:** unified `Circuit` (`d = 2` default or mixed `dims = [d_0, d_1, ...]`), general physics-agnostic `Operator` (sparse `MPO` + Binary/Gray `PauliSum` compilation), exact `Statevector` and `MPS` absorbing both qubit SIMD/GPU fast-paths and native mixed-dimension engines (DMRG, TDVP, TEBD, adjoint gradients, dynamic trajectories, conserved `U(1)`/`Zₙ` charges, `PeriodicMPS`), `DensityMatrix`, `SectorStatevector`, a full continuous-variable suite (`GaussianState`, `GaussianMixture`, `FixedNFockState`, `FockState`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, automatic `plan_circuit`), and mixed-radix qubit–qumode `HybridState`.
 - **Drop-in interop:** convert Qiskit `QuantumCircuit`, `SparsePauliOp`, and Aer `NoiseModel` objects directly, or import/export OpenQASM 3.
 
 ---
@@ -95,16 +95,17 @@ fn main() {
 
 ## Choosing an Engine
 
-All engines share the same `Circuit` and `PauliSum` types, so you can prototype on a `Statevector` and scale up with minimal code changes.
+All discrete engines share the same `Circuit` and `Operator` / `PauliSum` types (little-endian site ordering, matching Qiskit), so you can write one circuit and run it on `Statevector`, `MPS`, or compile to hardware OpenQASM 3 with minimal code changes.
 
 | What you need | Engine | Highlights & scale |
 |---|---|---|
-| **Exact circuits (CPU)** | `Statevector` | Parallel, cache-blocked, gate-fused. Pass `dtype="real"` (half memory for real circuits), `"complex64"`, or `"float32"` (1.65× / 4× faster at 22–26 qubits, ~10⁻⁶ accuracy). In Rust: `Statevector`, `RealStatevector`, `Statevector32`, `RealStatevector32`. |
+| **Exact circuits (CPU)** | `Statevector` | Unified qubit (`d = 2` SIMD/cache-blocked/gate-fused, `dtype="complex"`/`"real"`/`"complex64"`/`"float32"`) and mixed-dimension qudit (`Statevector([2, 3, 4])`, automatic real `f64` fast-path) engine. Supports `Operator`/`PauliSum`/`MPO` expectations, matrix-free Lanczos `ground_state`, Krylov `evolve`, exact single-pass adjoint `expectation_gradient`, dynamic `measure`/`reset`/`if_test` trajectories, and `apply_kraus`. |
 | **Large exact circuits (GPU)** | `GpuStatevector` | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon via MoltenVK), up to 31 qubits. Double (`"complex128"`) or single (`"complex64"`, 2.8–5.8× faster on consumer cards) precision. Runs gates, expectations, sampling, `apply_pauli_sum`, adjoint gradients, and exact `exp(-iHt)` on GPU. |
 | **Fixed particle / spin / charge** | `SectorStatevector` | Stores only basis states matching fixed Hamming-weight constraints (`SectorBasis`), rejecting any operation that leaves the sector. |
 | **Noise & mixed states** | `DensityMatrix` | Exact Kraus channels (depolarizing, amplitude/phase damping, Pauli, custom) and per-gate `NoiseModel`s (matches Qiskit Aer and runs 1.3–4.2× faster). For larger qubit counts, run the same `NoiseModel` (plus readout error) on `Statevector` as quantum trajectories. |
-| **Many-qubit open chains** | `MPS` | Weakly entangled states of hundreds of qubits. TEBD, TDVP (any Hamiltonian range, with global subspace expansion), DMRG (with noise to avoid local traps), sampling, post-selection (`project`), batched `expectations`, conserved `U(1)`/`Zₙ` charges (`with_charges`), and optional Vulkan FP64 GPU sweeps (`mps.gpu = True`). |
+| **Many-body open chains** | `MPS` | Unified qubit (`d = 2`, TEBD, TDVP, DMRG, post-selection `project`, conserved `U(1)`/`Zₙ` charges, Vulkan FP64 GPU sweeps) and mixed-dimension qudit (`MPS([2, 3, 4])`, sparse CSR MPO contractions, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, `local_probabilities`, parallel Ferris–Vidal sampling) engine. |
 | **Many-qubit closed rings** | `PeriodicMPS` | Periodic-trace MPS on closed rings with direct `(n-1, 0)` seam gates, Pippan–White–Evertz compressed periodic DMRG, time-reversible periodic TDVP, TEBD, conserved `U(1)`/`Zₙ` charges, and optional Vulkan FP64 GPU sweeps. |
+| **Operators & hardware export** | `Operator` + `Circuit` | Define general mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `MPO` for MPS/DMRG/TDVP, or to a qubit `PauliSum` via exact Binary/Gray FWHT (`op.to_pauli_sum("gray")`). Lower any mixed-dimension circuit via `circ.to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()` for pure `{CX, 1Q}` hardware OpenQASM 3. |
 
 ---
 

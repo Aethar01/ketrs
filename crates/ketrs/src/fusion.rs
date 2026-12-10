@@ -226,7 +226,12 @@ fn small_qubits(op: &Operation) -> QubitSpan {
             [(a, _), (b, _)] => QubitSpan::Two(a, b),
             _ => QubitSpan::Other,
         },
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => QubitSpan::Other,
+        Operation::MultiControlled { .. }
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
+        | Operation::Evolve { .. } => QubitSpan::Other,
     }
 }
 
@@ -266,7 +271,12 @@ pub(crate) fn local_matrix_stack(op: &Operation) -> Option<LocalMatrix> {
             )),
             _ => None,
         },
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => None,
+        Operation::MultiControlled { .. }
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
+        | Operation::Evolve { .. } => None,
     }
 }
 
@@ -300,8 +310,13 @@ fn matrix4(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
         Operation::PauliRotation { ref pauli, theta } => {
             return rotation(theta, |r, c| pauli_product(pauli, qubits, r, c));
         }
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
-            unreachable!("multi-controlled operations are never fused")
+        Operation::MultiControlled { .. }
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
+        | Operation::Evolve { .. } => {
+            unreachable!("multi-controlled and qudit operations are never fused")
         }
         Operation::Controlled {
             gate,

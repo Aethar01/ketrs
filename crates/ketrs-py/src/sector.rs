@@ -1,6 +1,8 @@
 //! Python bindings for symmetry-sector simulation.
 
-use super::{DType, Observable, PyCircuit, PyStatevector, State, rng_from_seed, to_py_err};
+use super::{
+    DType, Observable, PyCircuit, PyStatevector, State, SvInner, rng_from_seed, to_py_err,
+};
 use ketrs::statevector::Eigenstate;
 use ketrs::{
     Complex64 as C64, RealSectorStatevector, RealSectorStatevector32, Scalar, SectorBasis,
@@ -193,8 +195,13 @@ impl PySectorStatevector {
         state: PyRef<'_, PyStatevector>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
+        let SvInner::Qubit(ref dense) = state.state else {
+            return Err(PyValueError::new_err(
+                "SectorStatevector.from_dense requires a qubit (d=2) Statevector",
+            ));
+        };
         let b = basis.inner.clone();
-        let state = convert!(State => Kind, &state.state, s => {
+        let state = convert!(State => Kind, dense, s => {
             py.detach(|| SectorState::from_dense(b, s)).map_err(to_py_err)?
         });
         Ok(PySectorStatevector {

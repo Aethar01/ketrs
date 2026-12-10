@@ -820,6 +820,7 @@ impl GpuStatevector {
     /// Apply every operation in `circuit`, which must have the same width
     /// and no unbound parameters.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        circuit.check_qubit_only("GpuStatevector")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {
@@ -1255,6 +1256,12 @@ impl GpuOp {
                     q1: qubits[1] as u32,
                     m: flat.try_into().expect("4×4"),
                 }
+            }
+            Operation::QuditUnitary1 { .. }
+            | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
+            | Operation::Evolve { .. } => {
+                unreachable!("rejected by check_qubit_only")
             }
         }
     }

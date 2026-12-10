@@ -556,6 +556,7 @@ impl DensityMatrix {
     }
 
     fn check(&self, circuit: &Circuit) -> Result<(), Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {
@@ -688,6 +689,12 @@ fn conjugate(op: &Operation, shift: usize) -> Operation {
                 pauli: shifted,
                 theta: if n_y % 2 == 1 { *theta } else { -*theta },
             }
+        }
+        Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
+        | Operation::Evolve { .. } => {
+            unreachable!("rejected by check_qubit_only")
         }
     }
 }

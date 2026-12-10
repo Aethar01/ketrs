@@ -99,6 +99,7 @@ impl PeriodicMps {
     /// Apply every gate in `circuit` on the periodic ring.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
         self.require_dense("running gates")?;
+        circuit.check_qubit_only("PeriodicMps")?;
         circuit.check_unitary()?;
         let n = self.n_qubits();
         if circuit.n_qubits() != n {
@@ -128,6 +129,11 @@ impl PeriodicMps {
     /// Apply one unitary operation on the periodic ring.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         self.require_dense("applying gates")?;
+        if !op.is_qubit_op() {
+            return Err(Error::InvalidArgument(
+                "PeriodicMps requires qubit (d=2) operations".into(),
+            ));
+        }
         op.validate(self.n_qubits())?;
         let mut steps = Vec::new();
         ring_steps(op, self.n_qubits(), &mut steps);

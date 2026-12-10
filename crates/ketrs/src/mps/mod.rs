@@ -30,6 +30,7 @@ pub(crate) mod linalg;
 mod measure;
 mod mpo;
 mod periodic;
+pub mod qudit;
 mod symmetric;
 mod symmetric_expand;
 mod tdvp;
@@ -39,6 +40,11 @@ use linalg::{matmul, thin_qr, thin_svd};
 pub use charges::Charge;
 pub use dmrg::{DmrgOptions, DmrgResult};
 pub use periodic::PeriodicMps;
+pub use qudit::{
+    LocalChain, QuditDmrgOptions, QuditDmrgResult, QuditMpo, QuditMpoDenseSite, QuditMpoEntry,
+    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector, QuditTdvpOptions,
+    QuditTdvpStepOptions,
+};
 pub use symmetric::MAX_CHARGE_LEAK;
 
 use crate::circuit::{Circuit, Operation};
@@ -355,6 +361,7 @@ impl Mps {
     /// and no unbound parameters.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
         self.require_dense("running gates")?;
+        circuit.check_qubit_only("Mps")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits() {
             return Err(Error::QubitCountMismatch {
@@ -386,6 +393,11 @@ impl Mps {
     /// Apply one operation.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         self.require_dense("applying gates")?;
+        if !op.is_qubit_op() {
+            return Err(Error::InvalidArgument(
+                "Mps requires qubit (d=2) operations; use QuditMps".into(),
+            ));
+        }
         op.validate(self.n_qubits())?;
         self.apply_unchecked(op);
         Ok(())
@@ -574,6 +586,29 @@ impl Mps {
             rows = next;
         }
         rows.into_iter().map(|r| r[0]).collect()
+    }
+
+    /// Convert this qubit MPS (`d = 2` on every site) into a general [`QuditMps`]
+    /// preserving all site tensors and truncation settings.
+    pub fn to_qudit_mps(&self) -> Result<QuditMps, Error> {
+        let dense = if self.charges().is_some() {
+            self.to_dense()
+        } else {
+            self.clone()
+        };
+        let sites: Vec<QuditMpsSite> = dense
+            .tensors
+            .into_iter()
+            .map(|t| QuditMpsSite {
+                left: t.left,
+                phys: 2,
+                right: t.right,
+                data: t.data,
+            })
+            .collect();
+        let mut q = QuditMps::from_tensors(sites)?;
+        q.set_truncation(self.options.max_bond, self.options.cutoff)?;
+        Ok(q)
     }
 
     /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Each term is contracted only over the sites

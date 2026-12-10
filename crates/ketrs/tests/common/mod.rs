@@ -121,7 +121,11 @@ pub fn reference_run(circ: &Circuit) -> Vec<C64> {
                     }
                 }
             }
-            Operation::PauliRotation { .. } => unreachable!(),
+            Operation::PauliRotation { .. }
+            | Operation::QuditUnitary1 { .. }
+            | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
+            | Operation::Evolve { .. } => unreachable!(),
         }
     }
     let phase = C64::cis(circ.global_phase());

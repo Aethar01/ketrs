@@ -171,7 +171,8 @@ impl Circuit {
     /// Return a losslessly optimized equivalent circuit with custom
     /// [`OptimizeOptions`].
     pub fn optimize_with(&self, options: &OptimizeOptions) -> Circuit {
-        if options.level == OptimizationLevel::Level0 {
+        if options.level == OptimizationLevel::Level0 || self.check_qubit_only("optimize").is_err()
+        {
             return self.clone();
         }
         let tol = options.tolerance.max(1e-15);
@@ -337,6 +338,31 @@ impl Circuit {
     }
 }
 
+/// Lower non-parametric `MultiControlled` and `ControlledSwap` operations into
+/// exact 1- and 2-qubit gates via Barenco decomposition so `Basis::Cx` KAK
+/// resynthesis emits pure `{CX, 1Q}` hardware-native gates.
+fn lower_multi_controlled(seg: &mut Segment) {
+    let mut out = Vec::with_capacity(seg.nodes.len());
+    let mut parts = Vec::new();
+    for node in std::mem::take(&mut seg.nodes) {
+        if node.binding.is_none()
+            && matches!(
+                node.op,
+                Operation::MultiControlled { .. } | Operation::ControlledSwap { .. }
+            )
+        {
+            parts.clear();
+            node.op.decompose(&mut parts);
+            for op in parts.drain(..) {
+                out.push(Node { op, binding: None });
+            }
+        } else {
+            out.push(node);
+        }
+    }
+    seg.nodes = out;
+}
+
 /// Optimize a single unitary segment to convergence.
 fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: bool, tol: f64) {
     let max_iters = match options.level {
@@ -355,6 +381,9 @@ fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: boo
             commutative_cancellation(seg, tol);
             clifford_and_template_rewrites(seg, options.level, Basis::Native, keep_real, tol);
             canonicalize_and_remove_identities(seg, tol);
+            if !keep_real {
+                lower_multi_controlled(seg);
+            }
         }
         lower_pauli_rotations(seg, options.level >= OptimizationLevel::Level2, tol);
         canonicalize_and_remove_identities(seg, tol);
@@ -692,5 +721,15 @@ fn op_name(op: &Operation) -> &'static str {
             [(_, Pauli::Z), (_, Pauli::X)] | [(_, Pauli::X), (_, Pauli::Z)] => "rzx",
             _ => "pauli_rotation",
         },
+        Operation::QuditUnitary1 { .. } => "qudit_unitary1",
+        Operation::QuditUnitary2 { .. } => "qudit_unitary2",
+        Operation::QuditRotation { kind, .. } => match kind {
+            crate::circuit::QuditRotationKind::Rx => "rx",
+            crate::circuit::QuditRotationKind::Ry => "ry",
+            crate::circuit::QuditRotationKind::Rz => "rz",
+            crate::circuit::QuditRotationKind::Phase => "p",
+            crate::circuit::QuditRotationKind::CPhase => "cp",
+        },
+        Operation::Evolve { .. } => "evolve",
     }
 }

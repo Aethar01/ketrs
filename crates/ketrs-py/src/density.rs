@@ -1,6 +1,8 @@
 //! Python bindings for density matrices and noise.
 
-use super::{Observable, PyCircuit, PyStatevector, State, is_writeable, rng_from_seed, to_py_err};
+use super::{
+    Observable, PyCircuit, PyStatevector, State, SvInner, is_writeable, rng_from_seed, to_py_err,
+};
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -184,9 +186,9 @@ impl PyDensityMatrix {
         state: PyRef<'_, PyStatevector>,
         seed: Option<u64>,
     ) -> PyResult<Self> {
-        let State::Complex(psi) = &state.state else {
+        let SvInner::Qubit(State::Complex(psi)) = &state.state else {
             return Err(PyValueError::new_err(
-                "density matrices are built from complex128 statevectors",
+                "density matrices are built from complex128 qubit statevectors",
             ));
         };
         Ok(PyDensityMatrix {
@@ -302,8 +304,10 @@ impl PyDensityMatrix {
 
     /// ⟨ψ|ρ|ψ⟩ for a complex statevector.
     fn fidelity(&self, py: Python<'_>, state: PyRef<'_, PyStatevector>) -> PyResult<f64> {
-        let State::Complex(psi) = &state.state else {
-            return Err(PyValueError::new_err("expected a complex128 statevector"));
+        let SvInner::Qubit(State::Complex(psi)) = &state.state else {
+            return Err(PyValueError::new_err(
+                "expected a complex128 qubit statevector",
+            ));
         };
         py.detach(|| self.inner.fidelity(psi)).map_err(to_py_err)
     }

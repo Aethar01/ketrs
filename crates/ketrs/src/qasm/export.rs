@@ -22,6 +22,7 @@ use std::fmt::Write;
 /// Fails only for conditions on a register other than all of `c` in
 /// anything but an equality test (equalities are written bit by bit).
 pub fn dumps(circuit: &Circuit) -> Result<String, Error> {
+    circuit.check_qubit_only("OpenQASM export")?;
     let mut out = String::from("OPENQASM 3.0;\ninclude \"stdgates.inc\";\n");
     for k in 0..circuit.n_parameters() {
         writeln!(out, "input float[64] p{k};").unwrap();
@@ -238,6 +239,12 @@ impl Writer {
                 for part in decompose_unitary2(matrix, *qubits) {
                     self.operation(&part, &num, depth);
                 }
+            }
+            Operation::QuditUnitary1 { .. }
+            | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
+            | Operation::Evolve { .. } => {
+                unreachable!("rejected by check_qubit_only")
             }
         }
     }

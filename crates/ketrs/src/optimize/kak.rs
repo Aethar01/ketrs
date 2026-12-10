@@ -968,8 +968,13 @@ pub(crate) fn op_matrix4_on(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
                 })
             })
         }
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
-            unreachable!("multi-controlled operations are not 2q blocks")
+        Operation::MultiControlled { .. }
+        | Operation::ControlledSwap { .. }
+        | Operation::QuditUnitary1 { .. }
+        | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
+        | Operation::Evolve { .. } => {
+            unreachable!("multi-controlled and qudit operations are not 2q blocks")
         }
     }
 }
