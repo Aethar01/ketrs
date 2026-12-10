@@ -92,3 +92,21 @@ print("Gate counts:", opt.gate_counts())
 
 !!! tip "Real statevector compatibility"
     By default (`preserve_real=None`), `basis="native"` preserves realness so optimized real circuits still run on `dtype="real"` / `"float32"`. Pass `preserve_real=True` explicitly if you also want `basis="cx"` to stay real.
+
+---
+
+## Mixed-Dimension Circuits (Qudits) & Qubit Lowering
+
+`Circuit` defaults to qubits (`d = 2`), or accepts per-site local dimensions `dims = [d_0, d_1, ...]`. Write the circuit once and run it natively on `Statevector` or `MPS`, or lower it to pure qubits for hardware export (`to_qasm`) and qubit-only engines:
+
+```python
+import ketrs
+
+c = ketrs.Circuit([2, 3, 2]).h(0).dft(1).cshift(0, 1).shift(1, 1)
+sv = ketrs.Statevector.from_circuit(c)
+mps = ketrs.MPS.from_circuit(c)
+
+# Lower to pure qubits (Binary or Gray encoding) for optimization, OpenQASM, or GPU/DensityMatrix
+qcirc = c.to_qubit_circuit(encoding="gray").optimize(level=3, basis="cx")
+dm = ketrs.DensityMatrix.from_circuit(c, encoding="binary")
+```

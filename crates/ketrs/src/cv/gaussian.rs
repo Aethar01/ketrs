@@ -563,9 +563,10 @@ impl GaussianState {
         }
 
         // Complex Hermitian Cholesky σ_Q = L L† and inverse σ_Q^{-1}.
-        let (log_sqrt_det, q_inv) = cholesky_logdet_and_invert_herm(&sigma_q, dim).ok_or_else(
-            || Error::InvalidArgument("Husimi Q covariance matrix is not positive definite".into()),
-        )?;
+        let (log_sqrt_det, q_inv) =
+            cholesky_logdet_and_invert_herm(&sigma_q, dim).ok_or_else(|| {
+                Error::InvalidArgument("Husimi Q covariance matrix is not positive definite".into())
+            })?;
 
         // Displacement vector α = (ᾱ, ᾱ*) with ᾱ = ½ (x + i p).
         let is_displaced = self.means.iter().any(|&x| x != 0.0);
@@ -2176,7 +2177,8 @@ mod tests {
         for i in 0..m {
             let r = 0.1 + 0.03 * (i as f64);
             let a = 0.15 + 0.02 * (i as f64);
-            c.squeeze(r, 0.2 * (i as f64), i).displace(a, -0.1 * (i as f64), i);
+            c.squeeze(r, 0.2 * (i as f64), i)
+                .displace(a, -0.1 * (i as f64), i);
             let mut c1 = ModeCircuit::new(1);
             c1.squeeze(r, 0.2 * (i as f64), 0)
                 .displace(a, -0.1 * (i as f64), 0);

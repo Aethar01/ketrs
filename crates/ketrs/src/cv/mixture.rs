@@ -593,35 +593,36 @@ impl GaussianMixture {
             .collect();
 
         // Precompute damped effective weight `eff_w[k]`, `a_m`, `b_m`, `inv_s2`, `norm` per term.
-        let prep_term = |t: &TermMeta, ta: &[f64], tb: &[f64]| -> Option<(C64, f64, f64, f64, f64)> {
-            let ci = &cov_info[t.cov_id];
-            let bm = tb[ix];
-            let damp = if rest_dim > 0 && tb.iter().any(|&bi| bi != 0.0) {
-                let q_rest = if rest_dim <= 64 {
-                    let mut b_rest = [0.0f64; 64];
-                    for (r, &i) in rest_idx.iter().enumerate() {
-                        b_rest[r] = tb[i] - bm * ci.inv_sigma2 * ci.v_col[r];
-                    }
-                    forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest[..rest_dim])
+        let prep_term =
+            |t: &TermMeta, ta: &[f64], tb: &[f64]| -> Option<(C64, f64, f64, f64, f64)> {
+                let ci = &cov_info[t.cov_id];
+                let bm = tb[ix];
+                let damp = if rest_dim > 0 && tb.iter().any(|&bi| bi != 0.0) {
+                    let q_rest = if rest_dim <= 64 {
+                        let mut b_rest = [0.0f64; 64];
+                        for (r, &i) in rest_idx.iter().enumerate() {
+                            b_rest[r] = tb[i] - bm * ci.inv_sigma2 * ci.v_col[r];
+                        }
+                        forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest[..rest_dim])
+                    } else {
+                        let b_rest: Vec<f64> = rest_idx
+                            .iter()
+                            .enumerate()
+                            .map(|(r, &i)| tb[i] - bm * ci.inv_sigma2 * ci.v_col[r])
+                            .collect();
+                        forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest)
+                    };
+                    (-0.5 * q_rest).exp()
                 } else {
-                    let b_rest: Vec<f64> = rest_idx
-                        .iter()
-                        .enumerate()
-                        .map(|(r, &i)| tb[i] - bm * ci.inv_sigma2 * ci.v_col[r])
-                        .collect();
-                    forward_solve_norm_sqr(&ci.chol_rest, rest_dim, &b_rest)
+                    1.0
                 };
-                (-0.5 * q_rest).exp()
-            } else {
-                1.0
+                let eff_w = t.w_tilde * damp;
+                if eff_w.norm() < 1e-18 {
+                    None
+                } else {
+                    Some((eff_w, ta[ix], bm, ci.inv_sigma2, ci.inv_sqrt_2pi_s2))
+                }
             };
-            let eff_w = t.w_tilde * damp;
-            if eff_w.norm() < 1e-18 {
-                None
-            } else {
-                Some((eff_w, ta[ix], bm, ci.inv_sigma2, ci.inv_sqrt_2pi_s2))
-            }
-        };
         let term_1d: Vec<(C64, f64, f64, f64, f64)> = if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
             self.meta
                 .par_iter()

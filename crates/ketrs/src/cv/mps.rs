@@ -777,7 +777,8 @@ impl BosonicMps {
         for l in 0..s.left {
             let chunk = &mut s.data[l * block..(l + 1) * block];
             {
-                let in_e = MatRef::from_row_major_slice_with_stride(chunk, d_even, right, 2 * right);
+                let in_e =
+                    MatRef::from_row_major_slice_with_stride(chunk, d_even, right, 2 * right);
                 let out_e = MatMut::from_row_major_slice_mut(&mut buf, d_even, right);
                 faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
             }
@@ -1386,8 +1387,12 @@ fn apply_sum_blocks_theta(
                 }
             }
         }
-        let blk_mat =
-            MatRef::from_row_major_slice_with_stride(&blk[na_lo * dim_s + na_lo..], span, span, dim_s);
+        let blk_mat = MatRef::from_row_major_slice_with_stride(
+            &blk[na_lo * dim_s + na_lo..],
+            span,
+            span,
+            dim_s,
+        );
         let in_mat = MatRef::from_column_major_slice(&in_buf[..len], span, nbonds);
         let out_mat = MatMut::from_column_major_slice_mut(&mut out_buf[..len], span, nbonds);
         faer_matmul(out_mat, Accum::Replace, blk_mat, in_mat, one, Par::Seq);

@@ -55,23 +55,29 @@ m_p = c.measure_p(1)
 c.displace(m_x / math.sqrt(2.0), 0.0, 2)
 c.displace(m_p / math.sqrt(2.0), math.pi / 2.0, 2)
 
-final_state, results = ketrs.GaussianState.run(c, seed=42)
+final_state, results = ketrs.GaussianState.run_trajectory(c, seed=42)
 ```
 
 ---
 
-## Automatic Backend Planner
+## Automatic Backend Planner & Zero-Config Execution
 
-Use `plan_circuit` to inspect the recommended backend for any `ModeCircuit` (always overridable with `prefer_backend`):
+Use `run_cv` / `sample_cv` to plan and run any `ModeCircuit` automatically (always overridable with `prefer_backend`), or inspect and execute a `CvPlan` directly with `plan_circuit`:
 
 ```python
+# Zero-config execution: picks the fastest exact or controlled-accuracy engine
+state = ketrs.run_cv(bound)
+
+# Inspect or override the plan explicitly
 plan = ketrs.plan_circuit(bound)
 print(plan.backend, "-", plan.reason)
 # fixed_n - photon-number-conserving Fock circuit (N=2, dim=3)
 
-# Override explicitly when desired
 custom = ketrs.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
+mps_state = custom.run(bound)
 ```
+
+Cutoff-based engines (`FockState`, `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, `HybridState`) auto-estimate a conservative Fock `cutoff` when omitted, and all engines accept `(circuit, shots, ...)` in `sample_circuit` and mutate in place via `state.run(circuit)`.
 
 | Circuit Class | Backend | Approximation | Highlights |
 |---|---|---|---|
@@ -150,15 +156,18 @@ for i in range(15):
 # 16 modes at cutoff 8 (8^16 ≈ 2.8e14 dense amplitudes) runs in < 1 ms as an MPS
 mps = ketrs.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
 print("max bond:", mps.max_bond_dim, "truncation error:", mps.truncation_error())
+
+# Bridge directly to unified MPS for DMRG, TDVP, or MPO expectations
+unified_mps = mps.to_mps()
 ```
 
-When built with `--features gpu` on a Vulkan 1.2 FP64 device, `GpuFockState.from_circuit(circuit, cutoff)` batches the entire circuit into a single GPU submission, and `permanent_gpu(matrix)` accelerates exact double-precision permanents.
+When built with `--features gpu` on a Vulkan 1.2 FP64 device, `GpuFockState.from_circuit(circuit, cutoff=None)` batches the entire circuit into a single GPU submission, and `permanent_gpu(matrix)` accelerates exact double-precision permanents.
 
 ---
 
 ## Qubit–Qumode Hybrids (`HybridCircuit` & `HybridState`)
 
-`HybridCircuit` and `HybridState` simulate $n_q$ qubits coupled to $n_m$ qumodes in a mixed-radix statevector of dimension $2^{n_q} d^{n_m}$, with exact closed-form kernels for circuit-QED gates:
+`HybridCircuit` and `HybridState` simulate $n_q$ qubits coupled to $n_m$ qumodes in a mixed-radix statevector of dimension $2^{n_q} d^{n_m}$, with exact closed-form kernels for circuit-QED gates, `Parameter` binding, `Measured` feed-forward, CPTP noise channels (`apply_channel`, `apply_qubit_channel`), auto-estimated `cutoff`, and zero-permutation conversion via `HybridState.to_statevector()`:
 
 - **Jaynes–Cummings**: $U_{\mathrm{JC}}(\theta, \phi) = \exp\bigl(-i\theta(e^{i\phi}\sigma_+ a + e^{-i\phi}\sigma_- a^\dagger)\bigr)$
 - **Anti-Jaynes–Cummings**: $U_{\mathrm{AJC}}(\theta, \phi) = \exp\bigl(-i\theta(e^{i\phi}\sigma_+ a^\dagger + e^{-i\phi}\sigma_- a)\bigr)$

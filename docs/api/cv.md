@@ -14,11 +14,15 @@
 
 ::: ketrs.time_bin_unitary
 
-## Backend Planner
+## Backend Planner & Auto-Runner
 
 ::: ketrs.CvPlan
 
 ::: ketrs.plan_circuit
+
+::: ketrs.run_cv
+
+::: ketrs.sample_cv
 
 ## Simulation Engines
 

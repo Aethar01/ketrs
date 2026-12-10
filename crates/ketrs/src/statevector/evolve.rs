@@ -140,7 +140,8 @@ pub(crate) fn krylov_evolve<T: ComplexScalar>(
                 let closed = beta <= breakdown(&alphas);
                 if closed || m.is_multiple_of(KRYLOV_CHECK) {
                     let residual = if closed { 0.0 } else { beta };
-                    covered = krylov_covers(&alphas, &betas[..m - 1], residual, remaining, tolerance);
+                    covered =
+                        krylov_covers(&alphas, &betas[..m - 1], residual, remaining, tolerance);
                     if covered.is_some() {
                         return ControlFlow::Break(());
                     }

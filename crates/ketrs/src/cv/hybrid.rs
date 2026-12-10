@@ -399,27 +399,33 @@ impl HybridOp {
                 a: *a,
                 b: *b,
             },
-            HybridOp::ConditionalDisplacement { r, phi, qubit, mode } => {
-                HybridOp::ConditionalDisplacement {
-                    r: f(*r),
-                    phi: f(*phi),
-                    qubit: *qubit,
-                    mode: *mode,
-                }
-            }
+            HybridOp::ConditionalDisplacement {
+                r,
+                phi,
+                qubit,
+                mode,
+            } => HybridOp::ConditionalDisplacement {
+                r: f(*r),
+                phi: f(*phi),
+                qubit: *qubit,
+                mode: *mode,
+            },
             HybridOp::ConditionalRotation { theta, qubit, mode } => HybridOp::ConditionalRotation {
                 theta: f(*theta),
                 qubit: *qubit,
                 mode: *mode,
             },
-            HybridOp::ConditionalSqueezing { r, phi, qubit, mode } => {
-                HybridOp::ConditionalSqueezing {
-                    r: f(*r),
-                    phi: f(*phi),
-                    qubit: *qubit,
-                    mode: *mode,
-                }
-            }
+            HybridOp::ConditionalSqueezing {
+                r,
+                phi,
+                qubit,
+                mode,
+            } => HybridOp::ConditionalSqueezing {
+                r: f(*r),
+                phi: f(*phi),
+                qubit: *qubit,
+                mode: *mode,
+            },
             HybridOp::ConditionalBeamSplitter {
                 theta,
                 phi,
@@ -564,9 +570,12 @@ impl HybridCircuit {
 
     /// Whether the circuit contains any noise channel operations.
     pub fn has_channels(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| matches!(op, HybridOp::ModeChannel { .. } | HybridOp::QubitChannel { .. }))
+        self.ops.iter().any(|op| {
+            matches!(
+                op,
+                HybridOp::ModeChannel { .. } | HybridOp::QubitChannel { .. }
+            )
+        })
     }
 
     /// Whether the circuit has no measurements and no noise channels.
@@ -576,9 +585,9 @@ impl HybridCircuit {
 
     fn check_arg(&self, arg: Arg) -> Result<Arg, Error> {
         match arg {
-            Arg::Value(v) if !v.is_finite() => {
-                Err(Error::InvalidArgument(format!("argument {v} is not finite")))
-            }
+            Arg::Value(v) if !v.is_finite() => Err(Error::InvalidArgument(format!(
+                "argument {v} is not finite"
+            ))),
             Arg::Parameter {
                 parameter,
                 scale,
@@ -910,12 +919,7 @@ impl HybridCircuit {
     }
 
     /// Two-mode `CX(s)` on modes `(a, b)`.
-    pub fn cx_mode(
-        &mut self,
-        s: impl Into<Arg>,
-        a: usize,
-        b: usize,
-    ) -> Result<&mut Self, Error> {
+    pub fn cx_mode(&mut self, s: impl Into<Arg>, a: usize, b: usize) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
         let s = self.check_arg(s.into())?;
         self.ops.push(HybridOp::ModeCx { s, a, b });
@@ -923,12 +927,7 @@ impl HybridCircuit {
     }
 
     /// Two-mode `CZ(s)` on modes `(a, b)`.
-    pub fn cz_mode(
-        &mut self,
-        s: impl Into<Arg>,
-        a: usize,
-        b: usize,
-    ) -> Result<&mut Self, Error> {
+    pub fn cz_mode(&mut self, s: impl Into<Arg>, a: usize, b: usize) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
         let s = self.check_arg(s.into())?;
         self.ops.push(HybridOp::ModeCz { s, a, b });
@@ -1114,11 +1113,7 @@ impl HybridCircuit {
     // --- Noise channels ---
 
     /// Apply a single-mode continuous-variable CPTP [`CvChannel`] on `mode`.
-    pub fn apply_channel(
-        &mut self,
-        channel: CvChannel,
-        mode: usize,
-    ) -> Result<&mut Self, Error> {
+    pub fn apply_channel(&mut self, channel: CvChannel, mode: usize) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
         channel.validate()?;
         self.ops.push(HybridOp::ModeChannel { channel, mode });
@@ -1857,9 +1852,7 @@ impl HybridState {
         self.check_q(qubit)?;
         let bit = 1usize << qubit;
         let block = bit << 1;
-        let sum_chunk = |chunk: &[C64]| -> f64 {
-            chunk[bit..].iter().map(|z| z.norm_sqr()).sum()
-        };
+        let sum_chunk = |chunk: &[C64]| -> f64 { chunk[bit..].iter().map(|z| z.norm_sqr()).sum() };
         let p1 = if self.amps.len() >= PAR_MIN_LEN {
             self.amps.par_chunks_exact(block).map(sum_chunk).sum()
         } else {
@@ -2999,13 +2992,9 @@ impl HybridState {
             for c0 in (0..stride).step_by(STRIDE_TILE) {
                 let cols = (stride - c0).min(STRIDE_TILE);
                 {
-                    let in_e = MatRef::from_row_major_slice_with_stride(
-                        chunk,
-                        d_even,
-                        stride,
-                        2 * stride,
-                    )
-                    .subcols(c0, cols);
+                    let in_e =
+                        MatRef::from_row_major_slice_with_stride(chunk, d_even, stride, 2 * stride)
+                            .subcols(c0, cols);
                     let out_e =
                         MatMut::from_row_major_slice_mut(&mut buf[..d_even * cols], d_even, cols);
                     faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
@@ -3023,11 +3012,8 @@ impl HybridState {
                             2 * stride,
                         )
                         .subcols(c0, cols);
-                        let out_o = MatMut::from_row_major_slice_mut(
-                            &mut buf[..d_odd * cols],
-                            d_odd,
-                            cols,
-                        );
+                        let out_o =
+                            MatMut::from_row_major_slice_mut(&mut buf[..d_odd * cols], d_odd, cols);
                         faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
                     }
                     for r in 0..d_odd {
@@ -3065,8 +3051,12 @@ impl HybridState {
             let apply_chunk = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
                 for j0 in (0..stride).step_by(step) {
                     {
-                        let in0 =
-                            MatRef::from_row_major_slice_with_stride(&chunk[j0..], d, q_bit, stride);
+                        let in0 = MatRef::from_row_major_slice_with_stride(
+                            &chunk[j0..],
+                            d,
+                            q_bit,
+                            stride,
+                        );
                         let out0 = MatMut::from_row_major_slice_mut(buf, d, q_bit);
                         faer_matmul(out0, Accum::Replace, u0_mat, in0, one, Par::Seq);
                     }
@@ -3190,8 +3180,8 @@ impl HybridState {
             }
         };
 
-        let kernel = |(in_buf, out_buf): &mut (Vec<C64>, Vec<C64>), hi_chunk: &mut [C64]| {
-            match cond_q1 {
+        let kernel =
+            |(in_buf, out_buf): &mut (Vec<C64>, Vec<C64>), hi_chunk: &mut [C64]| match cond_q1 {
                 None => {
                     for mid in 0..n_mid {
                         let mid_off = mid * (s_lo * d);
@@ -3221,8 +3211,7 @@ impl HybridState {
                         }
                     }
                 }
-            }
-        };
+            };
         if self.amps.len() >= PAR_MIN_LEN && self.amps.len() / hi_block >= 2 {
             self.amps
                 .par_chunks_exact_mut(hi_block)
@@ -3415,7 +3404,11 @@ impl HybridState {
                             sc.q_im[idx] = ar * pi + ai * pr;
                         }
                         faer_matmul(
-                            MatMut::from_row_major_slice_mut(&mut sc.m1_re[off..off + slab], d, big),
+                            MatMut::from_row_major_slice_mut(
+                                &mut sc.m1_re[off..off + slab],
+                                d,
+                                big,
+                            ),
                             Accum::Replace,
                             vx,
                             MatRef::from_row_major_slice(&sc.q_re, big, big),
@@ -3423,7 +3416,11 @@ impl HybridState {
                             Par::Seq,
                         );
                         faer_matmul(
-                            MatMut::from_row_major_slice_mut(&mut sc.m1_im[off..off + slab], d, big),
+                            MatMut::from_row_major_slice_mut(
+                                &mut sc.m1_im[off..off + slab],
+                                d,
+                                big,
+                            ),
                             Accum::Replace,
                             vx,
                             MatRef::from_row_major_slice(&sc.q_im, big, big),

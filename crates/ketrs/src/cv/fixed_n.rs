@@ -1538,7 +1538,17 @@ pub(crate) fn apply_two_mode_blocks_incremental(
                     rest = tail;
                 }
                 slices.into_par_iter().for_each(|(sub_rem, sub_blk)| {
-                    walk_above_hi(cur_m - 1, sub_rem, lo, hi, swapped, dims, blocks, sub_blk, true);
+                    walk_above_hi(
+                        cur_m - 1,
+                        sub_rem,
+                        lo,
+                        hi,
+                        swapped,
+                        dims,
+                        blocks,
+                        sub_blk,
+                        true,
+                    );
                 });
             } else {
                 let mut off = 0usize;

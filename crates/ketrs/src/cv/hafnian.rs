@@ -580,10 +580,26 @@ impl<T: HafScalar> ElimScratch<T> {
             s00: vec![T::zero(); n],
             s01: vec![T::zero(); n],
             s11: vec![T::zero(); n],
-            u0: if has_loops { vec![T::zero(); n] } else { Vec::new() },
-            u1: if has_loops { vec![T::zero(); n] } else { Vec::new() },
-            t0: if has_loops { vec![T::zero(); n] } else { Vec::new() },
-            t1: if has_loops { vec![T::zero(); n] } else { Vec::new() },
+            u0: if has_loops {
+                vec![T::zero(); n]
+            } else {
+                Vec::new()
+            },
+            u1: if has_loops {
+                vec![T::zero(); n]
+            } else {
+                Vec::new()
+            },
+            t0: if has_loops {
+                vec![T::zero(); n]
+            } else {
+                Vec::new()
+            },
+            t1: if has_loops {
+                vec![T::zero(); n]
+            } else {
+                Vec::new()
+            },
             w0: vec![T::zero(); max_r * n],
             w1: vec![T::zero(); max_r * n],
         }
@@ -614,7 +630,9 @@ impl<T: HafScalar> SchurWorkspace<T> {
             .map(|rem| vec![T::zero(); ut_len(2 * rem) * poly_len])
             .collect();
         let v_stack = if has_loops {
-            (0..max_rem).map(|rem| vec![T::zero(); 2 * rem * n]).collect()
+            (0..max_rem)
+                .map(|rem| vec![T::zero(); 2 * rem * n])
+                .collect()
         } else {
             Vec::new()
         };
@@ -2244,8 +2262,15 @@ fn tor_real_par(
     let mut l_inc = l.to_vec();
     let mut inv_d_inc = inv_diag.to_vec();
     let mut act_inc = active.to_vec();
-    let inv_det_inc =
-        extend_cholesky_real(m_mat, dim, &mut l_inc, &mut inv_d_inc, &act_inc, mode, inv_det);
+    let inv_det_inc = extend_cholesky_real(
+        m_mat,
+        dim,
+        &mut l_inc,
+        &mut inv_d_inc,
+        &act_inc,
+        mode,
+        inv_det,
+    );
     act_inc.push(mode);
 
     let (a, b) = rayon::join(
@@ -2479,8 +2504,15 @@ fn tor_herm_par(
     let mut l_inc = l.to_vec();
     let mut inv_d_inc = inv_diag.to_vec();
     let mut act_inc = active.to_vec();
-    let inv_det_inc =
-        extend_cholesky_herm(m_mat, dim, &mut l_inc, &mut inv_d_inc, &act_inc, mode, inv_det);
+    let inv_det_inc = extend_cholesky_herm(
+        m_mat,
+        dim,
+        &mut l_inc,
+        &mut inv_d_inc,
+        &act_inc,
+        mode,
+        inv_det,
+    );
     act_inc.push(mode);
     let (a, b) = rayon::join(
         || {
@@ -2848,9 +2880,8 @@ fn thresh_seq(
         quad,
         sign,
     );
-    let (id_inc, q_inc) = extend_cholesky_real_displaced(
-        m_mat, mu, dim, l, inv_diag, w, active, mode, inv_det, quad,
-    );
+    let (id_inc, q_inc) =
+        extend_cholesky_real_displaced(m_mat, mu, dim, l, inv_diag, w, active, mode, inv_det, quad);
     active.push(mode);
     let inc = thresh_seq(
         m_mat,

@@ -670,7 +670,10 @@ mod tests {
         let mut r0 = ShotRng::from_seed(0, 0);
         let mut r1 = ShotRng::from_seed(0, 1);
         for w0 in r0.s {
-            assert!(!r1.s.contains(&w0), "shared state word between shot 0 and 1");
+            assert!(
+                !r1.s.contains(&w0),
+                "shared state word between shot 0 and 1"
+            );
         }
         assert_ne!(r0.next_u64(), r1.next_u64());
     }

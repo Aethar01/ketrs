@@ -293,7 +293,8 @@ fn sweep(
                           total_partials: &mut usize| {
         for ov in pending_overlaps.drain(..) {
             let offset = *total_partials;
-            let n_groups = push_overlap(params, dispatches, amps, offset as u32, ov.masks, ov.coeff);
+            let n_groups =
+                push_overlap(params, dispatches, amps, offset as u32, ov.masks, ov.coeff);
             overlap_records.push(OverlapRecord {
                 offset,
                 n_groups,

@@ -800,8 +800,7 @@ impl FockState {
             let apply_tile = |buf: &mut Vec<C64>, chunk: &mut [C64]| {
                 let cols = chunk.len() / d;
                 let in_mat = MatRef::from_column_major_slice(chunk, d, cols);
-                let out_mat =
-                    MatMut::from_column_major_slice_mut(&mut buf[..chunk.len()], d, cols);
+                let out_mat = MatMut::from_column_major_slice_mut(&mut buf[..chunk.len()], d, cols);
                 faer_matmul(out_mat, Accum::Replace, u_mat, in_mat, one, Par::Seq);
                 chunk.copy_from_slice(&buf[..chunk.len()]);
             };
@@ -845,8 +844,7 @@ impl FockState {
                 for c0 in (0..stride).step_by(STRIDE_TILE) {
                     let cols = (stride - c0).min(STRIDE_TILE);
                     let in_mat = MatRef::from_row_major_slice(chunk, d, stride).subcols(c0, cols);
-                    let out_mat =
-                        MatMut::from_row_major_slice_mut(&mut buf[..d * cols], d, cols);
+                    let out_mat = MatMut::from_row_major_slice_mut(&mut buf[..d * cols], d, cols);
                     faer_matmul(out_mat, Accum::Replace, u_mat, in_mat, one, Par::Seq);
                     for r in 0..d {
                         chunk[r * stride + c0..r * stride + c0 + cols]
@@ -899,7 +897,8 @@ impl FockState {
                     }
                 }
                 {
-                    let in_m = MatRef::from_column_major_slice(&in_buf[..d_even * cols], d_even, cols);
+                    let in_m =
+                        MatRef::from_column_major_slice(&in_buf[..d_even * cols], d_even, cols);
                     let out_m = MatMut::from_column_major_slice_mut(
                         &mut out_buf[..d_even * cols],
                         d_even,
@@ -943,12 +942,15 @@ impl FockState {
                 }
             };
             if self.amps.len() >= PAR_MIN_LEN && n_cols > TILE_COLS {
-                self.amps
-                    .par_chunks_mut(tile_elems)
-                    .for_each_init(
-                        || (vec![zero; d_even * TILE_COLS], vec![zero; d_even * TILE_COLS]),
-                        apply_tile,
-                    );
+                self.amps.par_chunks_mut(tile_elems).for_each_init(
+                    || {
+                        (
+                            vec![zero; d_even * TILE_COLS],
+                            vec![zero; d_even * TILE_COLS],
+                        )
+                    },
+                    apply_tile,
+                );
             } else {
                 let mut scratch = (vec![zero; scratch_len], vec![zero; scratch_len]);
                 for chunk in self.amps.chunks_mut(tile_elems) {
@@ -963,8 +965,12 @@ impl FockState {
             let par = faer::get_global_parallelism();
             let mut out = vec![zero; d_even * stride];
             {
-                let in_e =
-                    MatRef::from_row_major_slice_with_stride(&self.amps, d_even, stride, 2 * stride);
+                let in_e = MatRef::from_row_major_slice_with_stride(
+                    &self.amps,
+                    d_even,
+                    stride,
+                    2 * stride,
+                );
                 let out_e = MatMut::from_row_major_slice_mut(&mut out, d_even, stride);
                 faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, par);
             }
@@ -996,13 +1002,9 @@ impl FockState {
             for c0 in (0..stride).step_by(STRIDE_TILE) {
                 let cols = (stride - c0).min(STRIDE_TILE);
                 {
-                    let in_e = MatRef::from_row_major_slice_with_stride(
-                        chunk,
-                        d_even,
-                        stride,
-                        2 * stride,
-                    )
-                    .subcols(c0, cols);
+                    let in_e =
+                        MatRef::from_row_major_slice_with_stride(chunk, d_even, stride, 2 * stride)
+                            .subcols(c0, cols);
                     let out_e =
                         MatMut::from_row_major_slice_mut(&mut buf[..d_even * cols], d_even, cols);
                     faer_matmul(out_e, Accum::Replace, ue_mat, in_e, one, Par::Seq);
@@ -1020,11 +1022,8 @@ impl FockState {
                             2 * stride,
                         )
                         .subcols(c0, cols);
-                        let out_o = MatMut::from_row_major_slice_mut(
-                            &mut buf[..d_odd * cols],
-                            d_odd,
-                            cols,
-                        );
+                        let out_o =
+                            MatMut::from_row_major_slice_mut(&mut buf[..d_odd * cols], d_odd, cols);
                         faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
                     }
                     for r in 0..d_odd {
@@ -1064,18 +1063,24 @@ impl FockState {
         let scratch_len = d * s_lo.min(SECTOR_TILE);
         let zero = C64::new(0.0, 0.0);
         if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
-            self.amps
-                .par_chunks_exact_mut(outer_stride)
-                .for_each_init(
-                    || (vec![zero; scratch_len], Vec::with_capacity(d)),
-                    |(scratch, nz), chunk| {
-                        apply_sum_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
-                    },
-                );
+            self.amps.par_chunks_exact_mut(outer_stride).for_each_init(
+                || (vec![zero; scratch_len], Vec::with_capacity(d)),
+                |(scratch, nz), chunk| {
+                    apply_sum_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
+                },
+            );
         } else {
             let mut scratch = vec![zero; scratch_len];
             let mut nz = Vec::with_capacity(d);
-            apply_sum_conserving_2_packed(&mut self.amps, d, sa, sb, &packed, &mut scratch, &mut nz);
+            apply_sum_conserving_2_packed(
+                &mut self.amps,
+                d,
+                sa,
+                sb,
+                &packed,
+                &mut scratch,
+                &mut nz,
+            );
         }
     }
 
@@ -1095,14 +1100,12 @@ impl FockState {
         let scratch_len = d * s_lo.min(SECTOR_TILE);
         let zero = C64::new(0.0, 0.0);
         if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
-            self.amps
-                .par_chunks_exact_mut(outer_stride)
-                .for_each_init(
-                    || (vec![zero; scratch_len], Vec::with_capacity(d)),
-                    |(scratch, nz), chunk| {
-                        apply_diff_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
-                    },
-                );
+            self.amps.par_chunks_exact_mut(outer_stride).for_each_init(
+                || (vec![zero; scratch_len], Vec::with_capacity(d)),
+                |(scratch, nz), chunk| {
+                    apply_diff_conserving_2_packed(chunk, d, sa, sb, &packed, scratch, nz);
+                },
+            );
         } else {
             let mut scratch = vec![zero; scratch_len];
             let mut nz = Vec::with_capacity(d);
@@ -1136,14 +1139,12 @@ impl FockState {
         let outer_stride = s_hi * d;
         let n_outer = self.amps.len() / outer_stride;
         if self.amps.len() >= PAR_MIN_LEN && n_outer >= 2 {
-            self.amps
-                .par_chunks_exact_mut(outer_stride)
-                .for_each_init(
-                    || QuadScratch::new(d, big),
-                    |qs, chunk| {
-                        apply_quad_factored_with_phi(chunk, d, sa, sb, &bases, &phi_mat, qs);
-                    },
-                );
+            self.amps.par_chunks_exact_mut(outer_stride).for_each_init(
+                || QuadScratch::new(d, big),
+                |qs, chunk| {
+                    apply_quad_factored_with_phi(chunk, d, sa, sb, &bases, &phi_mat, qs);
+                },
+            );
         } else {
             let mut qs = QuadScratch::new(d, big);
             apply_quad_factored_with_phi(&mut self.amps, d, sa, sb, &bases, &phi_mat, &mut qs);
@@ -1754,18 +1755,21 @@ impl FockDensityMatrix {
                 // Step 2: apply U to each column r of (U ρ)† -> gives column r of (U ρ U†)†.
                 if use_par {
                     let tmp_ref = &tmp;
-                    self.rho.par_chunks_exact_mut(dim).enumerate().for_each_init(
-                        || (vec![zero; scratch_len], Vec::with_capacity(d), None),
-                        |(scratch, nz, qs), (r, rho_row)| {
-                            for c in 0..dim {
-                                rho_row[c] = tmp_ref[c * dim + r].conj();
-                            }
-                            compiled.apply(rho_row, d, scratch, nz, qs);
-                            for z in rho_row.iter_mut() {
-                                *z = z.conj();
-                            }
-                        },
-                    );
+                    self.rho
+                        .par_chunks_exact_mut(dim)
+                        .enumerate()
+                        .for_each_init(
+                            || (vec![zero; scratch_len], Vec::with_capacity(d), None),
+                            |(scratch, nz, qs), (r, rho_row)| {
+                                for c in 0..dim {
+                                    rho_row[c] = tmp_ref[c * dim + r].conj();
+                                }
+                                compiled.apply(rho_row, d, scratch, nz, qs);
+                                for z in rho_row.iter_mut() {
+                                    *z = z.conj();
+                                }
+                            },
+                        );
                 } else {
                     let mut scratch = vec![zero; scratch_len];
                     let mut nz = Vec::with_capacity(d);

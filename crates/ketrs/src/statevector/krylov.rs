@@ -71,9 +71,23 @@ pub(crate) fn recurrence_with_scratch<T: Scalar>(
         let (a, b) = (T::from_real(alpha), T::from_real(beta_prev));
         let first_step = beta_prev == 0.0;
         let beta = if locked.is_empty() {
-            lanczos_update_and_norm(&mut scratch.w, &scratch.v, &scratch.v_prev, a, b, first_step)
+            lanczos_update_and_norm(
+                &mut scratch.w,
+                &scratch.v,
+                &scratch.v_prev,
+                a,
+                b,
+                first_step,
+            )
         } else {
-            lanczos_update(&mut scratch.w, &scratch.v, &scratch.v_prev, a, b, first_step);
+            lanczos_update(
+                &mut scratch.w,
+                &scratch.v,
+                &scratch.v_prev,
+                a,
+                b,
+                first_step,
+            );
             orthogonalise(&mut scratch.w, locked);
             norm(&scratch.w)
         };
@@ -88,14 +102,7 @@ pub(crate) fn recurrence_with_scratch<T: Scalar>(
     }
 }
 
-fn lanczos_update<T: Scalar>(
-    w: &mut [T],
-    v: &[T],
-    v_prev: &[T],
-    a: T,
-    b: T,
-    first_step: bool,
-) {
+fn lanczos_update<T: Scalar>(w: &mut [T], v: &[T], v_prev: &[T], a: T, b: T, first_step: bool) {
     if first_step {
         let step = |(wj, &vj): (&mut T, &T)| *wj = *wj - a * vj;
         if w.len() >= PARALLEL_THRESHOLD {

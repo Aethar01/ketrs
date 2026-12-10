@@ -1,8 +1,8 @@
 [package]
 name = "ketrs"
-description = "Quantum computer simulator: statevectors, density matrices, MPS and Vulkan GPU, with OpenQASM 3"
+description = "Quantum computer simulator: qubit/qudit statevectors, MPS/MPO, density matrices, continuous-variable qumodes, hybrids, and Vulkan GPU"
 readme = "../../README.md"
-keywords = ["quantum", "simulation", "statevector", "physics"]
+keywords = ["quantum", "simulation", "statevector", "mps", "photonics"]
 categories = ["science", "simulation"]
 version.workspace = true
 edition.workspace = true

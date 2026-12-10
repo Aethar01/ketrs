@@ -130,4 +130,10 @@ print(f"Periodic ring E0 = {energy:.8f}, seam bond = {pmps.bond_dimensions[-1]}"
 pmps.tdvp(H_ring, time=0.2, steps=2)
 ```
 
-`PeriodicMPS` supports `dmrg`, `tdvp`, `tebd`, `run`, `with_charges`, `expectations`, `inner`, `project`, `sample_counts`, and Vulkan FP64 GPU acceleration (`pmps.gpu = True`).
+`PeriodicMPS` supports `dmrg`, `tdvp`, `tebd`, `run`, `with_charges`, `expectations`, `inner`, `project`, `sample_counts`, and Vulkan FP64 GPU acceleration (`gpu=True` or `pmps.gpu = True`).
+
+---
+
+## Mixed-Dimension MPS (`MPS(dims=...)`)
+
+Passing a sequence of local dimensions (e.g. `ketrs.MPS([2, 3, 2])` or `ketrs.MPS.from_circuit(mixed_circuit)`) automatically dispatches to the native mixed-dimension sparse-MPO engine, with real `float64` fast paths, automatic 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step` for time-dependent ramps, zip-up `apply_operator` / `apply_mpo`, and parallel Ferris–Vidal sampling. Bosonic CV MPS states also bridge cleanly via `BosonicMps.to_mps()` and `BosonicMps.from_mps(mps)`.

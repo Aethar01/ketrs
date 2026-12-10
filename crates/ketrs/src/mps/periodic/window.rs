@@ -900,9 +900,7 @@ impl<'a> WindowEnvs<'a> {
         #[cfg(feature = "gpu")]
         let (gpu_norm, gpu_ham) = match &self.gpu {
             Some((ctx, scratch)) => {
-                let solver_dim = layout
-                    .as_ref()
-                    .map_or(l_eff * phys * r_eff, |lay| lay.len);
+                let solver_dim = layout.as_ref().map_or(l_eff * phys * r_eff, |lay| lay.len);
                 if solver_dim < super::gpu::GPU_MIN_DIM {
                     (None, None)
                 } else {

@@ -140,7 +140,10 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
     }
 
     fn state_bytes(&self) -> usize {
-        self.state.amps.len().saturating_mul(std::mem::size_of::<T>())
+        self.state
+            .amps
+            .len()
+            .saturating_mul(std::mem::size_of::<T>())
     }
 
     fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {

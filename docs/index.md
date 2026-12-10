@@ -2,7 +2,7 @@
 
 **A fast quantum computer simulator in Rust, with Python bindings, Vulkan GPU acceleration, and Qiskit / OpenQASM 3 support.**
 
-`ketrs` gives you one clean API across qubit, continuous-variable (qumode), and qubit–qumode hybrid simulation engines — from exact CPU and Vulkan GPU statevectors to density matrices, symmetry sectors, Matrix Product States on hundreds of qubits, Gaussian/bosonic/Fock CV backends, and circuit-QED hybrids.
+`ketrs` gives you one clean API across qubit, mixed-dimension qudit, continuous-variable (qumode), and qubit–qumode hybrid simulation engines — write your circuit once, then choose an engine with zero-config defaults.
 
 ---
 
@@ -10,8 +10,8 @@
 
 - **Fast out of the box:** 2.2–9.1× faster than Qiskit Aer on CPU statevectors, 18–460× faster on mid-circuit measurement circuits, 6.3–32.5× faster on MPS TEBD, and faster than The Walrus, Piquasso, Perceval, QuTiP, and Bosonic Qiskit across CV and hybrid workloads.
 - **Vendor-neutral GPU support:** runs on NVIDIA, AMD, Intel, and Apple Silicon GPUs through Vulkan 1.2 (and MoltenVK on macOS, up to 31 qubits, plus GPU-accelerated MPS sweeps, CV Fock statevectors, and permanents). No CUDA or ROCm install needed.
-- **Scales from a few qubits to hundreds:** exact `Statevector` (`complex128`, `float64`, `complex64`, `float32`), `GpuStatevector`, `SectorStatevector`, `DensityMatrix`, `MPS`, and `PeriodicMPS` with DMRG, TDVP, TEBD, and conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges.
-- **Complete qumode & hybrid suite:** `ModeCircuit` with `GaussianState`, `GaussianMixture` (cat/GKP), `FixedNFockState` (SLOS), `FockState` / `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, automatic backend `plan_circuit`, and mixed-radix `HybridCircuit` / `HybridState`.
+- **Scales from a few sites to hundreds:** unified `Circuit`, `Operator`, `MPO`, exact `Statevector` (`complex128`, `float64`, `complex64`, `float32`, plus mixed-dimension `dims`), `GpuStatevector`, `SectorStatevector`, `DensityMatrix`, `MPS`, and `PeriodicMPS` with DMRG, TDVP, TEBD, and conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges.
+- **Complete qumode & hybrid suite:** `ModeCircuit` with zero-config `run_cv` / `sample_cv` and executable `plan_circuit`, `GaussianState`, `GaussianMixture` (cat/GKP), `FixedNFockState` (SLOS), `FockState` / `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, and parametric/noisy `HybridCircuit` / `HybridState`.
 - **Drop-in interop:** convert Qiskit `QuantumCircuit`, `SparsePauliOp`, and Aer `NoiseModel` objects directly, or import/export OpenQASM 3.
 
 ---

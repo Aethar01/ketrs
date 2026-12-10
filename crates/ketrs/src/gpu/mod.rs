@@ -1478,9 +1478,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
             GpuOp::Phase { z, plus, minus } => {
                 if z == 0 {
                     push_term(0, plus);
-                } else if z.count_ones() == 1
-                    && plus.norm_sqr() > 1e-12
-                    && minus.norm_sqr() > 1e-12
+                } else if z.count_ones() == 1 && plus.norm_sqr() > 1e-12 && minus.norm_sqr() > 1e-12
                 {
                     push_term(0, plus);
                     push_term(z, minus / plus);
@@ -1968,10 +1966,7 @@ mod tests {
                 "{precision:?} value: {val} vs {want_val}"
             );
             for (i, (g, w)) in grad.iter().zip(&want_grad).enumerate() {
-                assert!(
-                    (g - w).abs() < tol,
-                    "{precision:?} grad[{i}]: {g} vs {w}"
-                );
+                assert!((g - w).abs() < tol, "{precision:?} grad[{i}]: {g} vs {w}");
             }
         }
     }

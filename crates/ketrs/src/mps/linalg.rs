@@ -355,7 +355,8 @@ fn complement_rows_with_par(basis: MatRef<'_, C64>, par: Par) -> Mat<C64> {
             C64::new(0.0, 0.0)
         }
     });
-    let req_q = apply_block_householder_sequence_on_the_left_in_place_scratch::<C64>(n, block, rest);
+    let req_q =
+        apply_block_householder_sequence_on_the_left_in_place_scratch::<C64>(n, block, rest);
     with_mem_buffer(req_q, |stack| {
         apply_block_householder_sequence_on_the_left_in_place_with_conj(
             factors.as_ref(),
@@ -451,7 +452,14 @@ fn try_svd(
     } else {
         ComputeSvdVectors::No
     };
-    let req = svd_scratch::<C64>(m, n, left_vectors, ComputeSvdVectors::Thin, par_mode, params);
+    let req = svd_scratch::<C64>(
+        m,
+        n,
+        left_vectors,
+        ComputeSvdVectors::Thin,
+        par_mode,
+        params,
+    );
     with_mem_buffer(req, |stack| {
         faer_svd(
             a,

@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 authors = [{ name = "Elliott Ashby" }]
 dependencies = ["numpy>=1.24"]
 dynamic = ["version"]
-keywords = ["quantum", "simulator", "statevector", "mps", "qiskit"]
+keywords = ["quantum", "simulator", "statevector", "mps", "qudit", "photonics", "cv", "qiskit"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",

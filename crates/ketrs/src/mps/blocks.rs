@@ -900,11 +900,7 @@ impl BlockOp<'_> {
         }
         step1_tasks.into_par_iter().for_each(|t| {
             let h = t.part.len() / t.width;
-            let theta = MatRef::from_row_major_slice(
-                &x[t.offset..][..t.d * t.width],
-                t.d,
-                t.width,
-            );
+            let theta = MatRef::from_row_major_slice(&x[t.offset..][..t.d * t.width], t.d, t.width);
             let stack = self.left.stack(t.s).subrows(t.r0, h);
             faer_matmul(
                 MatMut::from_row_major_slice_mut(t.part, h, t.width),
@@ -944,51 +940,51 @@ impl BlockOp<'_> {
         }
         step23_tasks.into_par_iter().for_each(|t| {
             let (r0, m, width, blocks, part) = (t.r0, t.m, t.width, t.blocks, t.part);
-                part.fill(ZERO);
-                BLOCK_Z_SCRATCH.with_borrow_mut(|z_buf| {
-                    for block in blocks {
-                        let stack = self.right.stack(block.t);
-                        if block.copies.is_empty() || stack.nrows() == 0 {
-                            continue;
-                        }
-                        let k = stack.nrows();
-                        let z_len = m * k;
-                        if z_buf.len() < z_len {
-                            z_buf.resize(z_len, ZERO);
-                        }
-                        let z = &mut z_buf[..z_len];
-                        z.fill(ZERO);
-                        for c in &block.copies {
-                            for r in 0..m {
-                                let src = &y[c.y + (r0 + r) * c.stride..][..c.cols];
-                                let dst = &mut z[r * k + c.z_col..][..c.cols];
-                                axpy_fast(dst, src, c.f);
-                            }
-                        }
-                        let n = stack.ncols();
-                        let len = (m - 1) * width + n;
-                        // A strided row-major view, built as the transpose of a
-                        // column-major one: faer 0.24's
-                        // `from_row_major_slice_with_stride_mut` swaps the
-                        // strides.
-                        let dst = MatMut::from_column_major_slice_with_stride_mut(
-                            &mut part[block.column..][..len],
-                            n,
-                            m,
-                            width,
-                        )
-                        .transpose_mut();
-                        faer_matmul(
-                            dst,
-                            Accum::Replace,
-                            MatRef::from_row_major_slice(z, m, k),
-                            stack,
-                            ONE,
-                            Par::Seq,
-                        );
+            part.fill(ZERO);
+            BLOCK_Z_SCRATCH.with_borrow_mut(|z_buf| {
+                for block in blocks {
+                    let stack = self.right.stack(block.t);
+                    if block.copies.is_empty() || stack.nrows() == 0 {
+                        continue;
                     }
-                });
+                    let k = stack.nrows();
+                    let z_len = m * k;
+                    if z_buf.len() < z_len {
+                        z_buf.resize(z_len, ZERO);
+                    }
+                    let z = &mut z_buf[..z_len];
+                    z.fill(ZERO);
+                    for c in &block.copies {
+                        for r in 0..m {
+                            let src = &y[c.y + (r0 + r) * c.stride..][..c.cols];
+                            let dst = &mut z[r * k + c.z_col..][..c.cols];
+                            axpy_fast(dst, src, c.f);
+                        }
+                    }
+                    let n = stack.ncols();
+                    let len = (m - 1) * width + n;
+                    // A strided row-major view, built as the transpose of a
+                    // column-major one: faer 0.24's
+                    // `from_row_major_slice_with_stride_mut` swaps the
+                    // strides.
+                    let dst = MatMut::from_column_major_slice_with_stride_mut(
+                        &mut part[block.column..][..len],
+                        n,
+                        m,
+                        width,
+                    )
+                    .transpose_mut();
+                    faer_matmul(
+                        dst,
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(z, m, k),
+                        stack,
+                        ONE,
+                        Par::Seq,
+                    );
+                }
             });
+        });
     }
 }
 

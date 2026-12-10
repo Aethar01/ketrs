@@ -473,7 +473,7 @@ pytest                        # Python tests
 
 Building with GPU support (`--features gpu`) compiles GLSL compute shaders using `glslc` at build time: install `glslc` / `shaderc` from your package manager (`brew install shaderc molten-vk` on macOS) or the Vulkan SDK, or set `GLSLC=/path/to/glslc`. Running needs only a Vulkan driver (or MoltenVK on macOS, bundled in the macOS Python wheels).
 
-**Status:** Early releases (`0.2.x`); APIs may still evolve. See [CHANGELOG.md](https://github.com/Aethar01/ketrs/blob/main/CHANGELOG.md) for release notes and [docs.rs/ketrs](https://docs.rs/ketrs) for the Rust API reference.
+**Status:** Early releases (`0.3.x`); APIs may still evolve. See [CHANGELOG.md](https://github.com/Aethar01/ketrs/blob/main/CHANGELOG.md) for release notes and [docs.rs/ketrs](https://docs.rs/ketrs) for the Rust API reference.
 
 ## License
 

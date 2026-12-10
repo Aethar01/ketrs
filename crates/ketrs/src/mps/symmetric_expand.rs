@@ -547,7 +547,8 @@ impl Mps {
             let added_here = placement.dim.saturating_sub(ket.right);
             added_total += added_here;
             if added_here > 0 || placed.is_some() {
-                self.tensors[i] = Tensor::from_matrix(grown.transpose(), padded.left, placement.dim);
+                self.tensors[i] =
+                    Tensor::from_matrix(grown.transpose(), padded.left, placement.dim);
                 self.symmetry.as_mut().unwrap().bonds[i + 1] = sectors;
             }
             chain = next;

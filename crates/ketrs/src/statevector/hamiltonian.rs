@@ -321,7 +321,11 @@ impl<T: Scalar> CompiledPauliSum<T> {
                 GroupCoeff::SingleTerm { z, c } => {
                     let (z, c) = (*z, *c);
                     if aligned && (z & low_mask) == 0 {
-                        let coeff = if (base_i & z).count_ones() & 1 != 0 { -c } else { c };
+                        let coeff = if (base_i & z).count_ones() & 1 != 0 {
+                            -c
+                        } else {
+                            c
+                        };
                         axpy_xor(out, coeff, psi, offset, x, low_mask);
                     } else if aligned && x <= low_mask {
                         let src = &psi[offset..offset + len];
@@ -379,14 +383,7 @@ impl<T: Scalar> CompiledPauliSum<T> {
                         let mut b = 0;
                         while b < len {
                             if lo_c != T::ZERO {
-                                axpy_xor(
-                                    &mut out[b..b + m0],
-                                    lo_c,
-                                    psi,
-                                    offset + b,
-                                    x,
-                                    sub_mask,
-                                );
+                                axpy_xor(&mut out[b..b + m0], lo_c, psi, offset + b, x, sub_mask);
                             }
                             if hi_c != T::ZERO {
                                 axpy_xor(
@@ -405,20 +402,24 @@ impl<T: Scalar> CompiledPauliSum<T> {
                         for (k, o) in out.iter_mut().enumerate() {
                             let ki = k ^ x;
                             let i = offset | ki;
-                            let idx = (((i & m0) != 0) as usize)
-                                | ((((i & m1) != 0) as usize) << 1);
+                            let idx =
+                                (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
                             *o += lut[idx] * src[ki];
                         }
                     } else {
                         for (k, o) in out.iter_mut().enumerate() {
                             let i = (offset + k) ^ x;
-                            let idx = (((i & m0) != 0) as usize)
-                                | ((((i & m1) != 0) as usize) << 1);
+                            let idx =
+                                (((i & m0) != 0) as usize) | ((((i & m1) != 0) as usize) << 1);
                             *o += lut[idx] * psi[i];
                         }
                     }
                 }
-                GroupCoeff::Lut { shifts, len: n_sh, lut } => {
+                GroupCoeff::Lut {
+                    shifts,
+                    len: n_sh,
+                    lut,
+                } => {
                     let sh = &shifts[..*n_sh as usize];
                     let all_high = aligned && sh.iter().all(|&s| ((1usize << s) & low_mask) == 0);
                     if all_high {
@@ -465,7 +466,6 @@ impl<T: Scalar> CompiledPauliSum<T> {
 }
 
 impl<T: Scalar> CompiledPauliSum<T> {
-
     /// `out = H psi`.
     pub(super) fn apply(&self, psi: &[T], out: &mut [T]) {
         LinearOperator::apply(self, psi, out)
@@ -722,22 +722,46 @@ mod tests {
         let n = 12;
         let mut h = PauliSum::new();
         // Diagonal terms
-        h.add(0.4, PauliString::new([(0, Pauli::Z), (5, Pauli::Z)]).unwrap());
+        h.add(
+            0.4,
+            PauliString::new([(0, Pauli::Z), (5, Pauli::Z)]).unwrap(),
+        );
         h.add(-0.7, PauliString::new([(11, Pauli::Z)]).unwrap());
         // Const: X on qubit 0, no Z bits
         h.add(0.5, PauliString::new([(0, Pauli::X)]).unwrap());
         // SingleTerm: Y on qubit 1, Z on qubit 9
-        h.add(-0.3, PauliString::new([(1, Pauli::Y), (9, Pauli::Z)]).unwrap());
+        h.add(
+            -0.3,
+            PauliString::new([(1, Pauli::Y), (9, Pauli::Z)]).unwrap(),
+        );
         // Bit1: same X-mask (q2), 2 terms with 1 Z bit
         h.add(0.6, PauliString::new([(2, Pauli::X)]).unwrap());
-        h.add(0.25, PauliString::new([(2, Pauli::X), (3, Pauli::Z)]).unwrap());
+        h.add(
+            0.25,
+            PauliString::new([(2, Pauli::X), (3, Pauli::Z)]).unwrap(),
+        );
         // Bit2: same X-mask (q3, q4), 3 terms with 2 Z bits (includes odd/even Y)
-        h.add(0.8, PauliString::new([(3, Pauli::X), (4, Pauli::X)]).unwrap());
-        h.add(-0.4, PauliString::new([(3, Pauli::Y), (4, Pauli::Y)]).unwrap());
-        h.add(0.2, PauliString::new([(3, Pauli::Y), (4, Pauli::X)]).unwrap());
+        h.add(
+            0.8,
+            PauliString::new([(3, Pauli::X), (4, Pauli::X)]).unwrap(),
+        );
+        h.add(
+            -0.4,
+            PauliString::new([(3, Pauli::Y), (4, Pauli::Y)]).unwrap(),
+        );
+        h.add(
+            0.2,
+            PauliString::new([(3, Pauli::Y), (4, Pauli::X)]).unwrap(),
+        );
         // Lut (k = 4): same X-mask (q5), 4 Z bits
-        h.add(0.3, PauliString::new([(5, Pauli::X), (0, Pauli::Z), (1, Pauli::Z)]).unwrap());
-        h.add(-0.2, PauliString::new([(5, Pauli::X), (6, Pauli::Z), (7, Pauli::Z)]).unwrap());
+        h.add(
+            0.3,
+            PauliString::new([(5, Pauli::X), (0, Pauli::Z), (1, Pauli::Z)]).unwrap(),
+        );
+        h.add(
+            -0.2,
+            PauliString::new([(5, Pauli::X), (6, Pauli::Z), (7, Pauli::Z)]).unwrap(),
+        );
         // General (k = 10 > MAX_LUT_BITS): same X-mask (q10), 10 distinct Z bits
         h.add(
             0.15,
@@ -785,8 +809,8 @@ mod tests {
             GroupedPauliSum::<num_complex::Complex64>::new(&h, n, Imaginary::Reject).unwrap();
         let mut ref_exp = 0.0;
         for (j, (&got, &amp)) in h_psi.iter().zip(psi.amplitudes()).enumerate() {
-            let mut row = num_complex::Complex64::new(diagonal_entry(&grouped.diagonal, j), 0.0)
-                * amp;
+            let mut row =
+                num_complex::Complex64::new(diagonal_entry(&grouped.diagonal, j), 0.0) * amp;
             for g in &grouped.groups {
                 let i = j ^ g.x;
                 row += g.coefficient(i) * psi.amplitudes()[i];

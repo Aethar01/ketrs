@@ -1192,8 +1192,14 @@ mod simd {
             unsafe {
                 let x = _mm256_loadu_pd(lo_ptr.add(k));
                 let y = _mm256_loadu_pd(hi_ptr.add(k));
-                _mm256_storeu_pd(lo_ptr.add(k), _mm256_fmadd_pd(m01, y, _mm256_mul_pd(m00, x)));
-                _mm256_storeu_pd(hi_ptr.add(k), _mm256_fmadd_pd(m11, y, _mm256_mul_pd(m10, x)));
+                _mm256_storeu_pd(
+                    lo_ptr.add(k),
+                    _mm256_fmadd_pd(m01, y, _mm256_mul_pd(m00, x)),
+                );
+                _mm256_storeu_pd(
+                    hi_ptr.add(k),
+                    _mm256_fmadd_pd(m11, y, _mm256_mul_pd(m10, x)),
+                );
             }
             k += 4;
         }
@@ -1287,7 +1293,10 @@ mod simd {
             // SAFETY: k + 4 <= n for both slices.
             unsafe {
                 let p = ptr.add(k);
-                _mm256_storeu_pd(p, _mm256_mul_pd(_mm256_loadu_pd(p), _mm256_loadu_pd(f_ptr.add(k))));
+                _mm256_storeu_pd(
+                    p,
+                    _mm256_mul_pd(_mm256_loadu_pd(p), _mm256_loadu_pd(f_ptr.add(k))),
+                );
             }
             k += 4;
         }
@@ -1414,8 +1423,14 @@ mod simd {
                 unsafe {
                     let x = _mm256_loadu_pd(lo_ptr.add(k));
                     let y = _mm256_loadu_pd(hi_ptr.add(k));
-                    _mm256_storeu_pd(lo_ptr.add(k), _mm256_fmadd_pd(m01, y, _mm256_mul_pd(m00, x)));
-                    _mm256_storeu_pd(hi_ptr.add(k), _mm256_fmadd_pd(m11, y, _mm256_mul_pd(m10, x)));
+                    _mm256_storeu_pd(
+                        lo_ptr.add(k),
+                        _mm256_fmadd_pd(m01, y, _mm256_mul_pd(m00, x)),
+                    );
+                    _mm256_storeu_pd(
+                        hi_ptr.add(k),
+                        _mm256_fmadd_pd(m11, y, _mm256_mul_pd(m10, x)),
+                    );
                 }
                 k += 4;
             }
@@ -1483,7 +1498,8 @@ mod simd {
             }
             while k + 2 <= n {
                 let v = [lo[k], lo[k + 1], hi[k], hi[k + 1]];
-                let row = |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
+                let row =
+                    |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
                 (lo[k], lo[k + 1], hi[k], hi[k + 1]) = (row(0), row(1), row(2), row(3));
                 k += 2;
             }
@@ -1891,8 +1907,7 @@ mod simd {
                     unsafe {
                         let v = _mm256_loadu_ps(ptr.add(2 * k));
                         let (x, y) = (_mm256_permute_ps::<0x44>(v), _mm256_permute_ps::<0xEE>(v));
-                        let (xs, ys) =
-                            (_mm256_permute_ps::<0x11>(v), _mm256_permute_ps::<0xBB>(v));
+                        let (xs, ys) = (_mm256_permute_ps::<0x11>(v), _mm256_permute_ps::<0xBB>(v));
                         let re = _mm256_fmadd_ps(c1_re, y, _mm256_mul_ps(c0_re, x));
                         let im = _mm256_fmadd_ps(c1_im, ys, _mm256_mul_ps(c0_im, xs));
                         _mm256_storeu_ps(ptr.add(2 * k), _mm256_addsub_ps(re, im));
@@ -2113,7 +2128,8 @@ mod simd {
             }
             while k + 2 <= n {
                 let v = [lo[k], lo[k + 1], hi[k], hi[k + 1]];
-                let row = |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
+                let row =
+                    |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
                 (lo[k], lo[k + 1], hi[k], hi[k + 1]) = (row(0), row(1), row(2), row(3));
                 k += 2;
             }
@@ -2234,8 +2250,14 @@ mod simd {
             unsafe {
                 let x = _mm256_loadu_ps(lo_ptr.add(k));
                 let y = _mm256_loadu_ps(hi_ptr.add(k));
-                _mm256_storeu_ps(lo_ptr.add(k), _mm256_fmadd_ps(m01, y, _mm256_mul_ps(m00, x)));
-                _mm256_storeu_ps(hi_ptr.add(k), _mm256_fmadd_ps(m11, y, _mm256_mul_ps(m10, x)));
+                _mm256_storeu_ps(
+                    lo_ptr.add(k),
+                    _mm256_fmadd_ps(m01, y, _mm256_mul_ps(m00, x)),
+                );
+                _mm256_storeu_ps(
+                    hi_ptr.add(k),
+                    _mm256_fmadd_ps(m11, y, _mm256_mul_ps(m10, x)),
+                );
             }
             k += 8;
         }
@@ -2329,7 +2351,10 @@ mod simd {
             // SAFETY: k + 8 <= n for both slices.
             unsafe {
                 let p = ptr.add(k);
-                _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), _mm256_loadu_ps(f_ptr.add(k))));
+                _mm256_storeu_ps(
+                    p,
+                    _mm256_mul_ps(_mm256_loadu_ps(p), _mm256_loadu_ps(f_ptr.add(k))),
+                );
             }
             k += 8;
         }
@@ -2514,8 +2539,14 @@ mod simd {
                 unsafe {
                     let x = _mm256_loadu_ps(lo_ptr.add(k));
                     let y = _mm256_loadu_ps(hi_ptr.add(k));
-                    _mm256_storeu_ps(lo_ptr.add(k), _mm256_fmadd_ps(m01, y, _mm256_mul_ps(m00, x)));
-                    _mm256_storeu_ps(hi_ptr.add(k), _mm256_fmadd_ps(m11, y, _mm256_mul_ps(m10, x)));
+                    _mm256_storeu_ps(
+                        lo_ptr.add(k),
+                        _mm256_fmadd_ps(m01, y, _mm256_mul_ps(m00, x)),
+                    );
+                    _mm256_storeu_ps(
+                        hi_ptr.add(k),
+                        _mm256_fmadd_ps(m11, y, _mm256_mul_ps(m10, x)),
+                    );
                 }
                 k += 8;
             }
@@ -2589,7 +2620,8 @@ mod simd {
             }
             while k + 2 <= n {
                 let v = [lo[k], lo[k + 1], hi[k], hi[k + 1]];
-                let row = |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
+                let row =
+                    |r: usize| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3];
                 (lo[k], lo[k + 1], hi[k], hi[k + 1]) = (row(0), row(1), row(2), row(3));
                 k += 2;
             }
@@ -2840,9 +2872,18 @@ mod tests {
 
     #[test]
     fn simd_kernels_match_scalar_fallbacks() {
-        let c64_real2 = [[C64::new(0.6, 0.0), C64::new(0.8, 0.0)], [C64::new(-0.8, 0.0), C64::new(0.6, 0.0)]];
-        let c64_rx2 = [[C64::new(0.7, 0.0), C64::new(0.0, -0.5)], [C64::new(0.0, -0.5), C64::new(0.7, 0.0)]];
-        let c64_gen2 = [[C64::new(0.3, -0.4), C64::new(0.5, 0.6)], [C64::new(-0.2, 0.7), C64::new(0.1, -0.8)]];
+        let c64_real2 = [
+            [C64::new(0.6, 0.0), C64::new(0.8, 0.0)],
+            [C64::new(-0.8, 0.0), C64::new(0.6, 0.0)],
+        ];
+        let c64_rx2 = [
+            [C64::new(0.7, 0.0), C64::new(0.0, -0.5)],
+            [C64::new(0.0, -0.5), C64::new(0.7, 0.0)],
+        ];
+        let c64_gen2 = [
+            [C64::new(0.3, -0.4), C64::new(0.5, 0.6)],
+            [C64::new(-0.2, 0.7), C64::new(0.1, -0.8)],
+        ];
         let c64_real4: [[C64; 4]; 4] = std::array::from_fn(|r| {
             std::array::from_fn(|c| C64::new(((r * 3 + c * 5) as f64 - 7.0) * 0.13, 0.0))
         });
@@ -2862,14 +2903,22 @@ mod tests {
         );
 
         let f64_2 = [[0.6, 0.8], [-0.8, 0.6]];
-        let f64_4: [[f64; 4]; 4] = std::array::from_fn(|r| {
-            std::array::from_fn(|c| ((r * 3 + c * 5) as f64 - 7.0) * 0.13)
-        });
+        let f64_4: [[f64; 4]; 4] =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((r * 3 + c * 5) as f64 - 7.0) * 0.13));
         check_scalar_kernels(&[f64_2], &[f64_4], |i| (i as f64 * 0.37).sin(), 1e-12);
 
-        let c32_real2 = [[C32::new(0.6, 0.0), C32::new(0.8, 0.0)], [C32::new(-0.8, 0.0), C32::new(0.6, 0.0)]];
-        let c32_rx2 = [[C32::new(0.7, 0.0), C32::new(0.0, -0.5)], [C32::new(0.0, -0.5), C32::new(0.7, 0.0)]];
-        let c32_gen2 = [[C32::new(0.3, -0.4), C32::new(0.5, 0.6)], [C32::new(-0.2, 0.7), C32::new(0.1, -0.8)]];
+        let c32_real2 = [
+            [C32::new(0.6, 0.0), C32::new(0.8, 0.0)],
+            [C32::new(-0.8, 0.0), C32::new(0.6, 0.0)],
+        ];
+        let c32_rx2 = [
+            [C32::new(0.7, 0.0), C32::new(0.0, -0.5)],
+            [C32::new(0.0, -0.5), C32::new(0.7, 0.0)],
+        ];
+        let c32_gen2 = [
+            [C32::new(0.3, -0.4), C32::new(0.5, 0.6)],
+            [C32::new(-0.2, 0.7), C32::new(0.1, -0.8)],
+        ];
         let c32_real4: [[C32; 4]; 4] = std::array::from_fn(|r| {
             std::array::from_fn(|c| C32::new(((r * 3 + c * 5) as f32 - 7.0) * 0.13, 0.0))
         });
@@ -2889,9 +2938,8 @@ mod tests {
         );
 
         let f32_2 = [[0.6f32, 0.8], [-0.8, 0.6]];
-        let f32_4: [[f32; 4]; 4] = std::array::from_fn(|r| {
-            std::array::from_fn(|c| ((r * 3 + c * 5) as f32 - 7.0) * 0.13)
-        });
+        let f32_4: [[f32; 4]; 4] =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((r * 3 + c * 5) as f32 - 7.0) * 0.13));
         check_scalar_kernels(&[f32_2], &[f32_4], |i| (i as f32 * 0.37).sin(), 1e-5);
     }
 }

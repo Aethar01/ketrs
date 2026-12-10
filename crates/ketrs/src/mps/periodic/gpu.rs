@@ -269,7 +269,10 @@ impl GpuLocalOp {
             return true;
         }
         apply_on_device(self, x, out);
-        self.error.lock().expect("GPU periodic error lock").is_none()
+        self.error
+            .lock()
+            .expect("GPU periodic error lock")
+            .is_none()
     }
 
     /// `amps ← exp(-iHt) amps` with the Lanczos recurrence in GPU memory
@@ -317,7 +320,10 @@ impl DeviceOp for GpuLocalOp {
             .max(1);
         let parts_bytes = bytes * max_splits as u64;
 
-        let mut pending = self.pending_upload.lock().expect("GPU periodic upload lock");
+        let mut pending = self
+            .pending_upload
+            .lock()
+            .expect("GPU periodic upload lock");
         let preamble = if let Some(packed) = pending.as_ref() {
             let upload_bytes = packed.len() as u64;
             let mut guard = self.scratch.lock().expect("GPU periodic scratch lock");
@@ -492,8 +498,8 @@ mod tests {
                             for j in 0..r {
                                 let mut acc = C64::new(0.0, 0.0);
                                 for a in 0..l {
-                                    acc += l_stack[(sl * l + i) * l + a]
-                                        * x[(a * phys + p) * r + j];
+                                    acc +=
+                                        l_stack[(sl * l + i) * l + a] * x[(a * phys + p) * r + j];
                                 }
                                 y[((sl * l + i) * phys + p) * r + j] = acc;
                             }
@@ -591,10 +597,12 @@ mod tests {
             },
         ];
         // Also build a norm op in OpSlot::Norm to verify both slots coexist cleanly.
-        let norm_op =
-            GpuLocalOp::new(&ctx, &scratch, OpSlot::Norm, l, r, phys, &specs[1..]).unwrap().unwrap();
-        let ham_op =
-            GpuLocalOp::new(&ctx, &scratch, OpSlot::Ham, l, r, phys, &specs).unwrap().unwrap();
+        let norm_op = GpuLocalOp::new(&ctx, &scratch, OpSlot::Norm, l, r, phys, &specs[1..])
+            .unwrap()
+            .unwrap();
+        let ham_op = GpuLocalOp::new(&ctx, &scratch, OpSlot::Ham, l, r, phys, &specs)
+            .unwrap()
+            .unwrap();
 
         let cpu_ham = CpuRefOp {
             l,
@@ -635,7 +643,8 @@ mod tests {
             .collect();
 
         // 1. Both coexisting operators match CPU matvec.
-        let (mut want_h, mut got_h) = (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
+        let (mut want_h, mut got_h) =
+            (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
         cpu_ham.apply(&x, &mut want_h);
         assert!(ham_op.try_apply(&x, &mut got_h));
         let diff_h = want_h
@@ -645,7 +654,8 @@ mod tests {
             .fold(0.0, f64::max);
         assert!(diff_h < 1e-11, "ham apply diff {diff_h}");
 
-        let (mut want_n, mut got_n) = (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
+        let (mut want_n, mut got_n) =
+            (vec![C64::new(0.0, 0.0); len], vec![C64::new(0.0, 0.0); len]);
         cpu_norm.apply(&x, &mut want_n);
         assert!(norm_op.try_apply(&x, &mut got_n));
         let diff_n = want_n

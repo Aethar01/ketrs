@@ -3633,8 +3633,7 @@ fn apply_parity_1_slice(
             }
             {
                 let in_m = MatRef::from_column_major_slice(in_buf, d_even, cols);
-                let out_m =
-                    MatMut::from_column_major_slice_mut(&mut out_buf[..half], d_even, cols);
+                let out_m = MatMut::from_column_major_slice_mut(&mut out_buf[..half], d_even, cols);
                 faer_matmul(out_m, Accum::Replace, ue_mat, in_m, one, Par::Seq);
             }
             for c in 0..cols {
@@ -3692,11 +3691,8 @@ fn apply_parity_1_slice(
                     stride,
                     2 * stride,
                 );
-                let out_o = MatMut::from_row_major_slice_mut(
-                    &mut scratch[..d_odd * stride],
-                    d_odd,
-                    stride,
-                );
+                let out_o =
+                    MatMut::from_row_major_slice_mut(&mut scratch[..d_odd * stride], d_odd, stride);
                 faer_matmul(out_o, Accum::Replace, uo_mat, in_o, one, Par::Seq);
             }
             for r in 0..d_odd {

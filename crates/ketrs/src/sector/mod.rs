@@ -742,10 +742,7 @@ fn check_sector_conservation<T: Scalar>(
         if x_c == 0 {
             continue;
         }
-        let z_common = g
-            .terms
-            .iter()
-            .fold(usize::MAX, |acc, &(z, _)| acc & z);
+        let z_common = g.terms.iter().fold(usize::MAX, |acc, &(z, _)| acc & z);
         let z_diff = g
             .terms
             .iter()
@@ -867,20 +864,20 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
             && !groups.is_empty()
             && est_bytes <= SEGMENT_TABLE_BYTES)
             .then(|| {
-            let mut offsets = Vec::with_capacity(n_segs + 1);
-            let mut entries = Vec::new();
-            offsets.push(0);
-            for s in 0..n_segs {
-                let h = basis.segment_high(s);
-                for (g_idx, g) in groups.iter().enumerate() {
-                    if let Some(sg) = g.resolve_segment(basis, h, g_idx as u32) {
-                        entries.push(sg);
+                let mut offsets = Vec::with_capacity(n_segs + 1);
+                let mut entries = Vec::new();
+                offsets.push(0);
+                for s in 0..n_segs {
+                    let h = basis.segment_high(s);
+                    for (g_idx, g) in groups.iter().enumerate() {
+                        if let Some(sg) = g.resolve_segment(basis, h, g_idx as u32) {
+                            entries.push(sg);
+                        }
                     }
+                    offsets.push(entries.len());
                 }
-                offsets.push(entries.len());
-            }
-            SegmentGroupTable { offsets, entries }
-        });
+                SegmentGroupTable { offsets, entries }
+            });
         let table = (tabulate_diagonal && grouped.diagonal.len() > 1).then(|| {
             let mut table = vec![0.0; basis.dim()];
             for_each_segment_mut(basis, &mut table, |_, _, states, out| {
@@ -901,13 +898,7 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
 
     /// Accumulate one active `(segment, group)` pair into `out`.
     #[inline]
-    fn apply_segment_group(
-        &self,
-        sg: SegmentGroup,
-        lows: &[u32],
-        psi: &[T],
-        out: &mut [T],
-    ) {
+    fn apply_segment_group(&self, sg: SegmentGroup, lows: &[u32], psi: &[T], out: &mut [T]) {
         let group = &self.groups[sg.group_idx as usize];
         let x_lo = group.x_lo;
         let target_offset = sg.target_offset;
@@ -1176,9 +1167,7 @@ impl<'a, T: Scalar> SectorPauliSum<'a, T> {
     fn expectation(&self, psi: &[T]) -> f64 {
         let n_segs = self.basis.n_segments();
         if self.basis.dim() < SECTOR_PARALLEL_THRESHOLD || n_segs <= 1 {
-            return (0..n_segs)
-                .map(|s| self.segment_expectation(s, psi))
-                .sum();
+            return (0..n_segs).map(|s| self.segment_expectation(s, psi)).sum();
         }
         // Per-segment sums, added in order so the result is reproducible.
         let parts: Vec<f64> = (0..n_segs)

@@ -55,7 +55,10 @@ impl<T: Scalar> DenseState<T> {
         let sum: C64 = if 2 * stride <= BLOCK {
             chunked_sum(self.amps.len(), |range| {
                 let mut acc = C64::new(0.0, 0.0);
-                for (c, chunk) in self.amps[range.clone()].chunks_exact(2 * stride).enumerate() {
+                for (c, chunk) in self.amps[range.clone()]
+                    .chunks_exact(2 * stride)
+                    .enumerate()
+                {
                     let (lo, hi) = chunk.split_at(stride);
                     acc += sum_slice_pair(range.start + c * 2 * stride, lo, hi);
                 }

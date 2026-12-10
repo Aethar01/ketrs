@@ -12,9 +12,9 @@
 //! Krylov or Lanczos recurrence, which runs on the GPU as for dense MPS.
 
 use super::{
-    ApplyScratch, BufferPool, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, MIN_SPLIT_K,
-    PushBytes, Scratch, TARGET_GROUPS, bytes_of, compute_barrier, copy, ensure, evolve, groups,
-    lowest_within, read_complex, upload,
+    ApplyScratch, BufferPool, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, MIN_SPLIT_K, PushBytes,
+    Scratch, TARGET_GROUPS, bytes_of, compute_barrier, copy, ensure, evolve, groups, lowest_within,
+    read_complex, upload,
 };
 use crate::error::Error;
 use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel};
@@ -255,7 +255,11 @@ fn record_products(
 ) {
     let use_split = g.splits > 1 && (flags & ADD) == 0 && parts.is_some();
     let (dst, splits, c_split) = if use_split {
-        (parts.expect("parts buffer"), g.splits as u32, g.out_len as u32)
+        (
+            parts.expect("parts buffer"),
+            g.splits as u32,
+            g.out_len as u32,
+        )
     } else {
         debug_assert_eq!(g.splits, 1, "split-K requires parts buffer and !ADD");
         (c, 1u32, 0u32)
@@ -1040,9 +1044,7 @@ impl<'a> GpuBlockOp<'a> {
             }
         }
         let flops = first.iter().chain(&last).map(Product::flops).sum();
-        if flops < cpu_flop_threshold
-            && left.layout.len + right.layout.len <= SMALL_BLOCK_ENV_LEN
-        {
+        if flops < cpu_flop_threshold && left.layout.len + right.layout.len <= SMALL_BLOCK_ENV_LEN {
             let (left_env, right_env) = sweep.download_pair(left, right)?;
             let owned_sites = match sites {
                 SmallSites::One(w) => OwnedSmallSites::One(w.clone()),
@@ -1491,7 +1493,10 @@ mod tests {
         let mut tables = Tables::default();
         let grouped = tables.products(&products, Some(out_len));
         assert!(grouped.splits > 1, "expected split-K to activate");
-        assert!(grouped.parts[0].1 > 0 && grouped.parts[1].1 > 0, "expected both 8×8 and 16×16 tiles");
+        assert!(
+            grouped.parts[0].1 > 0 && grouped.parts[1].1 > 0,
+            "expected both 8×8 and 16×16 tiles"
+        );
 
         let a_buf = upload(&ctx, bytes_of(&a_data)).unwrap();
         let b_buf = upload(&ctx, bytes_of(&b_data)).unwrap();
@@ -1628,13 +1633,8 @@ mod tests {
                 } else {
                     let left = sweep.left_env(i);
                     let right = sweep.right_env(i);
-                    let plan = Plan::one_site(
-                        &left.layout,
-                        &right.layout,
-                        &mpo.sites[i],
-                        &sym.charges,
-                        i,
-                    );
+                    let plan =
+                        Plan::one_site(&left.layout, &right.layout, &mpo.sites[i], &sym.charges, i);
                     let small = GpuBlockOp::new(
                         sweep,
                         left,

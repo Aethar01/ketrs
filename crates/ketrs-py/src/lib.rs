@@ -1663,9 +1663,9 @@ impl PyStatevector {
     ) -> PyResult<Self> {
         let dt = DType::parse(dtype)?;
         let inner = match (n_qubits, dims) {
-            (Some(CircuitSpec::Count(n)), None) => SvInner::Qubit(
-                by_dtype!(State, dt, T => py.detach(|| DenseState::<T>::zero(n))),
-            ),
+            (Some(CircuitSpec::Count(n)), None) => {
+                SvInner::Qubit(by_dtype!(State, dt, T => py.detach(|| DenseState::<T>::zero(n))))
+            }
             (Some(CircuitSpec::Dims(d)), None) | (None, Some(d)) => {
                 if d.iter().all(|&x| x == 2) {
                     let n = d.len();
@@ -2376,9 +2376,7 @@ impl PyStatevector {
                     .map_err(to_py_err)?;
                 Ok(usize::from(one))
             }
-            SvInner::Qudit(q) => py
-                .detach(|| q.measure_site(qubit, rng))
-                .map_err(to_py_err),
+            SvInner::Qudit(q) => py.detach(|| q.measure_site(qubit, rng)).map_err(to_py_err),
         }
     }
 
@@ -2516,7 +2514,11 @@ fn lowest_eigenstates(
     // Mixed-dimension (or explicit MPO) path when no qubit symmetry sector is given.
     let qudit_mpo = match &hamiltonian {
         Observable::Mpo(mpo) if sector.is_none() => Some(mpo.inner.clone()),
-        Observable::Op(op) if sector.is_none() && (!op.inner.is_qubit() || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())) => {
+        Observable::Op(op)
+            if sector.is_none()
+                && (!op.inner.is_qubit()
+                    || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())) =>
+        {
             Some(op.inner.mpo().map_err(to_py_err)?.clone())
         }
         _ => None,

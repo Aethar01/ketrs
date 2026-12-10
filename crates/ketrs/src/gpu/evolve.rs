@@ -322,7 +322,11 @@ impl<'a> Krylov<'a> {
                         Kernel::Phase,
                         scale(&mut extra, C64::new(1.0 / beta0, 0.0), amps),
                     ),
-                    (self.sets[3][3], Kernel::Phase, scale(&mut extra, y[0], amps)),
+                    (
+                        self.sets[3][3],
+                        Kernel::Phase,
+                        scale(&mut extra, y[0], amps),
+                    ),
                 ];
                 for k in 0..m {
                     if k > 0 {

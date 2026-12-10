@@ -293,10 +293,7 @@ fn solve_davidson(
             let k = kept[c];
             n_u[(i, k)] / n_vals[k].sqrt()
         });
-        let h_proj = matmul(
-            x_sub.adjoint(),
-            matmul(h_view, x_sub.as_ref()).as_ref(),
-        );
+        let h_proj = matmul(x_sub.adjoint(), matmul(h_view, x_sub.as_ref()).as_ref());
         let h_proj =
             Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
         let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0 (2026-12-10)
+
+### Continuous-Variable (Qumodes) & Hybrids
+
+- Full continuous-variable simulation suite (`ModeCircuit`, `ModeState`, `Measured`, `CvChannel`, $\hbar = 2$ Strawberry Fields conventions):
+  - `GaussianState`: exact $O(m)$ covariance-matrix evolution, homodyne/heterodyne conditioning & feed-forward, Gaussian noise channels, Wigner function, exact PNR (`loop_hafnian`) and threshold (`torontonian`) probabilities.
+  - `GaussianMixture`: overflow-free phase-space linear combination of Gaussians (Bourassa et al. 2021) for Gaussian circuits on cat, GKP, and Fock inputs.
+  - `FixedNFockState`, `BosonSampler`, and `boson_sample`: exact $\binom{m+N-1}{N}$ SLOS interferometer pass and Clifford & Clifford boson sampling with repeated-multiplicity Glynn permanents, lossy sub-unitary transfer matrices, distinguishability, and postselection.
+  - `sample_gbs_pnr`, `sample_gbs_threshold`, `pseudo_pnr`: exact Gaussian Boson Sampling with pure-state fast paths, single-factorization PNR chain rule, batched loop hafnians (`loop_hafnian_batch`), connected-component pruning, and multiplexed pseudo-PNR detection.
+  - `WindowSampler`, `time_bin_interferometer`, `time_bin_unitary`: causal liveness scheduling with $O(d^W)$ active-window memory, exact Markov & fixed-$N$ fast paths, and multi-loop time-bin interferometer builders.
+  - `FockState`, `FockDensityMatrix`, `GpuFockState`, `BosonicMps`: universal non-Gaussian cutoff-Fock statevectors (CPU & batched Vulkan FP64 GPU), exact density matrices, and mixed-canonical bosonic MPS with `BosonicMps.to_mps()` / `BosonicMps.from_mps()` interoperability with unified `MPS`.
+  - Automatic backend planning & zero-config execution: `plan_circuit` returns an executable `CvPlan` (`plan.run(circuit)`, `plan.sample(circuit, shots)`), and `run_cv` / `sample_cv` automatically select and run the best CV backend (always overridable via `prefer_backend`). Cutoff-based engines auto-estimate `cutoff` when omitted.
+  - `HybridCircuit` & `HybridState`: mixed-radix $2^{n_q} d^{n_m}$ qubit–qumode simulation with analytic Jaynes–Cummings, anti-JC, conditional displacement/rotation/squeezing/SNAP/beam-splitter gates, `Parameter` / `bind`, `Measured` feed-forward, `CvChannel` and qubit `Channel` noise channels, and zero-permutation `HybridState.to_statevector()`.
+
+### Unified Mixed-Dimension Architecture (Qubits & Qudits)
+
+- Unified `Circuit` supporting default qubits (`d = 2`) and mixed local dimensions (`Circuit([2, 3, 4])`), with generalized shift/clock/DFT/cshift/unitary/parametric rotations, continuous-time `evolve()`, `trotter_evolution()`, and exact Binary/Gray qubit lowering via `to_qubit_circuit(encoding=...)`.
+- Physics-agnostic `Operator` and sparse `MPO` with norm-balanced QR+SVD compression, lazy sparse-MPO and Binary/Gray FWHT `PauliSum` compilation, and `to_matrix(order="lsb"|"msb")`.
+- Unified Python `Statevector` and `MPS` absorbing both the SIMD/GPU/symmetric qubit fast paths and the native mixed-dimension engines (automatic real `f64` fast path, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, adjoint gradients, dynamic trajectories, and parallel Ferris–Vidal sampling).
+- Circuit optimization `Basis::Cx` now lowers `MultiControlled` and `ControlledSwap` to `{CX, 1Q}`.
+
+### Unified API Ergonomics
+
+- Standardized `state.run(circuit)` as an in-place instance method across all discrete, CV, and hybrid engines (`None` on measurement-free circuits, outcomes on measured circuits); added `run_trajectory(...)` on CV/hybrid engines for fresh single-shot trajectories from `set_input` states, and unified `sample_circuit(circuit, shots, ...)` argument ordering everywhere.
+- Added `DensityMatrix.from_circuit(circuit, noise=None, encoding=None)`, unified `DensityMatrix.run(circuit, noise=None)` and `DensityMatrix.sample(shots)`, `SectorStatevector.from_circuit(...)`, `gpu=True` constructor kwargs on `MPS` and `PeriodicMPS`, and opt-in `encoding="binary"|"gray"` lowering on qubit-only engines.
+- `lowest_eigenstates` now infers `n_qubits` automatically when omitted and supports `SparseOperator` and mixed-dimension `Operator`/`MPO`.
+- Added consistent aliases (`apply_operator`, `FockDensityMatrix.to_matrix()`, `MPO.dims`, `MPO.bond_dimensions`, `PeriodicMPS.bond_dims`, `BosonicMps.bond_dimensions`).
+
+### GPU & Platform Support
+
+- Enabled macOS Apple Silicon GPU support via Vulkan/MoltenVK (`VK_KHR_portability_enumeration` / `VK_KHR_portability_subset`), bundling `libMoltenVK.dylib` in macOS wheels (`complex64` on Apple GPUs).
+- Fixed Windows Python wheel interpreter discovery for regular + free-threaded builds in CI.
+
+### Performance & Hardening
+
+- Enabled thin LTO and single codegen unit in release builds.
+- Added AVX2 kernels for `f64`/`C32`/`f32` statevectors, eliminated per-tile allocations, hoisted chunk-invariant Pauli LUTs, capped Krylov basis memory at 512 MiB, and removed double state cloning in adjoint gradients.
+- Optimized Vulkan GPU statevector, MPS-GPU, periodic MPS-GPU, and CV-GPU paths: command-buffer/fence reuse, ReBAR staging preference, active-mask + diagonal commutation tile scheduling, split-K `mps_bgemm`, pooled env buffers, GPU-resident periodic Krylov, single-batch `GpuFockState.run`, and shader LDS/aliasing/upload hardening.
+- Optimized `PeriodicMps::tdvp` for high-$\chi$ $O(p D \chi^3)$ scaling, replaced unnecessary MPS SVDs with QR/EVD, fixed periodic TEBD $O(n^2)$ canonicalisation, and hardened periodic DMRG monotonicity/Davidson restarts.
+- Parallelized and tiled CV Fock gates, 1-pass loss trajectories, batched PNR GBS loop hafnians, precompiled `WindowSampler`, flattened `GaussianMixture`, and GEMM-batched `BosonicMps`/`HybridState`.
+- Python bindings release the GIL (`py.detach`) across compute/GPU methods, use zero-copy NumPy reads safely (respecting writeable buffers), and fix an unused `qiskit_aer` import in `ketrs.qiskit.from_qiskit` for `PauliEvolutionGate`.
+
 ## 0.2.3 (2026-11-25)
 
 ### MPS

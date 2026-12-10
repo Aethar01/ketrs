@@ -38,7 +38,28 @@ state = ketrs.Statevector.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
 print(state.expectation(op))  # 1.0
 ```
 
-`SparseOperator` is supported by `Statevector.expectation`, `apply_pauli_sum`, and `evolve`.
+`SparseOperator` is supported by `Statevector.expectation`, `apply_operator`, `evolve`, and `lowest_eigenstates`.
+
+### Mixed-Dimension Operators & Sparse MPOs (`Operator`, `MPO`)
+
+For mixed-dimension systems (`dims = [d_0, d_1, ...]`, such as spin–boson or lattice gauge models), define a Hamiltonian once with `Operator.from_terms`:
+
+```python
+import numpy as np
+import ketrs
+
+sz2 = np.diag([0.5, -0.5])
+sz3 = np.diag([1.0, 0.0, -1.0])
+H = ketrs.Operator.from_terms([2, 3], one_site_ops={0: sz2, 1: sz3})
+
+# Runs natively on Statevector, MPS (DMRG/TDVP), and lowest_eigenstates
+es = ketrs.lowest_eigenstates(H, k=2)
+print("Ground energy:", es[0].energy)
+
+# Compile lazily to a compressed sparse MPO or a qubit PauliSum (Binary or Gray)
+mpo = H.to_mpo()
+pauli = H.to_pauli_sum(encoding="gray")
+```
 
 ---
 

@@ -243,9 +243,8 @@ impl<T: Scalar> DenseState<T> {
                     [q0, q1] => {
                         assert_ne!(q0, q1, "distinct qubits required for 2-qubit matrix");
                         assert_eq!(matrix.len(), 16);
-                        let m: [[C64; 4]; 4] = std::array::from_fn(|r| {
-                            std::array::from_fn(|c| matrix[r * 4 + c])
-                        });
+                        let m: [[C64; 4]; 4] =
+                            std::array::from_fn(|r| std::array::from_fn(|c| matrix[r * 4 + c]));
                         Ok(Prepared::Quad {
                             op: QuadOp::new(&m).ok_or_else(not_real)?,
                             q0,

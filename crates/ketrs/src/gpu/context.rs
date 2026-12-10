@@ -51,9 +51,11 @@ impl Kernel {
     /// `Hamil` and `Axpy` (`push.a != 0`) at `REDUCTION_GROUPS`.
     pub(crate) fn dispatch_groups(self, push: &Push) -> u32 {
         match self {
-            Kernel::Hamil | Kernel::Axpy if push.a != 0 => {
-                push.units.div_ceil(WORKGROUP).min(REDUCTION_GROUPS).clamp(1, MAX_GROUPS)
-            }
+            Kernel::Hamil | Kernel::Axpy if push.a != 0 => push
+                .units
+                .div_ceil(WORKGROUP)
+                .min(REDUCTION_GROUPS)
+                .clamp(1, MAX_GROUPS),
             _ => self.groups(push.units),
         }
     }
@@ -599,10 +601,8 @@ impl GpuContext {
                 && subgroup.subgroup_size >= 4
                 && subgroup.subgroup_size <= WORKGROUP
         };
-        let (tile_bits_f64, tile_bits_f32) = choose_tile_bits(
-            props.limits.max_compute_shared_memory_size,
-            props.vendor_id,
-        );
+        let (tile_bits_f64, tile_bits_f32) =
+            choose_tile_bits(props.limits.max_compute_shared_memory_size, props.vendor_id);
         // SAFETY: the chosen device supports these features, extensions and
         // the family.
         let device = unsafe {
@@ -861,8 +861,7 @@ impl GpuContext {
                     active_spvs.push(spv);
                 }
                 self.pipelines = vec![vk::Pipeline::null(); all_spvs.len()];
-                let created =
-                    self.compute_pipelines(cache, &active_spvs, self.pipeline_layout)?;
+                let created = self.compute_pipelines(cache, &active_spvs, self.pipeline_layout)?;
                 for (index, pipeline) in active_indices.into_iter().zip(created) {
                     self.pipelines[index] = pipeline;
                 }
@@ -883,8 +882,7 @@ impl GpuContext {
                         self.compute_pipelines(cache, &MPS_SHADERS, self.mps_layout)?;
                     // CV pipelines are optional: a compilation failure on an exotic
                     // driver disables CV GPU kernels without impacting qubit GPU use.
-                    if let Ok(pipes) = self.compute_pipelines(cache, &CV_SHADERS, self.mps_layout)
-                    {
+                    if let Ok(pipes) = self.compute_pipelines(cache, &CV_SHADERS, self.mps_layout) {
                         self.cv_pipelines = pipes;
                     }
                 }
@@ -937,10 +935,9 @@ impl GpuContext {
                         return Err(Error::Gpu(format!("reading SPIR-V: {e}")));
                     }
                 };
-                match d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&code),
-                    None,
-                ) {
+                match d
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                {
                     Ok(m) => modules.push(m),
                     Err(e) => {
                         for m in modules {
@@ -1251,8 +1248,8 @@ impl GpuContext {
             .as_ref()
             .is_some_and(|s| s.mat_buf.size >= mat_bytes && s.out_buf.size >= out_bytes);
         if !fits {
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            let usage =
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let mut mat_buf = self.allocate_raw(mat_bytes, usage, Memory::Upload)?;
             let out_buf = match self.allocate_raw(out_bytes, usage, Memory::Download) {
                 Ok(b) => b,
@@ -1397,7 +1394,7 @@ impl GpuContext {
             let Some((device_memory, kind)) = allocated else {
                 d.destroy_buffer(buffer, None);
                 return Err(
-                    last_err.unwrap_or_else(|| Error::Gpu("no suitable GPU memory type".into())),
+                    last_err.unwrap_or_else(|| Error::Gpu("no suitable GPU memory type".into()))
                 );
             };
             let coherent = self.memory.memory_types[kind as usize]
