@@ -8,7 +8,7 @@
 
 ::: ketrs.Operator
 
-::: ketrs.QuditMpo
+::: ketrs.MPO
 
 ::: ketrs.SparseOperator
 

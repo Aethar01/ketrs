@@ -1,4 +1,4 @@
-"""Tests for unified mixed-dimension Statevector, MPS, Operator, and QuditMpo Python bindings."""
+"""Tests for unified mixed-dimension Statevector, MPS, Operator, and MPO Python bindings."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def shift_sym(d: int) -> np.ndarray:
     return m
 
 
-def build_mixed_mpo(dims: list[int], complex_terms: bool = False) -> ketrs.QuditMpo:
+def build_mixed_mpo(dims: list[int], complex_terms: bool = False) -> ketrs.MPO:
     n = len(dims)
     one_site = {i: (0.3 + 0.12 * i) * spin_z(d) for i, d in enumerate(dims)}
     chains = []
@@ -64,7 +64,7 @@ def build_mixed_mpo(dims: list[int], complex_terms: bool = False) -> ketrs.Qudit
     if complex_terms:
         one_site[0] = one_site[0].astype(np.complex128) + 0.4 * spin_y(dims[0])
         chains.append((0.35, [(0, spin_x(dims[0])), (1, spin_y(dims[1]))]))
-    return ketrs.QuditMpo.from_local_terms(dims, one_site_ops=one_site, local_chains=chains)
+    return ketrs.MPO.from_local_terms(dims, one_site_ops=one_site, local_chains=chains)
 
 
 def test_mpo_constructors_and_norm_balancing():
@@ -81,16 +81,16 @@ def test_mpo_constructors_and_norm_balancing():
     tensors = mpo.to_tensors()
     assert len(tensors) == 4
     assert all(t.dtype == np.float64 for t in tensors)
-    mpo_rt = ketrs.QuditMpo(tensors)
+    mpo_rt = ketrs.MPO(tensors)
     assert mpo_rt.is_real
     np.testing.assert_allclose(mpo_rt.to_matrix(), mpo.to_matrix(), atol=1e-12)
 
-    mpo_c = ketrs.QuditMpo.from_tensors([t.astype(np.complex128) for t in tensors])
+    mpo_c = ketrs.MPO.from_tensors([t.astype(np.complex128) for t in tensors])
     assert mpo_c.is_real  # zero imaginary parts detected automatically
     np.testing.assert_allclose(mpo_c.to_matrix(), mpo.to_matrix(), atol=1e-12)
 
     # Alternative one_site_ops and local_chains input formats.
-    mpo_alt = ketrs.QuditMpo.from_local_terms(
+    mpo_alt = ketrs.MPO.from_local_terms(
         [2, 3, 2],
         one_site_ops=[spin_z(2), None, spin_x(2)],
         local_chains=[
@@ -115,7 +115,7 @@ def test_mpo_constructors_and_norm_balancing():
 
     # Compression and norm balancing on long mixed-dim chain (N=25, d in [6, 9, 12]).
     long_dims = [[6, 9, 12][i % 3] for i in range(25)]
-    long_mpo = ketrs.QuditMpo.from_local_terms(
+    long_mpo = ketrs.MPO.from_local_terms(
         long_dims,
         one_site_ops=[(i, spin_z(d)) for i, d in enumerate(long_dims)],
         local_chains=[(0.5, i, [spin_x(long_dims[i]), spin_x(long_dims[i + 1])]) for i in range(24)],
@@ -266,7 +266,7 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
     assert abs(psi_1s.expectation(mpo) - e0) < 1e-12
 
     # Time-dependent ramp H(s) = (1 - s) H_A + s H_B via tdvp_step.
-    mpo_a = ketrs.QuditMpo.from_local_terms(
+    mpo_a = ketrs.MPO.from_local_terms(
         dims, one_site_ops={i: spin_z(d) for i, d in enumerate(dims)}
     )
     ha = mpo_a.to_matrix()
@@ -286,7 +286,7 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
             (-s * 0.3, [(0, shift_sym(2)), (1, spin_x(3)), (2, shift_sym(2))]),
             (-s * 0.55, 0, [shift_sym(dims[i]) for i in range(4)]),
         ]
-        mpo_s = ketrs.QuditMpo.from_local_terms(dims, one_site_ops=one_s, local_chains=chains_s)
+        mpo_s = ketrs.MPO.from_local_terms(dims, one_site_ops=one_s, local_chains=chains_s)
         sv_exact = expm(-1j * ((1.0 - s) * ha + s * hb) * dt) @ sv_exact
         if step < 4:
             psi_ramp.enrich_krylov(mpo_s, eps=1e-5, max_bond=36)
@@ -435,6 +435,12 @@ def test_operator_unified_engines_and_hardware_trotter():
     assert op.is_real
     assert op.qubit_layout() == [[0], [1, 2], [3]]
 
+    # Operator.to_matrix() matches MPO.to_matrix() in both LSB and MSB order.
+    np.testing.assert_allclose(op.to_matrix(), op.to_mpo().to_matrix(), atol=1e-12)
+    np.testing.assert_allclose(
+        op.to_matrix(order="msb"), op.to_mpo().to_matrix(order="msb"), atol=1e-12
+    )
+
     # Exact ground state on unified Statevector & unified MPS using the same Operator.
     e_sv, gs_sv = ketrs.Statevector.ground_state(op)
     assert gs_sv.dims == dims
@@ -444,6 +450,26 @@ def test_operator_unified_engines_and_hardware_trotter():
     e_mps, _, _ = mps.dmrg(op, max_bond=32)
     assert abs(e_mps - e_sv) < 1e-10
     assert abs(mps.expectation(op) - e_sv) < 1e-10
+
+    # MPS.amplitude works for mixed dimensions (site index list & little-endian int).
+    sv_amps = mps.to_statevector().amplitudes()
+    for p0 in range(dims[0]):
+        for p1 in range(dims[1]):
+            for p2 in range(dims[2]):
+                le = p0 + dims[0] * (p1 + dims[1] * p2)
+                assert abs(mps.amplitude([p0, p1, p2]) - sv_amps[le]) < 1e-12
+                assert abs(mps.amplitude(le) - sv_amps[le]) < 1e-12
+
+    # All-d=2 constructors stay consistently on the qubit fast path.
+    sv_q2 = ketrs.Statevector.product_state([2, 2, 2], [1, 0, 1], seed=3)
+    assert sv_q2.sample(16).shape == (16,)
+    assert sv_q2.sample_counts(10) == {"101": 10}
+    mps_q2 = ketrs.MPS.product_state([2, 2, 2], [1, 0, 1], seed=3)
+    assert mps_q2.sample(16).shape == (16,)
+    assert mps_q2.sample_counts(10) == {"101": 10}
+    assert abs(mps_q2.amplitude([1, 0, 1]) - 1.0) < 1e-12
+    mps_r2 = ketrs.MPS.random([2, 2, 2], bond=4, seed=3)
+    assert mps_r2.sample(16).shape == (16,)
 
     # Unified MPS TDVP and tdvp_step match unified Statevector.evolve(op, t).
     sv_t = ketrs.Statevector.product_state(dims, [1, 2, 0])
@@ -543,9 +569,9 @@ def test_validation_errors():
     with pytest.raises(ValueError):
         ketrs.MPS.product_state([], [])
     with pytest.raises(ValueError):
-        ketrs.QuditMpo([])
+        ketrs.MPO([])
     psi = ketrs.MPS.product_state([2, 3], [0, 0])
-    mpo = ketrs.QuditMpo.from_local_terms([2, 4], one_site_ops={0: spin_z(2)})
+    mpo = ketrs.MPO.from_local_terms([2, 4], one_site_ops={0: spin_z(2)})
     with pytest.raises(ValueError):
         psi.expectation(mpo)
     # max_bond property round-trips truncation cap consistently for mixed dims.

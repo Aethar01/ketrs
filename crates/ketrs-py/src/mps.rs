@@ -141,12 +141,13 @@ fn options(max_bond: usize, cutoff: f64) -> PyResult<MpsOptions> {
     Ok(MpsOptions { max_bond, cutoff })
 }
 
-/// Bits per qubit from a Qiskit-style bitstring (qubit 0 rightmost) or an
-/// integer index.
+/// Basis configuration given as a Qiskit-style bitstring (qubit 0 rightmost),
+/// a little-endian integer index, or a per-site index sequence `[p_0, …, p_{n-1}]`.
 #[derive(FromPyObject)]
 enum BasisState {
     Bitstring(String),
     Index(usize),
+    Indices(Vec<usize>),
 }
 
 impl BasisState {
@@ -165,6 +166,64 @@ impl BasisState {
                 Ok((0..n)
                     .map(|q| q < usize::BITS as usize && i >> q & 1 == 1)
                     .collect())
+            }
+            BasisState::Indices(v) => {
+                if v.len() != n {
+                    return Err(PyValueError::new_err(format!("expected {n} site indices")));
+                }
+                v.iter()
+                    .enumerate()
+                    .map(|(q, &p)| match p {
+                        0 => Ok(false),
+                        1 => Ok(true),
+                        _ => Err(PyValueError::new_err(format!(
+                            "site {q} index {p} out of range for dimension 2"
+                        ))),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn site_indices(&self, dims: &[usize]) -> PyResult<Vec<usize>> {
+        let n = dims.len();
+        match self {
+            BasisState::Indices(v) => {
+                if v.len() != n {
+                    return Err(PyValueError::new_err(format!(
+                        "expected {n} site indices, got {}",
+                        v.len()
+                    )));
+                }
+                for (i, (&p, &d)) in v.iter().zip(dims.iter()).enumerate() {
+                    if p >= d {
+                        return Err(PyValueError::new_err(format!(
+                            "site {i} index {p} out of range for dimension {d}"
+                        )));
+                    }
+                }
+                Ok(v.clone())
+            }
+            BasisState::Index(idx) => {
+                let mut rem = *idx;
+                let mut out = Vec::with_capacity(n);
+                for &d in dims {
+                    out.push(rem % d);
+                    rem /= d;
+                }
+                if rem != 0 {
+                    return Err(PyValueError::new_err("index out of range"));
+                }
+                Ok(out)
+            }
+            BasisState::Bitstring(_) => {
+                if !dims.iter().all(|&d| d == 2) {
+                    return Err(PyValueError::new_err(
+                        "bitstring basis states require qubit (d=2) sites; pass a list of site \
+                         indices [p_0, ...] or integer index",
+                    ));
+                }
+                Ok(self.bits(n)?.into_iter().map(usize::from).collect())
             }
         }
     }
@@ -268,6 +327,32 @@ impl PyMps {
         cutoff: f64,
         seed: Option<u64>,
     ) -> PyResult<Self> {
+        let opts = options(max_bond, cutoff)?;
+        if !dims.is_empty() && dims.iter().all(|&d| d == 2) {
+            if indices.len() != dims.len() {
+                return Err(PyValueError::new_err(format!(
+                    "expected {} basis indices, got {}",
+                    dims.len(),
+                    indices.len()
+                )));
+            }
+            let mut circ = ketrs::Circuit::new(dims.len());
+            for (q, &idx) in indices.iter().enumerate() {
+                if idx >= 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "site {q} index {idx} out of range for dimension 2"
+                    )));
+                }
+                if idx == 1 {
+                    circ.x(q);
+                }
+            }
+            let mps = Mps::from_circuit(&circ, opts).map_err(to_py_err)?;
+            return Ok(PyMps {
+                inner: MpsInner::Qubit(mps),
+                rng: rng_from_seed(seed),
+            });
+        }
         let mut q = QuditMps::product_state(&dims, &indices).map_err(to_py_err)?;
         q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
         Ok(PyMps {
@@ -314,9 +399,13 @@ impl PyMps {
                 if dims.is_empty() {
                     return Err(PyValueError::new_err("need at least one site"));
                 }
-                let mut q = QuditMps::random(&dims, bond, seed, real).map_err(to_py_err)?;
-                q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
-                MpsInner::Qudit(q)
+                if dims.iter().all(|&d| d == 2) {
+                    MpsInner::Qubit(Mps::random(dims.len(), bond, seed, opts))
+                } else {
+                    let mut q = QuditMps::random(&dims, bond, seed, real).map_err(to_py_err)?;
+                    q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
+                    MpsInner::Qudit(q)
+                }
             }
         };
         Ok(PyMps {
@@ -1026,14 +1115,16 @@ impl PyMps {
     }
 
     /// The amplitude of a basis state, given as a Qiskit-style bitstring
-    /// (qubit 0 rightmost) or an integer index.
+    /// (qubit 0 rightmost), a little-endian integer index, or a list of site
+    /// indices `[p_0, …, p_{n-1}]`.
     fn amplitude(&self, state: BasisState) -> PyResult<C64> {
-        let MpsInner::Qubit(ref m) = self.inner else {
-            return Err(PyValueError::new_err(
-                "amplitude() is currently only implemented for qubit (d=2) MPS",
-            ));
-        };
-        Ok(m.amplitude(&state.bits(m.n_qubits())?))
+        match &self.inner {
+            MpsInner::Qubit(m) => Ok(m.amplitude(&state.bits(m.n_qubits())?)),
+            MpsInner::Qudit(q) => {
+                let idxs = state.site_indices(&q.dims())?;
+                q.amplitude(&idxs).map_err(to_py_err)
+            }
+        }
     }
 
     /// The full `Statevector` (exact expansion).

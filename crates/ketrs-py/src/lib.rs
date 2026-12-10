@@ -1702,13 +1702,35 @@ impl PyStatevector {
     #[staticmethod]
     #[pyo3(signature = (dims, indices, seed=None))]
     fn product_state(dims: Vec<usize>, indices: Vec<usize>, seed: Option<u64>) -> PyResult<Self> {
+        if !dims.is_empty() && dims.iter().all(|&d| d == 2) {
+            if indices.len() != dims.len() {
+                return Err(PyValueError::new_err(format!(
+                    "expected {} basis indices, got {}",
+                    dims.len(),
+                    indices.len()
+                )));
+            }
+            let mut circ = Circuit::new(dims.len());
+            for (q, &idx) in indices.iter().enumerate() {
+                if idx >= 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "site {q} index {idx} out of range for dimension 2"
+                    )));
+                }
+                if idx == 1 {
+                    circ.x(q);
+                }
+            }
+            let state = State::Complex(Statevector::from_circuit(&circ));
+            return Ok(Self::wrap(state, rng_from_seed(seed)));
+        }
         let sv = QuditStatevector::product_state(&dims, &indices).map_err(to_py_err)?;
         Ok(Self::wrap_qudit(sv, rng_from_seed(seed)))
     }
 
-    /// Wrap a 1-D amplitude array. For pure-qubit states (`dims=None`), length
-    /// must be a power of two and dtype sets the state's dtype. For mixed
-    /// dimensions, pass `dims=[d_0, d_1, ...]`.
+    /// Wrap a 1-D amplitude array. For pure-qubit states (`dims=None` or all
+    /// `d = 2`), length must be a power of two and dtype sets the state's dtype.
+    /// For mixed dimensions, pass `dims=[d_0, d_1, ...]`.
     #[staticmethod]
     #[pyo3(signature = (amplitudes, seed=None, dims=None))]
     fn from_amplitudes(
@@ -1717,8 +1739,59 @@ impl PyStatevector {
         dims: Option<Vec<usize>>,
     ) -> PyResult<Self> {
         if let Some(dims) = dims {
-            let sv = qudit::extract_qudit_sv_from_amplitudes(&dims, amplitudes)?;
-            return Ok(Self::wrap_qudit(sv, rng_from_seed(seed)));
+            if dims.is_empty() || !dims.iter().all(|&d| d == 2) {
+                let sv = qudit::extract_qudit_sv_from_amplitudes(&dims, amplitudes)?;
+                return Ok(Self::wrap_qudit(sv, rng_from_seed(seed)));
+            }
+            // All d = 2: validate total length matches 2^n and stay on qubit fast path.
+            let expected = 1usize
+                .checked_shl(dims.len() as u32)
+                .ok_or_else(|| PyValueError::new_err("statevector dimension overflow"))?;
+            let state = match amplitudes.extract::<Amplitudes<'_>>()? {
+                Amplitudes::Complex(a) => {
+                    let v = a.as_array();
+                    if v.len() != expected {
+                        return Err(PyValueError::new_err(format!(
+                            "expected {expected} amplitudes for dims {dims:?}, got {}",
+                            v.len()
+                        )));
+                    }
+                    State::Complex(Statevector::from_amplitudes(v.to_vec()).map_err(to_py_err)?)
+                }
+                Amplitudes::Real(a) => {
+                    let v = a.as_array();
+                    if v.len() != expected {
+                        return Err(PyValueError::new_err(format!(
+                            "expected {expected} amplitudes for dims {dims:?}, got {}",
+                            v.len()
+                        )));
+                    }
+                    State::Real(RealStatevector::from_amplitudes(v.to_vec()).map_err(to_py_err)?)
+                }
+                Amplitudes::Complex32(a) => {
+                    let v = a.as_array();
+                    if v.len() != expected {
+                        return Err(PyValueError::new_err(format!(
+                            "expected {expected} amplitudes for dims {dims:?}, got {}",
+                            v.len()
+                        )));
+                    }
+                    State::Complex32(Statevector32::from_amplitudes(v.to_vec()).map_err(to_py_err)?)
+                }
+                Amplitudes::Real32(a) => {
+                    let v = a.as_array();
+                    if v.len() != expected {
+                        return Err(PyValueError::new_err(format!(
+                            "expected {expected} amplitudes for dims {dims:?}, got {}",
+                            v.len()
+                        )));
+                    }
+                    State::Real32(
+                        RealStatevector32::from_amplitudes(v.to_vec()).map_err(to_py_err)?,
+                    )
+                }
+            };
+            return Ok(Self::wrap(state, rng_from_seed(seed)));
         }
         let amps: Amplitudes<'_> = amplitudes.extract()?;
         let state = match amps {

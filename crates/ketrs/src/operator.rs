@@ -353,6 +353,18 @@ impl Operator {
         }
     }
 
+    /// Expand this operator into a dense `(D, D)` matrix in little-endian
+    /// mixed-radix order (matching [`Statevector`](crate::Statevector) and Qiskit).
+    pub fn to_dense_matrix(&self) -> Result<(usize, Vec<C64>), Error> {
+        self.mpo()?.to_dense_matrix()
+    }
+
+    /// Expand this operator into a dense `(D, D)` matrix in big-endian
+    /// `kron(O_0, O_1, …)` order.
+    pub fn to_dense_matrix_msb(&self) -> Result<(usize, Vec<C64>), Error> {
+        self.mpo()?.to_dense_matrix_msb()
+    }
+
     /// Compile this Hermitian operator to a qubit [`PauliSum`] using `encoding`
     /// (`Encoding::Binary` or `Encoding::Gray`).
     ///

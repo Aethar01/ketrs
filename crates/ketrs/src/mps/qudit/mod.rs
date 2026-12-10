@@ -632,6 +632,55 @@ impl QuditMps {
         matches!(self.storage, QuditStorage::Real(_))
     }
 
+    /// Exact amplitude `⟨indices[0], …, indices[n-1] | ψ⟩` in `O(n χ²)` time.
+    pub fn amplitude(&self, indices: &[usize]) -> Result<C64, Error> {
+        let dims = self.dims();
+        if indices.len() != dims.len() {
+            return Err(Error::InvalidArgument(format!(
+                "amplitude expected {} site indices, got {}",
+                dims.len(),
+                indices.len()
+            )));
+        }
+        for (i, (&p, &d)) in indices.iter().zip(dims.iter()).enumerate() {
+            if p >= d {
+                return Err(Error::InvalidArgument(format!(
+                    "site {i} index {p} out of range for dimension {d}"
+                )));
+            }
+        }
+        match &self.storage {
+            QuditStorage::Real(sites) => {
+                let mut vec = vec![1.0_f64];
+                for (site, &p) in sites.iter().zip(indices.iter()) {
+                    let mut next = vec![0.0_f64; site.right];
+                    for (l, &vl) in vec.iter().enumerate() {
+                        let base = (l * site.phys + p) * site.right;
+                        for r in 0..site.right {
+                            next[r] += vl * site.data[base + r];
+                        }
+                    }
+                    vec = next;
+                }
+                Ok(C64::new(vec[0], 0.0))
+            }
+            QuditStorage::Complex(sites) => {
+                let mut vec = vec![C64::new(1.0, 0.0)];
+                for (site, &p) in sites.iter().zip(indices.iter()) {
+                    let mut next = vec![C64::new(0.0, 0.0); site.right];
+                    for (l, &vl) in vec.iter().enumerate() {
+                        let base = (l * site.phys + p) * site.right;
+                        for r in 0..site.right {
+                            next[r] += vl * site.data[base + r];
+                        }
+                    }
+                    vec = next;
+                }
+                Ok(vec[0])
+            }
+        }
+    }
+
     /// Export site tensors as complex 3D arrays `(chi_L, d_i, chi_R)`.
     pub fn to_tensors(&self) -> Vec<QuditMpsSite> {
         match &self.storage {

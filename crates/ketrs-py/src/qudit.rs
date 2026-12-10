@@ -643,6 +643,15 @@ impl PyOperator {
         Ok(PyPauliSum { inner: sum })
     }
 
+    /// Expand this operator into a dense `(D, D)` NumPy matrix (`order="lsb"`
+    /// default, matching `Statevector` and Qiskit; pass `order="msb"` for
+    /// forward `np.kron(O_0, O_1, ...)` order).
+    #[pyo3(signature = (order="lsb"))]
+    fn to_matrix<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyAny>> {
+        let mpo = self.inner.mpo().map_err(to_py_err)?;
+        mpo_to_py_matrix(py, mpo, order)
+    }
+
     /// Build a Trotterized pure-qubit `Circuit` approximating `exp(-i H time)`
     /// via `to_pauli_sum(encoding)` + `pauli_evolution`.
     #[pyo3(signature = (time, steps=1, order=2, encoding="binary"))]
@@ -671,12 +680,12 @@ impl PyOperator {
     }
 }
 
-/// An open-boundary mixed-dimension Matrix Product Operator (MPO).
+/// An open-boundary mixed-dimension Matrix Product Operator (`MPO`).
 ///
 /// Each site `i` acts on a local Hilbert space of dimension `d_i` (which may
 /// vary arbitrarily across sites). Nonzero entries are stored sparsely so
 /// effective Hamiltonian contractions skip zero MPO blocks.
-#[pyclass(name = "QuditMpo", module = "ketrs", frozen, from_py_object)]
+#[pyclass(name = "MPO", module = "ketrs", frozen, from_py_object)]
 #[derive(Clone)]
 pub(crate) struct PyQuditMpo {
     pub(crate) inner: QuditMpo,
@@ -813,24 +822,7 @@ impl PyQuditMpo {
     /// `np.kron(O_0, O_1, ...)` order).
     #[pyo3(signature = (order="lsb"))]
     fn to_matrix<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyAny>> {
-        let mpo = &self.inner;
-        let (dim, data) = match order.to_ascii_lowercase().as_str() {
-            "lsb" => py.detach(|| mpo.to_dense_matrix()).map_err(to_py_err)?,
-            "msb" => py.detach(|| mpo.to_dense_matrix_msb()).map_err(to_py_err)?,
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "order must be 'lsb' or 'msb', got {order:?}"
-                )));
-            }
-        };
-        if self.inner.is_real() {
-            let real_data: Vec<f64> = data.into_iter().map(|c| c.re).collect();
-            let arr = PyArray1::from_vec(py, real_data).reshape([dim, dim])?;
-            Ok(arr.into_any())
-        } else {
-            let arr = PyArray1::from_vec(py, data).reshape([dim, dim])?;
-            Ok(arr.into_any())
-        }
+        mpo_to_py_matrix(py, &self.inner, order)
     }
 
     fn copy(&self) -> Self {
@@ -851,12 +843,36 @@ impl PyQuditMpo {
 
     fn __repr__(&self) -> String {
         format!(
-            "QuditMpo(n_sites={}, max_bond={}, is_real={}, nnz={})",
+            "MPO(n_sites={}, max_bond={}, is_real={}, nnz={})",
             self.inner.n_sites(),
             self.inner.max_bond(),
             self.inner.is_real(),
             self.inner.nnz()
         )
+    }
+}
+
+fn mpo_to_py_matrix<'py>(
+    py: Python<'py>,
+    mpo: &QuditMpo,
+    order: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (dim, data) = match order.to_ascii_lowercase().as_str() {
+        "lsb" => py.detach(|| mpo.to_dense_matrix()).map_err(to_py_err)?,
+        "msb" => py.detach(|| mpo.to_dense_matrix_msb()).map_err(to_py_err)?,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "order must be 'lsb' or 'msb', got {order:?}"
+            )));
+        }
+    };
+    if mpo.is_real() {
+        let real_data: Vec<f64> = data.into_iter().map(|c| c.re).collect();
+        let arr = PyArray1::from_vec(py, real_data).reshape([dim, dim])?;
+        Ok(arr.into_any())
+    } else {
+        let arr = PyArray1::from_vec(py, data).reshape([dim, dim])?;
+        Ok(arr.into_any())
     }
 }
 

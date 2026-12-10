@@ -6,14 +6,14 @@ All discrete simulation engines in `ketrs` share the same `Circuit` (`d = 2` def
 
 | Workload | Recommended Engine | Typical Scale | Key Strengths |
 |---|---|---|---|
-| **General exact circuits (CPU)** | `Statevector` | Up to ~28 qubits (or mixed `dims`) | Unified qubit SIMD/cache-blocked/gate-fused (`complex128`, `float64`, `complex64`, `float32`) and mixed-dimension qudit (`Statevector([2, 3, 4])`, auto real `float64`) engine; `Operator`/`QuditMpo` `ground_state`, Krylov `evolve`, exact adjoint gradients, dynamic trajectories, and `apply_kraus`. |
+| **General exact circuits (CPU)** | `Statevector` | Up to ~28 qubits (or mixed `dims`) | Unified qubit SIMD/cache-blocked/gate-fused (`complex128`, `float64`, `complex64`, `float32`) and mixed-dimension qudit (`Statevector([2, 3, 4])`, auto real `float64`) engine; `Operator`/`MPO` `ground_state`, Krylov `evolve`, exact adjoint gradients, dynamic trajectories, and `apply_kraus`. |
 | **Large exact circuits (GPU)** | `GpuStatevector` | 18–31 qubits | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon via MoltenVK); gates, expectations, sampling, gradients, and $\exp(-iHt)$ on GPU. |
 | **Conserved particle / spin number** | `SectorStatevector` | Sector-dependent | Stores only states matching fixed Hamming weights; rejects sector-breaking ops. |
 | **Exact mixed states & noise** | `DensityMatrix` | Up to ~14 qubits | Exact Kraus channels and per-gate `NoiseModel`s (1.3–4.2× faster than Aer). |
 | **Noisy circuits (>14 qubits)** | `Statevector` (`noise=...`) | Up to ~28 qubits | Quantum trajectories with per-gate Kraus channels and readout error. |
 | **Weakly entangled open chains** | `MPS` | Tens to hundreds of sites (qubits or mixed `dims`) | Unified qubit (TEBD, TDVP, DMRG, conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges, Vulkan FP64 GPU) and mixed-dimension qudit (`MPS([2, 3, 4])`, sparse CSR MPO contractions, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, parallel Ferris–Vidal sampling) engine. |
 | **Weakly entangled closed rings** | `PeriodicMPS` | Tens to hundreds of qubits | Periodic-trace MPS with $(n-1, 0)$ seam gates, PWE compressed DMRG, TDVP, TEBD, conserved charges, GPU. |
-| **Operators & hardware export** | `Operator` + `Circuit` | Any `dims` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `QuditMpo` or Binary/Gray `PauliSum`, and lower mixed-dim circuits via `to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()`. |
+| **Operators & hardware export** | `Operator` + `Circuit` | Any `dims` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `MPO` or Binary/Gray `PauliSum`, and lower mixed-dim circuits via `to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()`. |
 
 ---
 

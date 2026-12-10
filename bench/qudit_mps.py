@@ -1,4 +1,4 @@
-"""Benchmark mixed-dimension MPS / QuditMpo on an N=17, d=14..29, w~45, chi=64 workload.
+"""Benchmark mixed-dimension MPS / MPO on an N=17, d=14..29, w~45, chi=64 workload.
 
 Measures:
 - MPO construction & norm-balanced QR+SVD compression
@@ -34,7 +34,7 @@ def sparse_tridiag(d: int, rng: np.random.Generator, offset: int = 1) -> np.ndar
     return m
 
 
-def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs.QuditMpo:
+def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs.MPO:
     """Build a physics-agnostic mixed-dim Hamiltonian (d in 14..29, w ~ target_w)."""
     rng = np.random.default_rng(seed)
     dims = [14 + ((i * 5) % 16) for i in range(n)]  # spans 14..29
@@ -78,7 +78,7 @@ def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs
             )
 
     t0 = time.perf_counter()
-    mpo = ketrs.QuditMpo.from_local_terms(
+    mpo = ketrs.MPO.from_local_terms(
         dims,
         one_site_ops=one_site,
         local_chains=chains,

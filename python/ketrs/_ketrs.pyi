@@ -16,11 +16,11 @@ GpuDType = Literal["complex", "complex128", "complex64"]
 ResolvedGpuDType = Literal["complex128", "complex64"]
 Angle = float | Parameter
 Encoding = Literal["binary", "gray"]
-Observable = PauliSum | SparseOperator | Operator | QuditMpo | str | Sequence[tuple[str, float]]
+Observable = PauliSum | SparseOperator | Operator | MPO | str | Sequence[tuple[str, float]]
 Matrix2 = Sequence[Sequence[complex]]
 Matrix4 = Sequence[Sequence[complex]]
 ClassicalExpr = tuple[Any, ...]
-BasisState = str | int
+BasisState = str | int | Sequence[int]
 BondSectors = list[tuple[list[int], int]]
 
 class Parameter:
@@ -406,7 +406,7 @@ class Circuit:
         """Arbitrary two-site unitary on `(a, b)` of shape `(d_a * d_b, d_a * d_b)` in `|p_a, p_b⟩` order."""
         ...
 
-    def evolve(self, mpo: QuditMpo | Operator, time: float, steps: int | None = None) -> Circuit:
+    def evolve(self, mpo: MPO | Operator, time: float, steps: int | None = None) -> Circuit:
         """Continuous-time Hamiltonian evolution `exp(-i H time)` under `mpo` or `Operator`."""
         ...
 
@@ -588,12 +588,12 @@ class Statevector:
 
     @staticmethod
     def ground_state(
-        operator: Operator | QuditMpo,
+        operator: Operator | MPO,
         tol: float = 1e-12,
         max_iterations: int = 500,
         seed: int = 0,
     ) -> tuple[float, Statevector]:
-        """Exact ground state `(energy, Statevector)` of an `Operator` or `QuditMpo` via matrix-free Lanczos."""
+        """Exact ground state `(energy, Statevector)` of an `Operator` or `MPO` via matrix-free Lanczos."""
         ...
 
     @property
@@ -665,7 +665,7 @@ class Statevector:
         ...
 
     def expectation(self, observable: Observable) -> float:
-        """Expectation value `⟨ψ|H|ψ⟩` (accepts `PauliSum`, `SparseOperator`, `Operator`, `QuditMpo`, etc.)."""
+        """Expectation value `⟨ψ|H|ψ⟩` (accepts `PauliSum`, `SparseOperator`, `Operator`, `MPO`, etc.)."""
         ...
 
     def expectation_complex(self, observable: Observable) -> complex:
@@ -677,7 +677,7 @@ class Statevector:
         ...
 
     def apply_operator(self, operator: Observable) -> Statevector:
-        """Apply any linear operator (`PauliSum`, `SparseOperator`, `Operator`, `QuditMpo`) to this state."""
+        """Apply any linear operator (`PauliSum`, `SparseOperator`, `Operator`, `MPO`) to this state."""
         ...
 
     def evolve(self, hamiltonian: Observable, time: float) -> None:
@@ -1207,7 +1207,7 @@ class MPS:
         tolerance: float = 1e-10,
         noise: float = 1e-4,
         noise_decay: float = 0.1,
-        gse_mpo: QuditMpo | Operator | None = None,
+        gse_mpo: MPO | Operator | None = None,
         gse_sweeps: int | None = None,
         one_site: bool | None = None,
         krylov_dim: int = 12,
@@ -1215,7 +1215,7 @@ class MPS:
         """Find the ground state of `hamiltonian` in place by DMRG.
 
         Returns `(energy, sweep_energies, converged)`. Accepts `PauliSum`, `Operator`,
-        `QuditMpo`, Pauli label, or term list.
+        `MPO`, Pauli label, or term list.
         """
         ...
 
@@ -1283,16 +1283,16 @@ class MPS:
 
     def apply_mpo(
         self,
-        mpo: QuditMpo | Operator,
+        mpo: MPO | Operator,
         max_bond: int | None = None,
         cutoff: float = 0.0,
     ) -> MPS:
-        """Stoudenmire-White zip-up `H|ψ⟩` (accepts `QuditMpo` or `Operator`)."""
+        """Stoudenmire-White zip-up `H|ψ⟩` (accepts `MPO` or `Operator`)."""
         ...
 
     def enrich_krylov(
         self,
-        mpo: QuditMpo | Operator,
+        mpo: MPO | Operator,
         eps: float = 1e-5,
         max_bond: int | None = None,
     ) -> None:
@@ -2516,7 +2516,7 @@ class Operator:
     """General physics-agnostic linear operator on a discrete Hilbert space of
     local dimensions `dims = [d_0, d_1, ...]`.
 
-    Compiles lazily to a norm-balanced sparse `QuditMpo` for MPS/DMRG/TDVP, or
+    Compiles lazily to a norm-balanced sparse `MPO` for MPS/DMRG/TDVP, or
     to a qubit `PauliSum` via exact factorized Binary/Gray FWHT for hardware
     Trotter circuits and `GpuStatevector`.
     """
@@ -2536,8 +2536,8 @@ class Operator:
         ...
 
     @staticmethod
-    def from_mpo(mpo: QuditMpo) -> Operator:
-        """Wrap a pre-built `QuditMpo` as an `Operator`."""
+    def from_mpo(mpo: MPO) -> Operator:
+        """Wrap a pre-built `MPO` as an `Operator`."""
         ...
 
     @staticmethod
@@ -2559,14 +2559,20 @@ class Operator:
 
     def to_mpo(
         self, compress_tol: float = 1e-12, max_bond: int | None = None
-    ) -> QuditMpo:
-        """Compile this operator to a norm-balanced, sparse `QuditMpo`."""
+    ) -> MPO:
+        """Compile this operator to a norm-balanced, sparse `MPO`."""
         ...
 
     def to_pauli_sum(
         self, encoding: Encoding = "binary", tol: float = 1e-12
     ) -> PauliSum:
         """Compile this Hermitian operator to a qubit `PauliSum` via exact Binary/Gray FWHT."""
+        ...
+
+    def to_matrix(
+        self, order: Literal["lsb", "msb"] = "lsb"
+    ) -> NDArray[np.float64] | NDArray[np.complex128]:
+        """Expand this operator into a dense `(D, D)` matrix (`order="lsb"` default, or `"msb"`)."""
         ...
 
     def trotter_qubit_circuit(
@@ -2581,8 +2587,8 @@ class Operator:
 
     def __repr__(self) -> str: ...
 
-class QuditMpo:
-    """Open-boundary mixed-dimension Matrix Product Operator (MPO).
+class MPO:
+    """Open-boundary mixed-dimension Matrix Product Operator (`MPO`).
 
     Each site `i` acts on a local Hilbert space of dimension `d_i`. Nonzero
     entries are stored sparsely so effective Hamiltonian contractions skip zero
@@ -2591,8 +2597,8 @@ class QuditMpo:
 
     def __init__(self, tensors: Sequence[NDArray[Any]]) -> None: ...
     @staticmethod
-    def from_tensors(tensors: Sequence[NDArray[Any]]) -> QuditMpo:
-        """Construct a `QuditMpo` from per-site 4D arrays `(wL, wR, d_i, d_i)`."""
+    def from_tensors(tensors: Sequence[NDArray[Any]]) -> MPO:
+        """Construct an `MPO` from per-site 4D arrays `(wL, wR, d_i, d_i)`."""
         ...
 
     @staticmethod
@@ -2602,11 +2608,11 @@ class QuditMpo:
         local_chains: Sequence[Any] | None = None,
         compress_tol: float = 1e-12,
         max_bond: int | None = None,
-    ) -> QuditMpo:
-        """Build a norm-balanced, QR+SVD-compressed `QuditMpo` from local terms."""
+    ) -> MPO:
+        """Build a norm-balanced, QR+SVD-compressed `MPO` from local terms."""
         ...
 
-    def compress(self, tol: float = 1e-12, max_bond: int | None = None) -> QuditMpo:
+    def compress(self, tol: float = 1e-12, max_bond: int | None = None) -> MPO:
         """Return a norm-balanced, QR+SVD-compressed copy of this MPO."""
         ...
 
@@ -2626,8 +2632,8 @@ class QuditMpo:
     def to_matrix(
         self, order: Literal["lsb", "msb"] = "lsb"
     ) -> NDArray[np.float64] | NDArray[np.complex128]: ...
-    def copy(self) -> QuditMpo: ...
-    def __copy__(self) -> QuditMpo: ...
-    def __deepcopy__(self, memo: Any) -> QuditMpo: ...
+    def copy(self) -> MPO: ...
+    def __copy__(self) -> MPO: ...
+    def __deepcopy__(self, memo: Any) -> MPO: ...
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...

@@ -677,7 +677,8 @@ impl Circuit {
         if !self.is_qubit() {
             return Err(Error::InvalidArgument(format!(
                 "{engine} requires qubit (d=2) sites, got dims {:?}; \
-                 run natively on QuditStatevector / QuditMps or lower with to_qubit_circuit()",
+                 run on a mixed-dimension engine (Statevector/MPS in Python; \
+                 QuditStatevector/QuditMps in Rust) or lower with to_qubit_circuit()",
                 self.dims
             )));
         }
@@ -685,13 +686,13 @@ impl Circuit {
             if let Operation::Evolve { .. } = op {
                 return Err(Error::InvalidArgument(format!(
                     "{engine} does not execute continuous-time MPO evolve() operations; \
-                     run on QuditStatevector or QuditMps"
+                     run on Statevector/MPS (Python) or QuditStatevector/QuditMps (Rust)"
                 )));
             }
             if !op.is_qubit_op() {
                 return Err(Error::InvalidArgument(format!(
                     "{engine} requires qubit operations; \
-                     run on QuditStatevector / QuditMps or lower with to_qubit_circuit()"
+                     run on a mixed-dimension engine or lower with to_qubit_circuit()"
                 )));
             }
         }
