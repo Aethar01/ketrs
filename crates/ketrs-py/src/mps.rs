@@ -830,22 +830,22 @@ impl PyMps {
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let circ = &circuit.inner;
-        match &self.inner {
-            MpsInner::Qudit(q) => {
-                let seed: u64 = self.rng.random();
-                let rows = py
-                    .detach(|| q.sample_circuit(circ, shots, seed))
-                    .map_err(to_py_err)?;
-                qudit::qudit_clval_counts(py, rows)
-            }
-            MpsInner::Qubit(mps) => {
-                let rng = &mut self.rng;
-                let counts = py
-                    .detach(|| mps.sample_circuit(circ, shots, rng))
-                    .map_err(to_py_err)?;
-                clbit_counts(py, counts, circ.n_clbits())
-            }
+        if matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only() {
+            let q = self.inner.as_qudit_clone()?;
+            let seed: u64 = self.rng.random();
+            let rows = py
+                .detach(|| q.sample_circuit(circ, shots, seed))
+                .map_err(to_py_err)?;
+            return qudit::qudit_clval_counts(py, rows);
         }
+        let MpsInner::Qubit(ref mps) = self.inner else {
+            unreachable!()
+        };
+        let rng = &mut self.rng;
+        let counts = py
+            .detach(|| mps.sample_circuit(circ, shots, rng))
+            .map_err(to_py_err)?;
+        clbit_counts(py, counts, circ.n_clbits())
     }
 
     /// TEBD: `steps` Trotter–Suzuki steps of the given order for exp(-iHt).

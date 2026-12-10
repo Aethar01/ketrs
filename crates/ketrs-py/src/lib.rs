@@ -1948,35 +1948,35 @@ impl PyStatevector {
         noise: Option<PyRef<'_, density::PyNoiseModel>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let circ = &circuit.inner;
-        match &self.state {
-            SvInner::Qudit(q) => {
-                if noise.is_some() {
-                    return Err(PyValueError::new_err(
-                        "NoiseModel is only supported on qubit (d=2) states",
-                    ));
-                }
-                let seed: u64 = self.rng.random();
-                let rows = py
-                    .detach(|| q.sample_circuit(circ, shots, seed))
-                    .map_err(to_py_err)?;
-                qudit::qudit_clval_counts(py, rows)
+        if matches!(self.state, SvInner::Qudit(_)) || !circ.is_qubit_only() {
+            if noise.is_some() {
+                return Err(PyValueError::new_err(
+                    "NoiseModel is only supported on qubit (d=2) states and circuits",
+                ));
             }
-            SvInner::Qubit(state) => {
-                let n = circ.n_clbits();
-                let rng = &mut self.rng;
-                let counts = match noise {
-                    Some(noise) => {
-                        let noise = &noise.inner;
-                        dispatch!(State, state, s => py.detach(|| s.sample_noisy(circ, noise, shots, rng)))
-                    }
-                    None => {
-                        dispatch!(State, state, s => py.detach(|| s.sample_circuit(circ, shots, rng)))
-                    }
-                }
+            let q = self.state.to_qudit();
+            let seed: u64 = self.rng.random();
+            let rows = py
+                .detach(|| q.sample_circuit(circ, shots, seed))
                 .map_err(to_py_err)?;
-                clbit_counts(py, counts, n)
+            return qudit::qudit_clval_counts(py, rows);
+        }
+        let SvInner::Qubit(ref state) = self.state else {
+            unreachable!()
+        };
+        let n = circ.n_clbits();
+        let rng = &mut self.rng;
+        let counts = match noise {
+            Some(noise) => {
+                let noise = &noise.inner;
+                dispatch!(State, state, s => py.detach(|| s.sample_noisy(circ, noise, shots, rng)))
+            }
+            None => {
+                dispatch!(State, state, s => py.detach(|| s.sample_circuit(circ, shots, rng)))
             }
         }
+        .map_err(to_py_err)?;
+        clbit_counts(py, counts, n)
     }
 
     /// A copy of the amplitudes, as an array of the state's dtype.
@@ -2226,7 +2226,7 @@ impl PyStatevector {
     }
 
     /// `⟨ψ(θ)|H|ψ(θ)⟩` and its exact gradient by adjoint differentiation for
-    /// both qubit (`PauliSum`) and mixed-dimension (`Operator` / `QuditMpo`)
+    /// both qubit (`PauliSum`) and mixed-dimension (`Operator` / `MPO`)
     /// parametric circuits. Returns `(value, gradient)`.
     fn expectation_gradient<'py>(
         &self,
@@ -2237,7 +2237,7 @@ impl PyStatevector {
     ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
         let circ = &circuit.inner;
         let use_qudit = matches!(self.state, SvInner::Qudit(_))
-            || !circ.is_qubit()
+            || !circ.is_qubit_only()
             || matches!(observable, Observable::Mpo(_))
             || matches!(&observable, Observable::Op(o) if o.inner.as_pauli_sum().is_none());
         if use_qudit {

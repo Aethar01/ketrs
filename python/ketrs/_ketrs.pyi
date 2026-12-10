@@ -412,13 +412,12 @@ class Circuit:
 
     def trotter_evolution(
         self,
-        operator: Operator,
+        operator: Observable,
         time: float,
         steps: int = 1,
         order: int = 2,
-        encoding: Encoding = "binary",
     ) -> Circuit:
-        """Append a Trotterized pure-qubit evolution of `operator` (for qubit circuits or lowered layouts)."""
+        """Append a Trotter–Suzuki product formula for `exp(-i operator * time)` (1- and 2-site terms)."""
         ...
 
     # Measurement, reset & classical control flow
