@@ -364,7 +364,6 @@ def _append_pauli_evolution(circ: Circuit, op: Instruction, qubits: list[int]) -
     for that, use ``ketrs.Statevector.evolve``.)
     """
     from qiskit.quantum_info import SparsePauliOp
-    from qiskit_aer.noise import NoiseModel as AerNoiseModel
     from qiskit.synthesis import SuzukiTrotter
 
     synthesis = op.synthesis
