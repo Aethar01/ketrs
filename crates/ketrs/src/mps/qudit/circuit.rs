@@ -14,11 +14,12 @@
 //! `Circuit::optimize`, and OpenQASM 3 / hardware export.
 
 use super::mpo::QuditMpo;
-use crate::circuit::{Circuit, Operation, decompose_pauli_rotation};
+use crate::circuit::{Circuit, Operation, QuditRotationKind, decompose_pauli_rotation};
 use crate::error::Error;
 use crate::gate::{Gate, Matrix2, Matrix4, adjoint};
 use crate::mps::linalg::{hermitian_evd, symmetric_evd_f64};
 use crate::observable::Pauli;
+use crate::operator::Encoding;
 use faer::Mat;
 use num_complex::Complex64 as C64;
 use std::f64::consts::TAU;
@@ -196,6 +197,88 @@ pub(crate) fn cphase_matrix(da: usize, db: usize, lambda: f64) -> Result<Vec<C64
         }
     }
     Ok(m)
+}
+
+/// Generator matrix `-i G` such that `d/dθ U(θ) = (-i G) U(θ)` for a
+/// [`QuditRotationKind`] on `sites`.
+pub(crate) fn qudit_rotation_deriv_generator(
+    kind: QuditRotationKind,
+    dims: &[usize],
+    sites: &[usize],
+) -> Vec<C64> {
+    match kind {
+        QuditRotationKind::Rx => {
+            let d = dims[sites[0]];
+            let s = (d as f64 - 1.0) / 2.0;
+            let mut m = vec![ZERO; d * d];
+            for k in 0..d.saturating_sub(1) {
+                let mv = s - (k as f64 + 1.0);
+                let c = 0.5 * (s * (s + 1.0) - mv * (mv + 1.0)).sqrt();
+                m[k * d + (k + 1)] = C64::new(0.0, -c);
+                m[(k + 1) * d + k] = C64::new(0.0, -c);
+            }
+            m
+        }
+        QuditRotationKind::Ry => {
+            let d = dims[sites[0]];
+            let s = (d as f64 - 1.0) / 2.0;
+            let mut m = vec![ZERO; d * d];
+            for k in 0..d.saturating_sub(1) {
+                let mv = s - (k as f64 + 1.0);
+                let c = 0.5 * (s * (s + 1.0) - mv * (mv + 1.0)).sqrt();
+                m[k * d + (k + 1)] = C64::new(-c, 0.0);
+                m[(k + 1) * d + k] = C64::new(c, 0.0);
+            }
+            m
+        }
+        QuditRotationKind::Rz => {
+            let d = dims[sites[0]];
+            let s = (d as f64 - 1.0) / 2.0;
+            let mut m = vec![ZERO; d * d];
+            for j in 0..d {
+                let mz = s - j as f64;
+                m[j * d + j] = C64::new(0.0, -mz);
+            }
+            m
+        }
+        QuditRotationKind::Phase => {
+            let d = dims[sites[0]];
+            let mut m = vec![ZERO; d * d];
+            for j in 0..d {
+                m[j * d + j] = C64::new(0.0, j as f64);
+            }
+            m
+        }
+        QuditRotationKind::CPhase => {
+            let da = dims[sites[0]];
+            let db = dims[sites[1]];
+            let n = da * db;
+            let mut m = vec![ZERO; n * n];
+            for a in 0..da {
+                for b in 0..db {
+                    let idx = a * db + b;
+                    m[idx * n + idx] = C64::new(0.0, (a * b) as f64);
+                }
+            }
+            m
+        }
+    }
+}
+
+/// Evaluate the matrix of a [`QuditRotationKind`] at angle `theta`.
+pub(crate) fn qudit_rotation_matrix(
+    kind: QuditRotationKind,
+    dims: &[usize],
+    sites: &[usize],
+    theta: f64,
+) -> Result<Vec<C64>, Error> {
+    match kind {
+        QuditRotationKind::Rx => spin_rx_matrix(dims[sites[0]], theta),
+        QuditRotationKind::Ry => spin_ry_matrix(dims[sites[0]], theta),
+        QuditRotationKind::Rz => spin_rz_matrix(dims[sites[0]], theta),
+        QuditRotationKind::Phase => phase_matrix(dims[sites[0]], theta),
+        QuditRotationKind::CPhase => cphase_matrix(dims[sites[0]], dims[sites[1]], theta),
+    }
 }
 
 fn vec_to_matrix2(v: &[C64]) -> Matrix2 {
@@ -396,12 +479,22 @@ impl Circuit {
     }
 
     /// Compile this mixed-dimension circuit into an exact pure-qubit
-    /// (`d = 2`) [`Circuit`] via binary encoding.
+    /// (`d = 2`) [`Circuit`] via binary encoding (`Encoding::Binary`).
     ///
-    /// Each site `i` of dimension `d_i` is binary-encoded into
-    /// `k_i = ceil(log2(d_i))` qubits (see [`qubit_layout`](Self::qubit_layout)).
-    /// Unused basis states `d_i ≤ j < 2^{k_i}` are padded with identity so the
-    /// physical subspace is strictly invariant.
+    /// See [`to_qubit_circuit_with`](Self::to_qubit_circuit_with) to choose
+    /// between [`Encoding::Binary`] and [`Encoding::Gray`].
+    pub fn to_qubit_circuit(&self) -> Result<Circuit, Error> {
+        self.to_qubit_circuit_with(Encoding::Binary)
+    }
+
+    /// Compile this mixed-dimension circuit into an exact pure-qubit
+    /// (`d = 2`) [`Circuit`] using `encoding` (`Encoding::Binary` or
+    /// `Encoding::Gray`).
+    ///
+    /// Each site `i` of dimension `d_i` is encoded into `k_i = ceil(log2(d_i))`
+    /// qubits (see [`qubit_layout`](Self::qubit_layout)), mapping basis state
+    /// `|j⟩` to bitstring `encoding.encode(j)` (LSB first). Unused basis states
+    /// are padded with identity so the physical subspace is strictly invariant.
     ///
     /// The resulting pure-qubit circuit can be optimized with
     /// [`Circuit::optimize`], exported to OpenQASM 3 with [`Circuit::to_qasm`]
@@ -409,9 +502,11 @@ impl Circuit {
     /// `Mps`, and `DensityMatrix`.
     ///
     /// Fails if the circuit contains continuous-time [`Operation::Evolve`]
-    /// blocks (which must first be Trotterized into local gates) or
-    /// measurements/resets on non-qubit sites.
-    pub fn to_qubit_circuit(&self) -> Result<Circuit, Error> {
+    /// blocks (use [`Circuit::trotter_evolution`] or
+    /// [`Operator::trotter_qubit_circuit`](crate::Operator::trotter_qubit_circuit)
+    /// to discretize Hamiltonian evolution first) or measurements/resets on
+    /// non-qubit sites.
+    pub fn to_qubit_circuit_with(&self, encoding: Encoding) -> Result<Circuit, Error> {
         if self.is_qubit() && self.ops().iter().all(Operation::is_qubit_op) {
             return Ok(self.clone());
         }
@@ -464,7 +559,7 @@ impl Circuit {
                 }
                 Operation::QuditUnitary1 { target, matrix } => {
                     let d = self.dims()[*target];
-                    let phys: Vec<usize> = (0..d).collect();
+                    let phys: Vec<usize> = (0..d).map(|j| encoding.encode(j)).collect();
                     let phase = lower_subspace_unitary(&mut out, &layout[*target], &phys, matrix)?;
                     if phase != 0.0 {
                         let gp = out.global_phase() + phase;
@@ -483,8 +578,9 @@ impl Circuit {
                     qs.extend_from_slice(&layout[*a]);
                     let mut phys = Vec::with_capacity(da * db);
                     for pa in 0..da {
+                        let ea = encoding.encode(pa);
                         for pb in 0..db {
-                            phys.push((pa << kb) | pb);
+                            phys.push((ea << kb) | encoding.encode(pb));
                         }
                     }
                     let phase = lower_subspace_unitary(&mut out, &qs, &phys, matrix)?;
@@ -493,11 +589,48 @@ impl Circuit {
                         out.set_global_phase(gp);
                     }
                 }
+                Operation::QuditRotation { kind, sites, theta } => {
+                    if binding.is_some() {
+                        return Err(Error::InvalidArgument(
+                            "to_qubit_circuit requires bound parameters on qudit rotations; call \
+                             bind() first"
+                                .into(),
+                        ));
+                    }
+                    let matrix = qudit_rotation_matrix(*kind, self.dims(), sites, *theta)?;
+                    let phase = match *sites.as_slice() {
+                        [target] => {
+                            let d = self.dims()[target];
+                            let phys: Vec<usize> = (0..d).map(|j| encoding.encode(j)).collect();
+                            lower_subspace_unitary(&mut out, &layout[target], &phys, &matrix)?
+                        }
+                        [a, b] => {
+                            let da = self.dims()[a];
+                            let db = self.dims()[b];
+                            let kb = layout[b].len();
+                            let mut qs = Vec::with_capacity(kb + layout[a].len());
+                            qs.extend_from_slice(&layout[b]);
+                            qs.extend_from_slice(&layout[a]);
+                            let mut phys = Vec::with_capacity(da * db);
+                            for pa in 0..da {
+                                let ea = encoding.encode(pa);
+                                for pb in 0..db {
+                                    phys.push((ea << kb) | encoding.encode(pb));
+                                }
+                            }
+                            lower_subspace_unitary(&mut out, &qs, &phys, &matrix)?
+                        }
+                        _ => unreachable!("validated on insertion"),
+                    };
+                    if phase != 0.0 {
+                        let gp = out.global_phase() + phase;
+                        out.set_global_phase(gp);
+                    }
+                }
                 Operation::Evolve { .. } => {
                     return Err(Error::InvalidArgument(
                         "cannot lower continuous-time MPO evolve() directly to discrete qubit \
-                         gates; decompose the Hamiltonian evolution into local gates / Trotter \
-                         steps first"
+                         gates; use trotter_evolution or Operator::trotter_qubit_circuit"
                             .into(),
                     ));
                 }
@@ -816,6 +949,14 @@ pub(crate) fn dispatch_operation<E: QuditExecutor>(
         Operation::QuditUnitary1 { target, matrix } => exec.exec_one_site(*target, matrix),
         Operation::QuditUnitary2 { sites, matrix } => {
             exec.exec_two_site(sites[0], sites[1], matrix)
+        }
+        Operation::QuditRotation { kind, sites, theta } => {
+            let matrix = qudit_rotation_matrix(*kind, dims, sites, *theta)?;
+            match *sites.as_slice() {
+                [target] => exec.exec_one_site(target, &matrix),
+                [a, b] => exec.exec_two_site(a, b, &matrix),
+                _ => unreachable!("validated on insertion"),
+            }
         }
         Operation::Evolve { mpo, time, steps } => exec.exec_evolve(mpo, *time, *steps),
     }

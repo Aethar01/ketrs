@@ -6,7 +6,7 @@
 use crate::error::Error;
 
 /// A single-qubit Pauli operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pauli {
     /// Identity.
     I,

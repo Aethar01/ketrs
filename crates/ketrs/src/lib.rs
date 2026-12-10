@@ -27,6 +27,7 @@ pub mod gpu;
 pub mod library;
 pub mod mps;
 pub mod observable;
+pub mod operator;
 pub mod optimize;
 pub mod parameter;
 pub mod qasm;
@@ -36,7 +37,7 @@ pub mod sparse;
 pub mod statevector;
 mod trajectory;
 
-pub use circuit::{Circuit, Operation};
+pub use circuit::{Circuit, Operation, QuditRotationKind};
 pub use classical::{BinaryOp, Condition, Expr, Instruction};
 pub use density::{Channel, DensityMatrix, NoiseModel};
 pub use error::Error;
@@ -50,6 +51,7 @@ pub use mps::{
 };
 pub use num_complex::{Complex32, Complex64};
 pub use observable::{Pauli, PauliString, PauliSum};
+pub use operator::{Encoding, Operator};
 pub use optimize::{Basis, OptimizationLevel, OptimizeOptions};
 pub use parameter::{Angle, Parameter};
 pub use scalar::{ComplexScalar, Scalar};

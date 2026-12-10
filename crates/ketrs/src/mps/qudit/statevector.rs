@@ -4,19 +4,24 @@
 //! descriptions as [`QuditMps`](super::QuditMps), letting users prototype on
 //! exact dense simulation and scale up to MPS with a one-line backend switch.
 //!
-//! Basis ordering matches [`QuditMps::to_statevector`](super::QuditMps::to_statevector)
-//! and [`QuditMpo::to_dense_matrix`](super::QuditMpo::to_dense_matrix): site `0`
-//! is most significant (`index = (((p_0 * d_1 + p_1) * d_2 + p_2) …)`).
+//! Basis ordering uses **little-endian mixed-radix** matching `Statevector`,
+//! `Mps`, `HybridState`, and Qiskit: site `0` is least significant
+//! (`index = p_0 + d_0 * (p_1 + d_1 * (p_2 + …))`).
 
-use super::circuit::{QuditExecutor, dispatch_operation};
+use super::circuit::{QuditExecutor, dispatch_operation, qudit_rotation_deriv_generator};
 use super::mpo::QuditMpo;
 use super::scalar::QuditScalar;
 use super::tdvp::krylov_expm;
-use crate::circuit::Circuit;
+use crate::circuit::{Binding, Circuit, Operation};
+use crate::classical::{Instruction, Piece};
 use crate::error::Error;
+use crate::gate::Gate;
+use crate::observable::Pauli;
 use crate::statevector::eigen::{EigenOptions, lanczos_lowest_from};
 use crate::statevector::krylov::{LinearOperator, dot, norm};
 use num_complex::Complex64 as C64;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
 /// Maximum Hilbert-space dimension allowed for dense `QuditStatevector`.
@@ -51,13 +56,15 @@ impl QuditStatevector {
             )));
         }
         let mut flat = 0usize;
+        let mut stride = 1usize;
         for (i, (&d, &idx)) in dims.iter().zip(indices).enumerate() {
             if idx >= d {
                 return Err(Error::InvalidArgument(format!(
                     "site {i} basis index {idx} out of range for dimension {d}"
                 )));
             }
-            flat = flat * d + idx;
+            flat += idx * stride;
+            stride *= d;
         }
         let mut amps = vec![0.0f64; total];
         amps[flat] = 1.0;
@@ -307,7 +314,7 @@ impl QuditStatevector {
         matches!(self.storage, SvStorage::Real(_))
     }
 
-    /// Complex amplitudes (length `∏ dims`, site 0 most significant).
+    /// Complex amplitudes (length `∏ dims`, little-endian: site 0 least significant).
     pub fn amplitudes(&self) -> Vec<C64> {
         match &self.storage {
             SvStorage::Real(v) => v.iter().map(|&x| C64::new(x, 0.0)).collect(),
@@ -341,14 +348,14 @@ impl QuditStatevector {
         let probs = self.probabilities();
         let n = self.dims.len();
         let mut out = Vec::with_capacity(n);
-        let mut stride = probs.len();
+        let mut stride = 1usize;
         for &d in &self.dims {
-            stride /= d;
             let mut p_site = vec![0.0f64; d];
             for (idx, &p) in probs.iter().enumerate() {
                 p_site[(idx / stride) % d] += p;
             }
             out.push(p_site);
+            stride *= d;
         }
         out
     }
@@ -390,7 +397,7 @@ impl QuditStatevector {
                     .min(cdf.len().saturating_sub(1));
                 let mut rem = flat;
                 let mut cfg = vec![0usize; n];
-                for i in (0..n).rev() {
+                for i in 0..n {
                     cfg[i] = rem % dims[i];
                     rem /= dims[i];
                 }
@@ -455,8 +462,9 @@ impl QuditStatevector {
 
     fn apply_one_site(&mut self, site: usize, matrix: &[C64]) {
         let d = self.dims[site];
-        let before: usize = self.dims[..site].iter().product();
-        let after: usize = self.dims[site + 1..].iter().product();
+        // Little-endian: sites < site are inner (fast), sites > site are outer (slow).
+        let inner: usize = self.dims[..site].iter().product();
+        let outer: usize = self.dims[site + 1..].iter().product();
         let gate_is_real = matrix.iter().all(|c| c.im == 0.0);
         if !gate_is_real {
             self.promote_to_complex();
@@ -464,20 +472,22 @@ impl QuditStatevector {
         match &mut self.storage {
             SvStorage::Real(amps) => {
                 let m_re: Vec<f64> = matrix.iter().map(|c| c.re).collect();
-                apply_one_site_slice(amps, before, d, after, &m_re);
+                apply_one_site_slice(amps, outer, d, inner, &m_re);
             }
             SvStorage::Complex(amps) => {
-                apply_one_site_slice(amps, before, d, after, matrix);
+                apply_one_site_slice(amps, outer, d, inner, matrix);
             }
         }
     }
 
     fn apply_two_site(&mut self, a: usize, b: usize, matrix: &[C64]) {
         let (da, db) = (self.dims[a], self.dims[b]);
-        let (lo, hi, mat) = if a < b {
-            (a, b, matrix.to_vec())
+        // Little-endian: higher site index has larger stride (outer in 2-site block).
+        // `matrix` is in |p_a, p_b⟩ order; `apply_two_site_slice` expects |p_hi, p_lo⟩.
+        let (lo, hi, mat) = if a > b {
+            (b, a, matrix.to_vec())
         } else {
-            // Reorder gate from |p_a, p_b⟩ to |p_b, p_a⟩ so lo = b < hi = a.
+            // Reorder gate from |p_a, p_b⟩ to |p_b, p_a⟩ so hi = b > lo = a.
             let dim = da * db;
             let mut perm = vec![C64::new(0.0, 0.0); dim * dim];
             for pa_out in 0..da {
@@ -491,7 +501,7 @@ impl QuditStatevector {
                     }
                 }
             }
-            (b, a, perm)
+            (a, b, perm)
         };
         let gate_is_real = mat.iter().all(|c| c.im == 0.0);
         if !gate_is_real {
@@ -499,19 +509,444 @@ impl QuditStatevector {
         }
         let d_lo = self.dims[lo];
         let d_hi = self.dims[hi];
-        let before: usize = self.dims[..lo].iter().product();
+        let inner: usize = self.dims[..lo].iter().product();
         let mid: usize = self.dims[lo + 1..hi].iter().product();
-        let after: usize = self.dims[hi + 1..].iter().product();
+        let outer: usize = self.dims[hi + 1..].iter().product();
         match &mut self.storage {
             SvStorage::Real(amps) => {
                 let m_re: Vec<f64> = mat.iter().map(|c| c.re).collect();
-                apply_two_site_slice(amps, before, d_lo, mid, d_hi, after, &m_re);
+                apply_two_site_slice(amps, outer, d_hi, mid, d_lo, inner, &m_re);
             }
             SvStorage::Complex(amps) => {
-                apply_two_site_slice(amps, before, d_lo, mid, d_hi, after, &mat);
+                apply_two_site_slice(amps, outer, d_hi, mid, d_lo, inner, &mat);
             }
         }
     }
+
+    /// Exact expectation value and adjoint gradient
+    /// `(⟨ψ(θ)|H|ψ(θ)⟩, ∇_θ ⟨ψ(θ)|H|ψ(θ)⟩)` for a parametric unitary [`Circuit`]
+    /// on arbitrary mixed dimensions, computed in a single forward + backward pass.
+    pub fn expectation_gradient(
+        &self,
+        circuit: &Circuit,
+        values: &[f64],
+        mpo: &QuditMpo,
+    ) -> Result<(f64, Vec<f64>), Error> {
+        circuit.check_unitary()?;
+        self.check_mpo(mpo)?;
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match state dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        for op in circuit.ops() {
+            if matches!(op, Operation::Evolve { .. }) {
+                return Err(Error::InvalidArgument(
+                    "expectation_gradient does not differentiate opaque MPO evolve() blocks; \
+                     use trotter_evolution for differentiable time evolution"
+                        .into(),
+                ));
+            }
+        }
+        let bound = circuit.bind(values)?;
+        let mut psi = self.clone();
+        psi.run(&bound)?;
+        let mut lam = psi.apply_mpo(mpo)?;
+        let energy = psi.inner(&lam)?.re;
+
+        let mut bindings_by_op: Vec<Option<Binding>> = vec![None; bound.ops().len()];
+        for &b in circuit.bindings() {
+            bindings_by_op[b.op] = Some(b);
+        }
+
+        let dims = self.dims.clone();
+        let mut grad = vec![0.0f64; circuit.n_parameters()];
+        for (k, op) in bound.ops().iter().enumerate().rev() {
+            if let Some(b) = bindings_by_op[k] {
+                let mut dpsi = psi.clone();
+                apply_deriv_generator(&mut dpsi, op, &dims)?;
+                let de = 2.0 * lam.inner(&dpsi)?.re;
+                grad[b.parameter] += b.scale * de;
+            }
+            let inv = op.inverse();
+            dispatch_operation(&inv, &dims, &mut psi)?;
+            dispatch_operation(&inv, &dims, &mut lam)?;
+        }
+        Ok((energy, grad))
+    }
+
+    /// Projectively measure `site` in the computational basis `0..d_site`,
+    /// collapsing and renormalising the state, and return the sampled outcome.
+    pub fn measure_site(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        if site >= self.dims.len() {
+            return Err(Error::QubitOutOfRange {
+                qubit: site,
+                n_qubits: self.dims.len(),
+            });
+        }
+        let d = self.dims[site];
+        let stride: usize = self.dims[..site].iter().product();
+        let mut weights = vec![0.0f64; d];
+        match &self.storage {
+            SvStorage::Real(v) => {
+                for (idx, &a) in v.iter().enumerate() {
+                    weights[(idx / stride) % d] += a * a;
+                }
+            }
+            SvStorage::Complex(v) => {
+                for (idx, &a) in v.iter().enumerate() {
+                    weights[(idx / stride) % d] += a.norm_sqr();
+                }
+            }
+        }
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 {
+            return Err(Error::InvalidArgument(
+                "cannot measure a zero-norm state".into(),
+            ));
+        }
+        let r = rng.random::<f64>() * total;
+        let mut acc = 0.0;
+        let mut outcome = d - 1;
+        for (s, &w) in weights.iter().enumerate() {
+            acc += w;
+            if r < acc {
+                outcome = s;
+                break;
+            }
+        }
+        let inv_norm = 1.0 / weights[outcome].sqrt();
+        match &mut self.storage {
+            SvStorage::Real(v) => {
+                for (idx, a) in v.iter_mut().enumerate() {
+                    if (idx / stride) % d == outcome {
+                        *a *= inv_norm;
+                    } else {
+                        *a = 0.0;
+                    }
+                }
+            }
+            SvStorage::Complex(v) => {
+                for (idx, a) in v.iter_mut().enumerate() {
+                    if (idx / stride) % d == outcome {
+                        *a *= inv_norm;
+                    } else {
+                        *a = C64::new(0.0, 0.0);
+                    }
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Measure `site` and reset it to `|0⟩`, returning the measured outcome.
+    pub fn reset_site(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        let outcome = self.measure_site(site, rng)?;
+        if outcome != 0 {
+            let d = self.dims[site];
+            let shift_back = super::circuit::shift_matrix(d, -(outcome as isize));
+            self.apply_one_site(site, &shift_back);
+        }
+        Ok(outcome)
+    }
+
+    /// Apply one stochastic quantum jump from a single-site Kraus channel
+    /// `{K_m}` (`∑ K_m† K_m = I`, each `d_site × d_site` row-major), returning
+    /// the index `m` of the sampled Kraus operator.
+    pub fn apply_kraus(
+        &mut self,
+        site: usize,
+        kraus: &[Vec<C64>],
+        rng: &mut impl Rng,
+    ) -> Result<usize, Error> {
+        if site >= self.dims.len() {
+            return Err(Error::QubitOutOfRange {
+                qubit: site,
+                n_qubits: self.dims.len(),
+            });
+        }
+        let d = self.dims[site];
+        if kraus.is_empty() {
+            return Err(Error::InvalidArgument(
+                "Kraus channel must have at least one operator".into(),
+            ));
+        }
+        let mut candidates = Vec::with_capacity(kraus.len());
+        let mut weights = Vec::with_capacity(kraus.len());
+        for (k, mat) in kraus.iter().enumerate() {
+            if mat.len() != d * d {
+                return Err(Error::InvalidArgument(format!(
+                    "Kraus operator {k} on site {site} (d={d}) expects {} entries, got {}",
+                    d * d,
+                    mat.len()
+                )));
+            }
+            let mut next = self.clone();
+            next.apply_one_site(site, mat);
+            weights.push(next.norm_sqr());
+            candidates.push(next);
+        }
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 {
+            return Err(Error::InvalidArgument(
+                "Kraus channel annihilated the state".into(),
+            ));
+        }
+        let r = rng.random::<f64>() * total;
+        let mut acc = 0.0;
+        let mut chosen = kraus.len() - 1;
+        for (m, &w) in weights.iter().enumerate() {
+            acc += w;
+            if r < acc {
+                chosen = m;
+                break;
+            }
+        }
+        let inv = 1.0 / weights[chosen].sqrt();
+        let mut next = candidates.swap_remove(chosen);
+        match &mut next.storage {
+            SvStorage::Real(v) => v.iter_mut().for_each(|x| *x *= inv),
+            SvStorage::Complex(v) => v.iter_mut().for_each(|x| *x *= inv),
+        }
+        *self = next;
+        Ok(chosen)
+    }
+
+    /// Execute one stochastic trajectory of a dynamic circuit (supporting
+    /// `measure`, `reset`, `assign`, `if_test`, `while_loop`, and `for_loop`
+    /// on arbitrary mixed dimensions), returning the final classical slot values.
+    pub fn run_trajectory(
+        &mut self,
+        circuit: &Circuit,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<u64>, Error> {
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match state dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
+        let mut clvals = vec![0u64; circuit.n_clbits()];
+        let flow = run_qudit_trajectory_body(self, circuit, &mut clvals, rng)?;
+        if !matches!(flow, TrajFlow::Normal) {
+            return Err(Error::InvalidArgument(
+                "break or continue used outside a loop".into(),
+            ));
+        }
+        Ok(clvals)
+    }
+
+    /// Sample `shots` independent trajectories of a dynamic circuit in parallel,
+    /// returning one classical outcome vector per shot.
+    pub fn sample_circuit(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        seed: u64,
+    ) -> Result<Vec<Vec<u64>>, Error> {
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match state dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
+        (0..shots)
+            .into_par_iter()
+            .map(|shot_idx| {
+                let mut st = self.clone();
+                let mut rng = StdRng::seed_from_u64(
+                    seed.wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                st.run_trajectory(circuit, &mut rng)
+            })
+            .collect()
+    }
+}
+
+/// Apply the derivative generator `-i G` (`dU/dθ = (-i G) U`) to `state` in place.
+fn apply_deriv_generator(
+    state: &mut QuditStatevector,
+    op: &Operation,
+    dims: &[usize],
+) -> Result<(), Error> {
+    let z = C64::new(0.0, 0.0);
+    let i_unit = C64::new(0.0, 1.0);
+    let gate_gen = |gate: &Gate| -> Result<[C64; 4], Error> {
+        Ok(match gate {
+            Gate::Rx(_) => [z, -0.5 * i_unit, -0.5 * i_unit, z],
+            Gate::Ry(_) => [z, C64::new(-0.5, 0.0), C64::new(0.5, 0.0), z],
+            Gate::Rz(_) => [-0.5 * i_unit, z, z, 0.5 * i_unit],
+            Gate::Phase(_) => [z, z, z, i_unit],
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "gate {gate:?} is not parameterisable"
+                )));
+            }
+        })
+    };
+    match op {
+        Operation::Gate { gate, target } => {
+            let g = gate_gen(gate)?;
+            state.apply_one_site(*target, &g);
+        }
+        Operation::Controlled {
+            gate,
+            control,
+            target,
+        } => {
+            let g = gate_gen(gate)?;
+            let mut m = [z; 16];
+            m[10] = g[0];
+            m[11] = g[1];
+            m[14] = g[2];
+            m[15] = g[3];
+            state.apply_two_site(*control, *target, &m);
+        }
+        Operation::PauliRotation { pauli, .. } => {
+            for &(q, p) in pauli.ops() {
+                let m = match p {
+                    Pauli::I => [C64::new(1.0, 0.0), z, z, C64::new(1.0, 0.0)],
+                    Pauli::X => [z, C64::new(1.0, 0.0), C64::new(1.0, 0.0), z],
+                    Pauli::Y => [z, -i_unit, i_unit, z],
+                    Pauli::Z => [C64::new(1.0, 0.0), z, z, C64::new(-1.0, 0.0)],
+                };
+                state.apply_one_site(q, &m);
+            }
+            state.promote_to_complex();
+            if let SvStorage::Complex(v) = &mut state.storage {
+                let factor = -0.5 * i_unit;
+                v.iter_mut().for_each(|x| *x *= factor);
+            }
+        }
+        Operation::QuditRotation { kind, sites, .. } => {
+            let mat = qudit_rotation_deriv_generator(*kind, dims, sites);
+            match *sites.as_slice() {
+                [t] => state.apply_one_site(t, &mat),
+                [a, b] => state.apply_two_site(a, b, &mat),
+                _ => unreachable!("validated on insertion"),
+            }
+        }
+        _ => {
+            return Err(Error::InvalidArgument(format!(
+                "operation {op:?} is not parameterisable"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) enum TrajFlow {
+    Normal,
+    Break,
+    Continue,
+}
+
+pub(crate) trait QuditTrajectoryEngine {
+    fn run_unitary(&mut self, circuit: &Circuit) -> Result<(), Error>;
+    fn measure_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error>;
+    fn reset_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error>;
+}
+
+impl QuditTrajectoryEngine for QuditStatevector {
+    fn run_unitary(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        self.run(circuit)?;
+        Ok(())
+    }
+
+    fn measure_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        self.measure_site(site, rng)
+    }
+
+    fn reset_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        self.reset_site(site, rng)
+    }
+}
+
+pub(crate) fn run_qudit_trajectory_body<E: QuditTrajectoryEngine>(
+    engine: &mut E,
+    circuit: &Circuit,
+    clvals: &mut [u64],
+    rng: &mut impl Rng,
+) -> Result<TrajFlow, Error> {
+    const MAX_LOOP_PASSES: usize = 1_000_000;
+    for piece in circuit.pieces() {
+        match piece {
+            Piece::Gates(run) => {
+                if !run.is_empty() || run.global_phase() != 0.0 {
+                    engine.run_unitary(&run)?;
+                }
+            }
+            Piece::Instruction(inst) => match inst {
+                Instruction::Measure { qubit, clbit } => {
+                    let outcome = engine.measure_site_dyn(*qubit, rng)?;
+                    clvals[*clbit] = outcome as u64;
+                }
+                Instruction::Reset { qubit } => {
+                    let _ = engine.reset_site_dyn(*qubit, rng)?;
+                }
+                Instruction::Assign { clbit, value } => {
+                    clvals[*clbit] = value.eval_values(clvals);
+                }
+                Instruction::IfElse {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let branch = if condition.holds_values(clvals) {
+                        then
+                    } else {
+                        otherwise
+                    };
+                    let flow = run_qudit_trajectory_body(engine, branch, clvals, rng)?;
+                    if !matches!(flow, TrajFlow::Normal) {
+                        return Ok(flow);
+                    }
+                }
+                Instruction::While { condition, body } => {
+                    let mut passes = 0usize;
+                    while condition.holds_values(clvals) {
+                        passes += 1;
+                        if passes > MAX_LOOP_PASSES {
+                            return Err(Error::NotConverged(format!(
+                                "while loop exceeded {MAX_LOOP_PASSES} passes"
+                            )));
+                        }
+                        match run_qudit_trajectory_body(engine, body, clvals, rng)? {
+                            TrajFlow::Normal | TrajFlow::Continue => {}
+                            TrajFlow::Break => break,
+                        }
+                    }
+                }
+                Instruction::For { passes } => {
+                    for body in passes {
+                        match run_qudit_trajectory_body(engine, body, clvals, rng)? {
+                            TrajFlow::Normal | TrajFlow::Continue => {}
+                            TrajFlow::Break => break,
+                        }
+                    }
+                }
+                Instruction::Break => return Ok(TrajFlow::Break),
+                Instruction::Continue => return Ok(TrajFlow::Continue),
+            },
+        }
+    }
+    Ok(TrajFlow::Normal)
 }
 
 fn validate_dims(dims: &[usize]) -> Result<usize, Error> {
@@ -633,47 +1068,50 @@ fn apply_mpo_statevector<T: QuditScalar>(mpo: &QuditMpo, x: &[T], out: &mut [T])
     let total = x.len();
     let is_real = mpo.is_real();
     let mut cur: Vec<T> = x.to_vec();
-    let mut left_dim = 1usize;
-    let mut right_dim = total;
+    // Little-endian mixed-radix: sweep sites n-1 down to 0 using `by_left`.
+    // `outer_dim` tracks already-processed sites (i+1..n), `inner_dim` tracks
+    // remaining sites (0..=i).
+    let mut outer_dim = 1usize;
+    let mut inner_dim = total;
 
-    for site in &mpo.sites {
+    for site in mpo.sites.iter().rev() {
         let d = site.phys;
-        let wl = site.left;
-        let wr = site.right;
-        let after = right_dim / d;
-        let mut next = vec![T::ZERO; left_dim * d * wr * after];
-        let tab = &site.by_right;
+        let w_in = site.right;
+        let w_out = site.left;
+        let after = inner_dim / d;
+        let mut next = vec![T::ZERO; outer_dim * d * w_out * after];
+        let tab = &site.by_left;
 
         let cur_ref = &cur;
-        let in_stride = wl * d * after;
-        let out_stride = d * wr * after;
-        let process_left = |(l_idx, out_chunk): (usize, &mut [T])| {
-            let cur_base = l_idx * in_stride;
-            for &(b, p_out, start, end) in &tab.active {
-                let dst = &mut out_chunk[(p_out as usize * wr + b as usize) * after..][..after];
+        let in_stride = w_in * d * after;
+        let out_stride = d * w_out * after;
+        let process_outer = |(o_idx, out_chunk): (usize, &mut [T])| {
+            let cur_base = o_idx * in_stride;
+            for &(a, p_out, start, end) in &tab.active {
+                let dst = &mut out_chunk[(p_out as usize * w_out + a as usize) * after..][..after];
                 for idx in start..end {
-                    let a = tab.in_bond[idx] as usize;
+                    let b = tab.in_bond[idx] as usize;
                     let p_in = tab.p_in[idx] as usize;
                     let coeff = tab.coeff[idx];
-                    let src = &cur_ref[cur_base + (a * d + p_in) * after..][..after];
+                    let src = &cur_ref[cur_base + (b * d + p_in) * after..][..after];
                     T::mpo_axpy_slice(dst, src, coeff, is_real);
                 }
             }
         };
 
-        if left_dim >= 4 && next.len() >= 4096 {
+        if outer_dim >= 4 && next.len() >= 4096 {
             next.par_chunks_mut(out_stride)
                 .enumerate()
-                .for_each(process_left);
+                .for_each(process_outer);
         } else {
             next.chunks_mut(out_stride)
                 .enumerate()
-                .for_each(process_left);
+                .for_each(process_outer);
         }
 
         cur = next;
-        left_dim *= d;
-        right_dim = after;
+        outer_dim *= d;
+        inner_dim = after;
     }
     out.copy_from_slice(&cur);
 }

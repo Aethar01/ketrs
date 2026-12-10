@@ -31,8 +31,11 @@ use crate::error::Error;
 use effective::{HasScratch, expectation_raw};
 use faer::{Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use scalar::QuditScalar;
+use statevector::{QuditTrajectoryEngine, TrajFlow, run_qudit_trajectory_body};
 
 /// Which side of a two-site SVD split receives the singular values.
 #[derive(Clone, Copy)]
@@ -629,6 +632,55 @@ impl QuditMps {
         matches!(self.storage, QuditStorage::Real(_))
     }
 
+    /// Exact amplitude `⟨indices[0], …, indices[n-1] | ψ⟩` in `O(n χ²)` time.
+    pub fn amplitude(&self, indices: &[usize]) -> Result<C64, Error> {
+        let dims = self.dims();
+        if indices.len() != dims.len() {
+            return Err(Error::InvalidArgument(format!(
+                "amplitude expected {} site indices, got {}",
+                dims.len(),
+                indices.len()
+            )));
+        }
+        for (i, (&p, &d)) in indices.iter().zip(dims.iter()).enumerate() {
+            if p >= d {
+                return Err(Error::InvalidArgument(format!(
+                    "site {i} index {p} out of range for dimension {d}"
+                )));
+            }
+        }
+        match &self.storage {
+            QuditStorage::Real(sites) => {
+                let mut vec = vec![1.0_f64];
+                for (site, &p) in sites.iter().zip(indices.iter()) {
+                    let mut next = vec![0.0_f64; site.right];
+                    for (l, &vl) in vec.iter().enumerate() {
+                        let base = (l * site.phys + p) * site.right;
+                        for r in 0..site.right {
+                            next[r] += vl * site.data[base + r];
+                        }
+                    }
+                    vec = next;
+                }
+                Ok(C64::new(vec[0], 0.0))
+            }
+            QuditStorage::Complex(sites) => {
+                let mut vec = vec![C64::new(1.0, 0.0)];
+                for (site, &p) in sites.iter().zip(indices.iter()) {
+                    let mut next = vec![C64::new(0.0, 0.0); site.right];
+                    for (l, &vl) in vec.iter().enumerate() {
+                        let base = (l * site.phys + p) * site.right;
+                        for r in 0..site.right {
+                            next[r] += vl * site.data[base + r];
+                        }
+                    }
+                    vec = next;
+                }
+                Ok(vec[0])
+            }
+        }
+    }
+
     /// Export site tensors as complex 3D arrays `(chi_L, d_i, chi_R)`.
     pub fn to_tensors(&self) -> Vec<QuditMpsSite> {
         match &self.storage {
@@ -677,8 +729,9 @@ impl QuditMps {
         }
     }
 
-    /// Expand the MPS to a dense statevector of length `∏ d_i` (site 0 most
-    /// significant, matching Kronecker order `v_0 ⊗ v_1 ⊗ … ⊗ v_{n-1}`).
+    /// Expand the MPS to a dense statevector of length `∏ d_i` in
+    /// **little-endian** mixed-radix order (`index = p_0 + d_0 * (p_1 + …)`,
+    /// matching `Statevector`, `QuditStatevector`, and Qiskit).
     pub fn to_statevector(&self) -> Result<Vec<C64>, Error> {
         let dims = self.dims();
         let mut total = 1usize;
@@ -700,6 +753,96 @@ impl QuditMps {
             }
             QuditStorage::Complex(sites) => Ok(expand_sites(sites)),
         }
+    }
+
+    /// Projectively measure `site` in the computational basis `0..d_site`,
+    /// collapsing and renormalising the MPS, and return the sampled outcome.
+    pub fn measure_site(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        if site >= self.n_sites() {
+            return Err(Error::QubitOutOfRange {
+                qubit: site,
+                n_qubits: self.n_sites(),
+            });
+        }
+        match &mut self.storage {
+            QuditStorage::Real(sites) => measure_site_typed(sites, &mut self.center, site, rng),
+            QuditStorage::Complex(sites) => measure_site_typed(sites, &mut self.center, site, rng),
+        }
+    }
+
+    /// Measure `site` and reset it to `|0⟩`, returning the measured outcome.
+    pub fn reset_site(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        let outcome = self.measure_site(site, rng)?;
+        if outcome != 0 {
+            match &mut self.storage {
+                QuditStorage::Real(sites) => swap_site_level_to_zero(&mut sites[site], outcome),
+                QuditStorage::Complex(sites) => swap_site_level_to_zero(&mut sites[site], outcome),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Execute one stochastic trajectory of a dynamic circuit (supporting
+    /// `measure`, `reset`, `assign`, `if_test`, `while_loop`, and `for_loop`),
+    /// returning the final classical slot values.
+    pub fn run_trajectory(
+        &mut self,
+        circuit: &Circuit,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<u64>, Error> {
+        if circuit.dims() != self.dims().as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match MPS dims {:?}",
+                circuit.dims(),
+                self.dims()
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
+        let mut clvals = vec![0u64; circuit.n_clbits()];
+        let flow = run_qudit_trajectory_body(self, circuit, &mut clvals, rng)?;
+        if !matches!(flow, TrajFlow::Normal) {
+            return Err(Error::InvalidArgument(
+                "break or continue used outside a loop".into(),
+            ));
+        }
+        Ok(clvals)
+    }
+
+    /// Sample `shots` independent trajectories of a dynamic circuit in parallel.
+    pub fn sample_circuit(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        seed: u64,
+    ) -> Result<Vec<Vec<u64>>, Error> {
+        if circuit.dims() != self.dims().as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match MPS dims {:?}",
+                circuit.dims(),
+                self.dims()
+            )));
+        }
+        if circuit.n_parameters() > 0 {
+            return Err(Error::InvalidArgument(format!(
+                "circuit has {} unbound parameters; call bind first",
+                circuit.n_parameters()
+            )));
+        }
+        (0..shots)
+            .into_par_iter()
+            .map(|shot_idx| {
+                let mut st = self.clone();
+                let mut rng = StdRng::seed_from_u64(
+                    seed.wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                st.run_trajectory(circuit, &mut rng)
+            })
+            .collect()
     }
 
     /// Put the MPS into right-canonical form with orthogonality center at site `0`.
@@ -1260,20 +1403,101 @@ pub(crate) fn add_sites<T: QuditScalar>(
 
 /// Expand `sites` to a dense statevector (site 0 most significant).
 fn expand_sites<T: QuditScalar>(sites: &[SiteTensor<T>]) -> Vec<T> {
+    // Contract right-to-left so output is little-endian: `p_0 + d_0 * (p_1 + …)`.
     let mut cur = vec![T::ONE];
     let mut cur_dim = 1usize;
     let mut cur_r = 1usize;
-    for s in sites {
-        // cur has shape cur_dim × cur_r; s.as_right_matrix() has shape cur_r × (d * s.right).
+    for s in sites.iter().rev() {
+        let d = s.phys;
+        let l = s.left;
+        let r = s.right;
+        debug_assert_eq!(r, cur_r);
+        // Pack s as `(r, d * l)` with entry `[rb, p * l + lb] = s[lb, p, rb]`.
+        let mut s_mat = vec![T::ZERO; r * d * l];
+        for lb in 0..l {
+            for p in 0..d {
+                let src_row = (lb * d + p) * r;
+                let col_base = p * l + lb;
+                for rb in 0..r {
+                    s_mat[rb * (d * l) + col_base] = s.data[src_row + rb];
+                }
+            }
+        }
         let prod = T::q_matmul(
-            MatRef::from_row_major_slice(&cur, cur_dim, cur_r),
-            s.as_right_matrix(),
+            MatRef::from_row_major_slice(&cur, cur_dim, r),
+            MatRef::from_row_major_slice(&s_mat, r, d * l),
         );
         cur = T::mat_to_row_major(prod.as_ref());
-        cur_dim *= s.phys;
-        cur_r = s.right;
+        cur_dim *= d;
+        cur_r = l;
     }
     cur
+}
+
+fn measure_site_typed<T: QuditScalar>(
+    sites: &mut [SiteTensor<T>],
+    center: &mut Option<usize>,
+    site: usize,
+    rng: &mut impl Rng,
+) -> Result<usize, Error> {
+    move_center_sites(sites, center, site);
+    let t = &mut sites[site];
+    let d = t.phys;
+    let l = t.left;
+    let r = t.right;
+    let mut weights = vec![0.0f64; d];
+    for lb in 0..l {
+        for p in 0..d {
+            let row = &t.data[(lb * d + p) * r..(lb * d + p + 1) * r];
+            weights[p] += row.iter().map(|x| x.norm_sqr()).sum::<f64>();
+        }
+    }
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return Err(Error::InvalidArgument(
+            "cannot measure a zero-norm MPS".into(),
+        ));
+    }
+    let u = rng.random::<f64>() * total;
+    let mut acc = 0.0;
+    let mut outcome = d - 1;
+    for (p, &w) in weights.iter().enumerate() {
+        acc += w;
+        if u < acc {
+            outcome = p;
+            break;
+        }
+    }
+    let inv = T::from_real(1.0 / weights[outcome].sqrt());
+    for lb in 0..l {
+        for p in 0..d {
+            let row = &mut t.data[(lb * d + p) * r..(lb * d + p + 1) * r];
+            if p == outcome {
+                for x in row {
+                    *x *= inv;
+                }
+            } else {
+                for x in row {
+                    *x = T::ZERO;
+                }
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn swap_site_level_to_zero<T: QuditScalar>(t: &mut SiteTensor<T>, outcome: usize) {
+    let d = t.phys;
+    let l = t.left;
+    let r = t.right;
+    for lb in 0..l {
+        let base0 = (lb * d) * r;
+        let base_o = (lb * d + outcome) * r;
+        for rb in 0..r {
+            t.data[base0 + rb] = t.data[base_o + rb];
+            t.data[base_o + rb] = T::ZERO;
+        }
+    }
 }
 
 /// Two neighbouring sites contracted into a flat row-major `(l, d1, d2, r)` vector.
@@ -1890,6 +2114,21 @@ fn apply_two_site_routed<T: QuditScalar>(
     apply_adjacent_two_site(sites, center, lo, u, max_bond, cutoff);
     for k in lo + 1..hi {
         swap_adjacent_sites(sites, center, k, max_bond, cutoff);
+    }
+}
+
+impl QuditTrajectoryEngine for QuditMps {
+    fn run_unitary(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        self.run(circuit)?;
+        Ok(())
+    }
+
+    fn measure_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        self.measure_site(site, rng)
+    }
+
+    fn reset_site_dyn(&mut self, site: usize, rng: &mut impl Rng) -> Result<usize, Error> {
+        self.reset_site(site, rng)
     }
 }
 

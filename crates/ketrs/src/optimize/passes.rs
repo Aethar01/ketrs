@@ -121,6 +121,11 @@ impl Segment {
                     {
                         out_of_basis += 1;
                     }
+                    Operation::MultiControlled { .. } | Operation::ControlledSwap { .. }
+                        if n.binding.is_none() =>
+                    {
+                        out_of_basis += 1;
+                    }
                     _ => {}
                 }
             }
@@ -177,6 +182,7 @@ fn op_is_real(op: &Operation, is_param: bool, tol: f64) -> bool {
         }
         Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
+        | Operation::QuditRotation { .. }
         | Operation::Evolve { .. } => false,
     }
 }

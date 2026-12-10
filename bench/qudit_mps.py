@@ -1,4 +1,4 @@
-"""Benchmark mixed-dimension QuditMps / QuditMpo on an N=17, d=14..29, w~45, chi=64 workload.
+"""Benchmark mixed-dimension MPS / MPO on an N=17, d=14..29, w~45, chi=64 workload.
 
 Measures:
 - MPO construction & norm-balanced QR+SVD compression
@@ -34,7 +34,7 @@ def sparse_tridiag(d: int, rng: np.random.Generator, offset: int = 1) -> np.ndar
     return m
 
 
-def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs.QuditMpo:
+def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs.MPO:
     """Build a physics-agnostic mixed-dim Hamiltonian (d in 14..29, w ~ target_w)."""
     rng = np.random.default_rng(seed)
     dims = [14 + ((i * 5) % 16) for i in range(n)]  # spans 14..29
@@ -78,7 +78,7 @@ def build_benchmark_mpo(n: int = 17, target_w: int = 45, seed: int = 0) -> ketrs
             )
 
     t0 = time.perf_counter()
-    mpo = ketrs.QuditMpo.from_local_terms(
+    mpo = ketrs.MPO.from_local_terms(
         dims,
         one_site_ops=one_site,
         local_chains=chains,
@@ -121,17 +121,17 @@ def main() -> None:
     dims = mpo.site_dims
 
     # 1. Start from chi=64 random real MPS and time a full 1-site DMRG sweep (auto-selected since max d > 4).
-    psi = ketrs.QuditMps.random(dims, bond=chi, seed=42, real=True)
+    psi = ketrs.MPS.random(dims, bond=chi, seed=42, real=True)
     # Warmup 1 sweep
-    psi.dmrg(mpo, max_bond=chi, cutoff=1e-10, n_sweeps=1, tol=0.0, gse_sweeps=0, krylov_dim=8)
+    psi.dmrg(mpo, max_bond=chi, cutoff=1e-10, max_sweeps=1, tolerance=0.0, gse_sweeps=0, krylov_dim=8)
 
     t0 = time.perf_counter()
     e, sweeps, _ = psi.dmrg(
         mpo,
         max_bond=chi,
         cutoff=1e-10,
-        n_sweeps=2,
-        tol=0.0,
+        max_sweeps=2,
+        tolerance=0.0,
         gse_sweeps=0,
         krylov_dim=8,
     )

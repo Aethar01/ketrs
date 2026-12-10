@@ -122,7 +122,7 @@ fn fidelity(a: &[C64], b: &[C64]) -> f64 {
 fn kron_dense(dims: &[usize], ops: &[(usize, Vec<C64>)]) -> Vec<C64> {
     let mut total = 1usize;
     let mut cur = vec![C64::new(1.0, 0.0)];
-    for (site, &d) in dims.iter().enumerate() {
+    for (site, &d) in dims.iter().enumerate().rev() {
         let op = ops.iter().find(|(s, _)| *s == site);
         let next_dim = total * d;
         let mut next = vec![C64::new(0.0, 0.0); next_dim * next_dim];
@@ -336,9 +336,9 @@ fn zip_up_apply_mpo_and_observables_and_sampling() {
     let probs = psi_c.local_probabilities();
     assert_eq!(probs.len(), dims.len());
     let svc = psi_c.to_statevector().unwrap();
-    for (site, &d) in dims.iter().enumerate() {
+    for (site, &d) in dims.iter().enumerate().rev() {
         let mut exact_p = vec![0.0; d];
-        let stride: usize = dims[site + 1..].iter().product();
+        let stride: usize = dims[..site].iter().product();
         for (idx, amp) in svc.iter().enumerate() {
             let p = (idx / stride) % d;
             exact_p[p] += amp.norm_sqr();
@@ -355,7 +355,7 @@ fn zip_up_apply_mpo_and_observables_and_sampling() {
     // Determinism check.
     let shots2 = psi_c.sample(100, 12345).unwrap();
     assert_eq!(&shots[..100], &shots2[..]);
-    for (site, &d) in dims.iter().enumerate() {
+    for (site, &d) in dims.iter().enumerate().rev() {
         let mut counts = vec![0usize; d];
         for s in &shots {
             counts[s[site]] += 1;
@@ -844,20 +844,13 @@ fn unified_default_qubit_circuit_and_qudit_to_qubit_hardware_lowering() {
     let sv_q = QuditStatevector::from_circuit(&q_circ).unwrap();
     let mps_q = QuditMps::from_circuit(&q_circ, 16, 1e-12).unwrap();
 
-    // Map QuditStatevector (big-endian site 0..n-1) to Qiskit little-endian Statevector.
+    // QuditStatevector and Statevector share the exact same little-endian
+    // mixed-radix ordering — zero bit reversal!
     let q_amps = sv_q.amplitudes();
     let m_amps = mps_q.to_statevector().unwrap();
     assert!(vec_diff(&q_amps, &m_amps) < 1e-12);
-    for b0 in 0..2 {
-        for b1 in 0..2 {
-            for b2 in 0..2 {
-                let le = b0 | (b1 << 1) | (b2 << 2);
-                let be = ((b0 * 2) + b1) * 2 + b2;
-                assert!((sv_std.amplitudes()[le] - q_amps[be]).norm() < 1e-12);
-                assert!((mps_std.to_amplitudes()[le] - q_amps[be]).norm() < 1e-12);
-            }
-        }
-    }
+    assert!(vec_diff(sv_std.amplitudes(), &q_amps) < 1e-12);
+    assert!(vec_diff(&mps_std.to_amplitudes(), &q_amps) < 1e-12);
 
     // 2. Mixed-dimension circuit [2, 3, 5] lowers to 1 + 2 + 3 = 6 qubits via
     //    to_qubit_circuit(), matching native QuditStatevector & QuditMps to 1e-11,
@@ -910,15 +903,15 @@ fn unified_default_qubit_circuit_and_qudit_to_qubit_hardware_lowering() {
         let p1 = (q_idx >> 1) & 3;
         let p2 = (q_idx >> 3) & 7;
         if p0 < dims[0] && p1 < dims[1] && p2 < dims[2] {
-            let be = (p0 * dims[1] + p1) * dims[2] + p2;
+            let le = p0 + dims[0] * (p1 + dims[1] * p2);
             assert!(
-                (sv_lowered.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11,
+                (sv_lowered.amplitudes()[q_idx] - native_amps[le]).norm() < 1e-11,
                 "lowered mismatch at ({p0},{p1},{p2}): {:?} vs {:?}",
                 sv_lowered.amplitudes()[q_idx],
-                native_amps[be]
+                native_amps[le]
             );
-            assert!((sv_opt.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11);
-            assert!((sv_qasm.amplitudes()[q_idx] - native_amps[be]).norm() < 1e-11);
+            assert!((sv_opt.amplitudes()[q_idx] - native_amps[le]).norm() < 1e-11);
+            assert!((sv_qasm.amplitudes()[q_idx] - native_amps[le]).norm() < 1e-11);
         } else {
             padded_weight += sv_lowered.amplitudes()[q_idx].norm_sqr();
         }
@@ -927,4 +920,106 @@ fn unified_default_qubit_circuit_and_qudit_to_qubit_hardware_lowering() {
         padded_weight < 1e-24,
         "leaked into padded subspace: {padded_weight}"
     );
+}
+
+#[test]
+fn parametric_qudit_rotations_and_exact_adjoint_gradient() {
+    let dims = [2, 3, 4];
+    let mpo = build_mixed_real_hamiltonian(&dims);
+
+    let mut circ = Circuit::from_dims(dims.to_vec()).unwrap();
+    let params = circ.parameters(5);
+    circ.h(0)
+        .rx(params[0], 0)
+        .ry(2.0 * params[1] + 0.1, 1)
+        .rz(params[2], 2)
+        .cx(0, 1)
+        .p(params[3], 1)
+        .cp(params[4], 1, 2)
+        .rx(-params[0] + 0.2, 2); // reuse params[0] with affine scale!
+
+    let values = [0.35, -0.4, 0.7, 0.25, -0.55];
+    let zero = QuditStatevector::product_state(&dims, &[0, 0, 0]).unwrap();
+    let (energy, grad) = zero.expectation_gradient(&circ, &values, &mpo).unwrap();
+
+    // Check forward energy against bind + from_circuit.
+    let bound = circ.bind(&values).unwrap();
+    let sv_fwd = QuditStatevector::from_circuit(&bound).unwrap();
+    assert!((energy - sv_fwd.expectation(&mpo).unwrap()).abs() < 1e-12);
+
+    // Check every gradient component against central finite differences.
+    let eps = 1e-6;
+    for p in 0..values.len() {
+        let mut vp = values;
+        let mut vm = values;
+        vp[p] += eps;
+        vm[p] -= eps;
+        let ep = QuditStatevector::from_circuit(&circ.bind(&vp).unwrap())
+            .unwrap()
+            .expectation(&mpo)
+            .unwrap();
+        let em = QuditStatevector::from_circuit(&circ.bind(&vm).unwrap())
+            .unwrap()
+            .expectation(&mpo)
+            .unwrap();
+        let fd = (ep - em) / (2.0 * eps);
+        assert!(
+            (grad[p] - fd).abs() < 1e-7,
+            "param {p}: adjoint {} vs FD {}",
+            grad[p],
+            fd
+        );
+    }
+}
+
+#[test]
+fn dynamic_qudit_measure_reset_and_if_test_trajectories() {
+    // Prepare site 0 (d=3) in uniform superposition (|0⟩ + |1⟩ + |2⟩)/√3 via DFT,
+    // measure site 0 into clbit 0, and if outcome == 2 flip site 1 (d=2) to |1⟩,
+    // then reset site 0 to |0⟩ and measure site 1 into clbit 1 and site 0 into clbit 2.
+    let mut circ = Circuit::from_dims_with_clbits(vec![3, 2], 3).unwrap();
+    circ.dft(0).measure(0, 0);
+    let mut then_branch = Circuit::from_dims_with_clbits(vec![3, 2], 3).unwrap();
+    then_branch.x(1);
+    circ.if_test(
+        ketrs::Condition {
+            clbits: vec![0],
+            value: 2,
+        },
+        then_branch,
+        None,
+    )
+    .reset(0)
+    .measure(1, 1)
+    .measure(0, 2);
+
+    let sv0 = QuditStatevector::product_state(&[3, 2], &[0, 0]).unwrap();
+    let mps0 = QuditMps::product_state(&[3, 2], &[0, 0]).unwrap();
+
+    let shots_sv = sv0.sample_circuit(&circ, 3000, 42).unwrap();
+    let shots_mps = mps0.sample_circuit(&circ, 3000, 42).unwrap();
+
+    for shots in [&shots_sv, &shots_mps] {
+        let mut counts = [0usize; 3];
+        for row in shots {
+            let m0 = row[0] as usize;
+            let m1 = row[1];
+            let m0_after_reset = row[2];
+            assert!(m0 < 3);
+            assert_eq!(m0_after_reset, 0, "reset(0) must leave site 0 in |0⟩");
+            assert_eq!(
+                m1,
+                u64::from(m0 == 2),
+                "if_test(c0 == 2) must flip site 1 iff m0 == 2"
+            );
+            counts[m0] += 1;
+        }
+        for (level, &c) in counts.iter().enumerate() {
+            let freq = c as f64 / shots.len() as f64;
+            assert!(
+                (freq - 1.0 / 3.0).abs() < 0.04,
+                "level {level} freq {freq} far from 1/3"
+            );
+        }
+    }
 }

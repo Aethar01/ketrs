@@ -164,6 +164,7 @@ impl<T: Scalar> Prepared<T> {
             }
             Operation::QuditUnitary1 { .. }
             | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
             | Operation::Evolve { .. } => {
                 return Err(Error::InvalidArgument(
                     "Statevector requires qubit (d=2) operations; use QuditStatevector / QuditMps \

@@ -1,21 +1,69 @@
 //! Python bindings for matrix product states.
 
-use super::{Observable, PyCircuit, PyStatevector, State, clbit_counts, rng_from_seed, to_py_err};
-use ketrs::{Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PeriodicMps, Statevector};
+use super::{
+    CircuitSpec, Observable, PyCircuit, PyStatevector, State, clbit_counts, qudit, rng_from_seed,
+    to_py_err,
+};
+use ketrs::{
+    Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PeriodicMps, QuditDmrgOptions,
+    QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions, Statevector,
+};
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
+use rand::Rng;
 use rand::rngs::StdRng;
 
-/// A matrix product state: memory and time grow with the bond dimension
-/// rather than 2ⁿ, so weakly entangled states of hundreds of qubits are
-/// cheap. Each bond keeps at most `max_bond` singular values, dropping any
-/// whose discarded weight stays below `cutoff`; `truncation_error` reports
-/// the total discarded weight.
+/// Internal storage behind the unified Python `MPS`.
+/// Pure-qubit (`d = 2`) chains run on the specialised `Mps` (charges, Vulkan
+/// FP64 GPU sweeps, TEBD); mixed-dimension chains and general `QuditMpo`
+/// operations run on `QuditMps`.
+#[derive(Clone)]
+enum MpsInner {
+    Qubit(Mps),
+    Qudit(QuditMps),
+}
+
+impl MpsInner {
+    fn dims(&self) -> Vec<usize> {
+        match self {
+            MpsInner::Qubit(m) => vec![2; m.n_qubits()],
+            MpsInner::Qudit(q) => q.dims(),
+        }
+    }
+
+    fn promote_to_qudit(&mut self) -> PyResult<&mut QuditMps> {
+        if let MpsInner::Qubit(m) = self {
+            let q = m.to_qudit_mps().map_err(to_py_err)?;
+            *self = MpsInner::Qudit(q);
+        }
+        match self {
+            MpsInner::Qudit(q) => Ok(q),
+            MpsInner::Qubit(_) => unreachable!(),
+        }
+    }
+
+    fn as_qudit_clone(&self) -> PyResult<QuditMps> {
+        match self {
+            MpsInner::Qudit(q) => Ok(q.clone()),
+            MpsInner::Qubit(m) => m.to_qudit_mps().map_err(to_py_err),
+        }
+    }
+}
+
+/// A matrix product state on `n` qubits (`d = 2`, default) or mixed-dimension
+/// qudits (`dims = [d_0, d_1, ...]`). Memory and time grow with bond dimension
+/// rather than `∏ d_i`.
+///
+/// Pure-qubit chains use the specialised `d = 2` kernel (conserved `U(1)`/`Z_n`
+/// charges, TEBD, Vulkan FP64 GPU sweeps). Mixed-dimension chains and general
+/// `Operator`/`QuditMpo` solvers automatically run on the sparse-MPO qudit
+/// engine with automatic real `f64` fast-path and auto 2-site vs GSE-1-site
+/// DMRG/TDVP.
 #[pyclass(name = "MPS", module = "ketrs")]
 struct PyMps {
-    inner: Mps,
+    inner: MpsInner,
     rng: StdRng,
 }
 
@@ -93,12 +141,13 @@ fn options(max_bond: usize, cutoff: f64) -> PyResult<MpsOptions> {
     Ok(MpsOptions { max_bond, cutoff })
 }
 
-/// Bits per qubit from a Qiskit-style bitstring (qubit 0 rightmost) or an
-/// integer index.
+/// Basis configuration given as a Qiskit-style bitstring (qubit 0 rightmost),
+/// a little-endian integer index, or a per-site index sequence `[p_0, …, p_{n-1}]`.
 #[derive(FromPyObject)]
 enum BasisState {
     Bitstring(String),
     Index(usize),
+    Indices(Vec<usize>),
 }
 
 impl BasisState {
@@ -118,6 +167,64 @@ impl BasisState {
                     .map(|q| q < usize::BITS as usize && i >> q & 1 == 1)
                     .collect())
             }
+            BasisState::Indices(v) => {
+                if v.len() != n {
+                    return Err(PyValueError::new_err(format!("expected {n} site indices")));
+                }
+                v.iter()
+                    .enumerate()
+                    .map(|(q, &p)| match p {
+                        0 => Ok(false),
+                        1 => Ok(true),
+                        _ => Err(PyValueError::new_err(format!(
+                            "site {q} index {p} out of range for dimension 2"
+                        ))),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn site_indices(&self, dims: &[usize]) -> PyResult<Vec<usize>> {
+        let n = dims.len();
+        match self {
+            BasisState::Indices(v) => {
+                if v.len() != n {
+                    return Err(PyValueError::new_err(format!(
+                        "expected {n} site indices, got {}",
+                        v.len()
+                    )));
+                }
+                for (i, (&p, &d)) in v.iter().zip(dims.iter()).enumerate() {
+                    if p >= d {
+                        return Err(PyValueError::new_err(format!(
+                            "site {i} index {p} out of range for dimension {d}"
+                        )));
+                    }
+                }
+                Ok(v.clone())
+            }
+            BasisState::Index(idx) => {
+                let mut rem = *idx;
+                let mut out = Vec::with_capacity(n);
+                for &d in dims {
+                    out.push(rem % d);
+                    rem /= d;
+                }
+                if rem != 0 {
+                    return Err(PyValueError::new_err("index out of range"));
+                }
+                Ok(out)
+            }
+            BasisState::Bitstring(_) => {
+                if !dims.iter().all(|&d| d == 2) {
+                    return Err(PyValueError::new_err(
+                        "bitstring basis states require qubit (d=2) sites; pass a list of site \
+                         indices [p_0, ...] or integer index",
+                    ));
+                }
+                Ok(self.bits(n)?.into_iter().map(usize::from).collect())
+            }
         }
     }
 }
@@ -131,20 +238,56 @@ enum Projection {
 
 #[pymethods]
 impl PyMps {
-    /// `|0…0⟩` on `n_qubits` qubits.
+    /// `|0…0⟩` on `n_qubits` qubits (default `d = 2`) or mixed-dimension sites `dims`.
     #[new]
-    #[pyo3(signature = (n_qubits, max_bond=64, cutoff=1e-14, seed=None))]
-    fn new(n_qubits: usize, max_bond: usize, cutoff: f64, seed: Option<u64>) -> PyResult<Self> {
-        if n_qubits == 0 {
-            return Err(PyValueError::new_err("an MPS needs at least one qubit"));
-        }
+    #[pyo3(signature = (n_qubits=None, max_bond=64, cutoff=1e-14, seed=None, *, dims=None))]
+    fn new(
+        n_qubits: Option<CircuitSpec>,
+        max_bond: usize,
+        cutoff: f64,
+        seed: Option<u64>,
+        dims: Option<Vec<usize>>,
+    ) -> PyResult<Self> {
+        let opts = options(max_bond, cutoff)?;
+        let inner = match (n_qubits, dims) {
+            (Some(CircuitSpec::Count(n)), None) => {
+                if n == 0 {
+                    return Err(PyValueError::new_err("an MPS needs at least one qubit"));
+                }
+                MpsInner::Qubit(Mps::zero(n, opts))
+            }
+            (Some(CircuitSpec::Dims(d)), None) | (None, Some(d)) => {
+                if d.is_empty() {
+                    return Err(PyValueError::new_err("an MPS needs at least one site"));
+                }
+                if d.iter().all(|&x| x == 2) {
+                    MpsInner::Qubit(Mps::zero(d.len(), opts))
+                } else {
+                    let zeros = vec![0usize; d.len()];
+                    let mut q = QuditMps::product_state(&d, &zeros).map_err(to_py_err)?;
+                    q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
+                    MpsInner::Qudit(q)
+                }
+            }
+            (None, None) => {
+                return Err(PyValueError::new_err(
+                    "MPS requires either n_qubits (int) or dims (sequence of ints)",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "pass either positional n_qubits/dims or keyword dims=, not both",
+                ));
+            }
+        };
         Ok(PyMps {
-            inner: Mps::zero(n_qubits, options(max_bond, cutoff)?),
+            inner,
             rng: rng_from_seed(seed),
         })
     }
 
-    /// Run `circuit` on `|0…0⟩`.
+    /// Run `circuit` on `|0…0⟩` (dispatches automatically between the qubit
+    /// `Mps` fast path and the mixed-dimension `QuditMps` engine).
     #[staticmethod]
     #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None))]
     fn from_circuit(
@@ -156,51 +299,124 @@ impl PyMps {
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = &circuit.inner;
+        let inner = if circ.is_qubit_only() {
+            MpsInner::Qubit(
+                py.detach(|| Mps::from_circuit(circ, opts))
+                    .map_err(to_py_err)?,
+            )
+        } else {
+            MpsInner::Qudit(
+                py.detach(|| QuditMps::from_circuit(circ, max_bond, cutoff))
+                    .map_err(to_py_err)?,
+            )
+        };
         Ok(PyMps {
-            inner: py
-                .detach(|| Mps::from_circuit(circ, opts))
-                .map_err(to_py_err)?,
+            inner,
             rng: rng_from_seed(seed),
         })
     }
 
-    /// A random normalised MPS with bonds up to `bond`: a generic starting
-    /// point for `dmrg`.
+    /// Computational-basis product state `|indices[0], …, indices[n-1]⟩` for
+    /// arbitrary per-site dimensions `dims`.
     #[staticmethod]
-    #[pyo3(signature = (n_qubits, bond=8, seed=0, max_bond=64, cutoff=1e-14))]
+    #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-12, seed=None))]
+    fn product_state(
+        dims: Vec<usize>,
+        indices: Vec<usize>,
+        max_bond: usize,
+        cutoff: f64,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
+        let opts = options(max_bond, cutoff)?;
+        if !dims.is_empty() && dims.iter().all(|&d| d == 2) {
+            if indices.len() != dims.len() {
+                return Err(PyValueError::new_err(format!(
+                    "expected {} basis indices, got {}",
+                    dims.len(),
+                    indices.len()
+                )));
+            }
+            let mut circ = ketrs::Circuit::new(dims.len());
+            for (q, &idx) in indices.iter().enumerate() {
+                if idx >= 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "site {q} index {idx} out of range for dimension 2"
+                    )));
+                }
+                if idx == 1 {
+                    circ.x(q);
+                }
+            }
+            let mps = Mps::from_circuit(&circ, opts).map_err(to_py_err)?;
+            return Ok(PyMps {
+                inner: MpsInner::Qubit(mps),
+                rng: rng_from_seed(seed),
+            });
+        }
+        let mut q = QuditMps::product_state(&dims, &indices).map_err(to_py_err)?;
+        q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(q),
+            rng: rng_from_seed(seed),
+        })
+    }
+
+    /// Construct from per-site 3D NumPy tensors `(chi_L, d_i, chi_R)`.
+    #[staticmethod]
+    #[pyo3(signature = (tensors, seed=None))]
+    fn from_tensors(tensors: &Bound<'_, PySequence>, seed: Option<u64>) -> PyResult<Self> {
+        let q = qudit::build_mps_from_py_tensors(tensors)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(q),
+            rng: rng_from_seed(seed),
+        })
+    }
+
+    /// A random normalised MPS with bonds up to `bond`. Accepts either
+    /// `n_qubits` (`int`) or mixed-dimension `dims` (`Sequence[int]`).
+    #[staticmethod]
+    #[pyo3(signature = (n_qubits, bond=8, seed=0, max_bond=64, cutoff=1e-14, real=true))]
     fn random(
-        n_qubits: usize,
+        n_qubits: CircuitSpec,
         bond: usize,
         seed: u64,
         max_bond: usize,
         cutoff: f64,
+        real: bool,
     ) -> PyResult<Self> {
-        if n_qubits == 0 || bond == 0 {
-            return Err(PyValueError::new_err("need at least one qubit and bond"));
+        if bond == 0 {
+            return Err(PyValueError::new_err("need at least one bond"));
         }
+        let opts = options(max_bond, cutoff)?;
+        let inner = match n_qubits {
+            CircuitSpec::Count(n) => {
+                if n == 0 {
+                    return Err(PyValueError::new_err("need at least one qubit"));
+                }
+                MpsInner::Qubit(Mps::random(n, bond, seed, opts))
+            }
+            CircuitSpec::Dims(dims) => {
+                if dims.is_empty() {
+                    return Err(PyValueError::new_err("need at least one site"));
+                }
+                if dims.iter().all(|&d| d == 2) {
+                    MpsInner::Qubit(Mps::random(dims.len(), bond, seed, opts))
+                } else {
+                    let mut q = QuditMps::random(&dims, bond, seed, real).map_err(to_py_err)?;
+                    q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
+                    MpsInner::Qudit(q)
+                }
+            }
+        };
         Ok(PyMps {
-            inner: Mps::random(n_qubits, bond, seed, options(max_bond, cutoff)?),
+            inner,
             rng: rng_from_seed(Some(seed)),
         })
     }
 
-    /// Find the ground state of `hamiltonian` by two-site DMRG, starting
-    /// from this state and replacing it. Returns
+    /// Find the ground state of `hamiltonian` (`PauliSum`, `Operator`,
+    /// `QuditMpo`, Pauli label, or term list) by DMRG. Returns
     /// `(energy, sweep_energies, converged)`.
-    ///
-    /// DMRG keeps the symmetries the start shares with H; start from
-    /// `MPS.random` for the true ground state, or from a state in the sector
-    /// you want.
-    ///
-    /// `noise` is the strength of the noise in the first sweep. Each split
-    /// widens its bond, at zero weight, with the strongest directions that
-    /// the terms of H reaching past the two sites would add. That lets
-    /// terms on more than two qubits act, such as a four-qubit hop on a
-    /// product state, where plain two-site DMRG stalls. `noise` is
-    /// multiplied by `noise_decay` each sweep and switched off once it is
-    /// below `cutoff` or once a sweep with it changes the energy by less
-    /// than `tolerance`. `converged` is only reported after a sweep without
-    /// it. `noise=0` gives plain two-site DMRG.
     #[pyo3(signature = (
         hamiltonian,
         max_bond=64,
@@ -209,6 +425,10 @@ impl PyMps {
         tolerance=1e-10,
         noise=1e-4,
         noise_decay=0.1,
+        gse_mpo=None,
+        gse_sweeps=None,
+        one_site=None,
+        krylov_dim=12,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn dmrg(
@@ -221,8 +441,39 @@ impl PyMps {
         tolerance: f64,
         noise: f64,
         noise_decay: f64,
+        gse_mpo: Option<qudit::MpoOrOp>,
+        gse_sweeps: Option<usize>,
+        one_site: Option<bool>,
+        krylov_dim: usize,
     ) -> PyResult<(f64, Vec<f64>, bool)> {
         options(max_bond, cutoff)?;
+        let use_qudit = matches!(self.inner, MpsInner::Qudit(_))
+            || matches!(hamiltonian, Observable::Mpo(_))
+            || matches!(&hamiltonian, Observable::Op(o) if o.inner.as_pauli_sum().is_none())
+            || gse_mpo.is_some()
+            || one_site.is_some();
+        if use_qudit {
+            let dims = self.inner.dims();
+            let mpo = hamiltonian.into_mpo(&dims)?;
+            let gse_h = match gse_mpo {
+                Some(g) => Some(g.into_mpo()?),
+                None => None,
+            };
+            let q = self.inner.promote_to_qudit()?;
+            let opts = QuditDmrgOptions {
+                max_bond,
+                cutoff,
+                n_sweeps: max_sweeps,
+                tol: tolerance,
+                gse_sweeps,
+                one_site,
+                krylov_dim,
+            };
+            let res = py
+                .detach(|| q.dmrg(&mpo, &opts, gse_h.as_ref()))
+                .map_err(to_py_err)?;
+            return Ok((res.energy, res.sweep_energies, res.converged));
+        }
         if !(noise >= 0.0 && noise.is_finite() && (0.0..=1.0).contains(&noise_decay)) {
             return Err(PyValueError::new_err(
                 "noise must be finite and non-negative, and noise_decay in [0, 1]",
@@ -238,7 +489,9 @@ impl PyMps {
             noise_decay,
             ..DmrgOptions::default()
         };
-        let mps = &mut self.inner;
+        let MpsInner::Qubit(ref mut mps) = self.inner else {
+            unreachable!()
+        };
         let result = py.detach(|| mps.dmrg(&sum, &opts)).map_err(to_py_err)?;
         if result.unconverged_solves > 0 {
             let message = format!(
@@ -254,98 +507,159 @@ impl PyMps {
 
     #[getter]
     fn n_qubits(&self) -> usize {
-        self.inner.n_qubits()
+        match &self.inner {
+            MpsInner::Qubit(m) => m.n_qubits(),
+            MpsInner::Qudit(q) => q.n_sites(),
+        }
     }
 
-    /// Bond dimension between each pair of neighbouring qubits.
+    #[getter]
+    fn n_sites(&self) -> usize {
+        self.n_qubits()
+    }
+
+    #[getter]
+    fn dims(&self) -> Vec<usize> {
+        self.inner.dims()
+    }
+
+    #[getter]
+    fn is_real(&self) -> bool {
+        match &self.inner {
+            MpsInner::Qubit(_) => false,
+            MpsInner::Qudit(q) => q.is_real(),
+        }
+    }
+
+    /// Bond dimension between each pair of neighbouring sites.
     #[getter]
     fn bond_dimensions(&self) -> Vec<usize> {
-        self.inner.bond_dimensions()
+        match &self.inner {
+            MpsInner::Qubit(m) => m.bond_dimensions(),
+            MpsInner::Qudit(q) => q.bond_dims(),
+        }
+    }
+
+    /// Alias for `bond_dimensions`.
+    #[getter]
+    fn bond_dims(&self) -> Vec<usize> {
+        self.bond_dimensions()
     }
 
     /// Total discarded weight from truncation: roughly the lost fidelity.
     #[getter]
     fn truncation_error(&self) -> f64 {
-        self.inner.truncation_error()
+        match &self.inner {
+            MpsInner::Qubit(m) => m.truncation_error(),
+            MpsInner::Qudit(_) => 0.0,
+        }
     }
 
-    /// Whether `tdvp` and `dmrg` run on the GPU (default False). Setting it
-    /// True keeps their environments in GPU memory and applies the
-    /// effective Hamiltonians there, with the Krylov and Lanczos
-    /// recurrences, nearly all of a sweep's work; tensors, SVDs and the
-    /// subspace expansion stay on the CPU, so results match the CPU's up to
-    /// rounding. Worth it from bond dimensions of a few tens. Needs a build
-    /// with the `gpu` feature and a GPU with 64-bit floats. GPU memory is up
-    /// to 16·n·D·χ² bytes (n qubits, MPO bond D, bond χ): about 13 GB for
-    /// 402 qubits at D ≈ 30 and χ = 256, over three times that for a
-    /// long-range MPO with D ≈ 100. Alone on a GPU, a sweep may overcommit it
-    /// (slowly); sharing it with other processes, running out raises
-    /// ValueError ("not enough GPU memory") rather than losing the device.
-    /// An MPS with charges (see `with_charges`) runs its block-sparse sweeps
-    /// on the GPU too, which pays only for large bonds: on an RX 9060 XT
-    /// about as fast as six CPU threads at bond dimension 256, 1.6× faster at
-    /// 512, and 2× slower at 64 to 128.
     #[getter]
     fn gpu(&self) -> bool {
         #[cfg(feature = "gpu")]
-        return self.inner.gpu().is_some();
+        {
+            match &self.inner {
+                MpsInner::Qubit(m) => m.gpu().is_some(),
+                MpsInner::Qudit(_) => false,
+            }
+        }
         #[cfg(not(feature = "gpu"))]
         false
     }
 
     #[setter]
     fn set_gpu(&mut self, enabled: bool) -> PyResult<()> {
-        #[cfg(feature = "gpu")]
-        {
-            let ctx = if enabled {
-                Some(super::gpu::context()?)
-            } else {
-                None
-            };
-            self.inner.set_gpu(ctx).map_err(to_py_err)
-        }
-        #[cfg(not(feature = "gpu"))]
-        if enabled {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "ketrs was built without GPU support (the `gpu` feature)",
-            ))
-        } else {
-            Ok(())
+        match &mut self.inner {
+            MpsInner::Qubit(m) => {
+                #[cfg(feature = "gpu")]
+                {
+                    let ctx = if enabled {
+                        Some(super::gpu::context()?)
+                    } else {
+                        None
+                    };
+                    m.set_gpu(ctx).map_err(to_py_err)
+                }
+                #[cfg(not(feature = "gpu"))]
+                if enabled {
+                    let _ = m;
+                    Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "ketrs was built without GPU support (the `gpu` feature)",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            MpsInner::Qudit(_) => {
+                if enabled {
+                    Err(PyValueError::new_err(
+                        "GPU MPS sweeps are currently only implemented for qubit (d=2) MPS",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
     #[getter]
     fn max_bond(&self) -> usize {
-        self.inner.options().max_bond
+        match &self.inner {
+            MpsInner::Qubit(m) => m.options().max_bond,
+            MpsInner::Qudit(q) => q.max_bond_cap(),
+        }
     }
 
     #[setter]
     fn set_max_bond(&mut self, max_bond: usize) -> PyResult<()> {
-        let cutoff = self.inner.options().cutoff;
-        self.inner.set_options(options(max_bond, cutoff)?);
-        Ok(())
+        match &mut self.inner {
+            MpsInner::Qubit(m) => {
+                let cutoff = m.options().cutoff;
+                m.set_options(options(max_bond, cutoff)?);
+                Ok(())
+            }
+            MpsInner::Qudit(q) => {
+                let cutoff = q.cutoff();
+                q.set_truncation(max_bond, cutoff).map_err(to_py_err)
+            }
+        }
     }
 
     #[getter]
     fn cutoff(&self) -> f64 {
-        self.inner.options().cutoff
+        match &self.inner {
+            MpsInner::Qubit(m) => m.options().cutoff,
+            MpsInner::Qudit(q) => q.cutoff(),
+        }
     }
 
     #[setter]
     fn set_cutoff(&mut self, cutoff: f64) -> PyResult<()> {
-        let max_bond = self.inner.options().max_bond;
-        self.inner.set_options(options(max_bond, cutoff)?);
-        Ok(())
+        match &mut self.inner {
+            MpsInner::Qubit(m) => {
+                let max_bond = m.options().max_bond;
+                m.set_options(options(max_bond, cutoff)?);
+                Ok(())
+            }
+            MpsInner::Qudit(q) => {
+                let max_bond = q.max_bond_cap();
+                q.set_truncation(max_bond, cutoff).map_err(to_py_err)
+            }
+        }
+    }
+
+    fn norm(&self) -> f64 {
+        self.norm_sqr().max(0.0).sqrt()
     }
 
     fn norm_sqr(&self) -> f64 {
-        self.inner.norm_sqr()
+        match &self.inner {
+            MpsInner::Qubit(m) => m.norm_sqr(),
+            MpsInner::Qudit(q) => q.norm_sqr(),
+        }
     }
 
-    /// An independent copy: tensors, settings, the `gpu` flag and the random
-    /// generator, so a copy draws the same samples as the original unless
-    /// given a new `seed`. Cheap next to recomputing a state, e.g. to
-    /// prepare several states from one DMRG ground state.
     #[pyo3(signature = (seed=None))]
     fn copy(&self, seed: Option<u64>) -> Self {
         PyMps {
@@ -365,15 +679,13 @@ impl PyMps {
         self.copy(None)
     }
 
-    /// Project onto a measurement outcome and renormalise, returning its
-    /// probability: `project(qubit, outcome)` applies `|b⟩⟨b|` to one qubit,
-    /// and `project([(qubit, outcome), ...])` to several in turn, returning
-    /// their joint probability. Unlike `run` with a measurement, the outcome
-    /// is chosen rather than drawn, for post-selection. The state stays in
-    /// canonical form. Raises ValueError, leaving the state unchanged, if
-    /// the probability is about zero (below 1e-12).
     #[pyo3(signature = (qubits, outcome=None))]
     fn project(&mut self, qubits: Projection, outcome: Option<u8>) -> PyResult<f64> {
+        let MpsInner::Qubit(ref mut m) = self.inner else {
+            return Err(PyValueError::new_err(
+                "project() is currently only implemented for qubit (d=2) MPS",
+            ));
+        };
         let bit = |b: u8| match b {
             0 | 1 => Ok(b == 1),
             _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
@@ -395,85 +707,108 @@ impl PyMps {
                 ));
             }
         };
-        self.inner.project_all(&outcomes).map_err(to_py_err)
+        m.project_all(&outcomes).map_err(to_py_err)
     }
 
     fn __repr__(&self) -> String {
-        let max = self.inner.bond_dimensions().into_iter().max().unwrap_or(1);
-        let charges = match self.inner.total_charge() {
-            Some(total) => format!(", charges={total:?}"),
-            None => String::new(),
-        };
-        format!(
-            "MPS(n_qubits={}, max bond in use={max}, truncation_error={:.1e}{charges})",
-            self.inner.n_qubits(),
-            self.inner.truncation_error()
-        )
+        match &self.inner {
+            MpsInner::Qubit(m) => {
+                let max = m.bond_dimensions().into_iter().max().unwrap_or(1);
+                let charges = match m.total_charge() {
+                    Some(total) => format!(", charges={total:?}"),
+                    None => String::new(),
+                };
+                format!(
+                    "MPS(n_qubits={}, max bond in use={max}, truncation_error={:.1e}{charges})",
+                    m.n_qubits(),
+                    m.truncation_error()
+                )
+            }
+            MpsInner::Qudit(q) => format!(
+                "MPS(dims={:?}, bond_dims={:?}, is_real={})",
+                q.dims(),
+                q.bond_dims(),
+                q.is_real()
+            ),
+        }
     }
 
-    /// This state as a symmetric MPS with definite `charges` (a list of
-    /// `Charge`), as a new MPS.
-    ///
-    /// Each bond's basis is split into charge sectors. DMRG and TDVP then run
-    /// on block-sparse tensors within the state's sector, with a
-    /// Hamiltonian that must conserve every charge (ValueError otherwise,
-    /// naming terms that don't); that saves time and memory roughly in
-    /// proportion to the number of sectors per bond. Product states convert
-    /// exactly; a general state is projected onto its largest sector and
-    /// truncated as `max_bond` and `cutoff` say, and ValueError is raised if
-    /// more than 1e-8 of its weight lies outside it. Gates can't be run on a
-    /// symmetric MPS: see `to_dense`. Expectations, sampling, `project` and
-    /// `copy` work as usual.
     fn with_charges(&self, charges: Vec<PyCharge>) -> PyResult<Self> {
+        let MpsInner::Qubit(ref m) = self.inner else {
+            return Err(PyValueError::new_err(
+                "with_charges() is only implemented for qubit (d=2) MPS",
+            ));
+        };
         let charges: Vec<Charge> = charges.into_iter().map(|c| c.inner).collect();
         Ok(PyMps {
-            inner: self.inner.with_charges(&charges).map_err(to_py_err)?,
+            inner: MpsInner::Qubit(m.with_charges(&charges).map_err(to_py_err)?),
             rng: self.rng.clone(),
         })
     }
 
-    /// The same state without charges, as a new MPS that gates can run on.
     fn to_dense(&self) -> Self {
-        PyMps {
-            inner: self.inner.to_dense(),
-            rng: self.rng.clone(),
+        match &self.inner {
+            MpsInner::Qubit(m) => PyMps {
+                inner: MpsInner::Qubit(m.to_dense()),
+                rng: self.rng.clone(),
+            },
+            MpsInner::Qudit(_) => self.copy(None),
         }
     }
 
-    /// The charges of a symmetric MPS (see `with_charges`), or None.
     #[getter]
     fn charges(&self) -> Option<Vec<PyCharge>> {
-        self.inner
-            .charges()
-            .map(|cs| cs.iter().map(|c| PyCharge { inner: c.clone() }).collect())
+        match &self.inner {
+            MpsInner::Qubit(m) => m
+                .charges()
+                .map(|cs| cs.iter().map(|c| PyCharge { inner: c.clone() }).collect()),
+            MpsInner::Qudit(_) => None,
+        }
     }
 
-    /// The value of each charge on a symmetric MPS, or None.
     #[getter]
     fn total_charge(&self) -> Option<Vec<i64>> {
-        self.inner.total_charge()
+        match &self.inner {
+            MpsInner::Qubit(m) => m.total_charge(),
+            MpsInner::Qudit(_) => None,
+        }
     }
 
-    /// The sectors of the bond between qubits `bond` and `bond + 1` of a
-    /// symmetric MPS, as `(charges of the qubits to its left, dimension)`
-    /// pairs, or None without charges.
     fn bond_sectors(&self, bond: usize) -> PyResult<Option<BondSectors>> {
-        if bond + 1 >= self.inner.n_qubits() {
+        let MpsInner::Qubit(ref m) = self.inner else {
+            return Ok(None);
+        };
+        if bond + 1 >= m.n_qubits() {
             return Err(PyValueError::new_err(format!("no bond {bond}")));
         }
-        Ok(self.inner.bond_sectors(bond))
+        Ok(m.bond_sectors(bond))
     }
 
-    /// Apply `circuit`, which must have the same width. A circuit with
-    /// measurements, resets or classical control follows one random history
-    /// (using this state's generator) and returns its classical bits;
-    /// otherwise this returns None.
+    /// Apply `circuit`, which must have matching site dimensions. Dynamic
+    /// circuits follow one random trajectory and return classical outcomes;
+    /// unitary circuits return None.
     fn run(
         &mut self,
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
     ) -> PyResult<Option<Vec<usize>>> {
-        let (mps, circ) = (&mut self.inner, &circuit.inner);
+        let circ = &circuit.inner;
+        let needs_qudit = matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only();
+        if needs_qudit {
+            let q = self.inner.promote_to_qudit()?;
+            if circ.is_unitary() {
+                py.detach(|| q.run(circ)).map_err(to_py_err)?;
+                return Ok(None);
+            }
+            let rng = &mut self.rng;
+            let vals = py
+                .detach(|| q.run_trajectory(circ, rng))
+                .map_err(to_py_err)?;
+            return Ok(Some(vals.into_iter().map(|v| v as usize).collect()));
+        }
+        let MpsInner::Qubit(ref mut mps) = self.inner else {
+            unreachable!()
+        };
         if circ.is_unitary() {
             py.detach(|| mps.run(circ)).map_err(to_py_err)?;
             return Ok(None);
@@ -485,16 +820,27 @@ impl PyMps {
         Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
-    /// Run `circuit` from this state `shots` times and count the final
-    /// classical bits, as bitstrings with bit 0 rightmost (as in Qiskit's
-    /// counts). The state itself is unchanged.
+    /// Run `circuit` from this state `shots` times and count final classical
+    /// outcomes. Returns `dict[str, int]` (bitstrings) for qubit MPS and
+    /// `dict[tuple[int, ...], int]` for mixed-dimension MPS.
     fn sample_circuit<'py>(
         &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (mps, circ) = (&self.inner, &circuit.inner);
+        let circ = &circuit.inner;
+        if matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only() {
+            let q = self.inner.as_qudit_clone()?;
+            let seed: u64 = self.rng.random();
+            let rows = py
+                .detach(|| q.sample_circuit(circ, shots, seed))
+                .map_err(to_py_err)?;
+            return qudit::qudit_clval_counts(py, rows);
+        }
+        let MpsInner::Qubit(ref mps) = self.inner else {
+            unreachable!()
+        };
         let rng = &mut self.rng;
         let counts = py
             .detach(|| mps.sample_circuit(circ, shots, rng))
@@ -512,103 +858,363 @@ impl PyMps {
         steps: usize,
         order: usize,
     ) -> PyResult<()> {
+        let MpsInner::Qubit(ref mut mps) = self.inner else {
+            return Err(PyValueError::new_err(
+                "tebd() is for qubit (d=2) MPS; use tdvp() or Circuit.trotter_evolution() for \
+                 mixed-dimension chains",
+            ));
+        };
         let sum = hamiltonian.into_sum()?;
-        let mps = &mut self.inner;
         py.detach(|| mps.tebd(&sum, time, steps, order))
             .map_err(to_py_err)
     }
 
-    /// Evolve by exp(-iHt) with `steps` steps of two-site TDVP, for
-    /// Hamiltonians of any range (TEBD routes long-range terms with swaps).
-    /// While bonds are below `max_bond`, each step first enlarges them with
-    /// the directions of H|ψ⟩ (a global subspace expansion), so terms on
-    /// many qubits act even from a product state.
-    #[pyo3(signature = (hamiltonian, time, steps=1))]
+    /// Evolve by `exp(-iHt)` with `steps` steps of TDVP. Accepts `PauliSum`,
+    /// `Operator`, `QuditMpo`, Pauli label, or term list.
+    #[pyo3(signature = (
+        hamiltonian,
+        time,
+        steps=1,
+        max_bond=None,
+        cutoff=None,
+        gse_steps=None,
+        gse_eps=1e-5,
+        krylov_dim=14,
+        one_site=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn tdvp(
         &mut self,
         py: Python<'_>,
         hamiltonian: Observable,
         time: f64,
         steps: usize,
+        max_bond: Option<usize>,
+        cutoff: Option<f64>,
+        gse_steps: Option<usize>,
+        gse_eps: f64,
+        krylov_dim: usize,
+        one_site: Option<bool>,
     ) -> PyResult<()> {
+        let use_qudit = matches!(self.inner, MpsInner::Qudit(_))
+            || matches!(hamiltonian, Observable::Mpo(_))
+            || matches!(&hamiltonian, Observable::Op(o) if o.inner.as_pauli_sum().is_none())
+            || one_site.is_some()
+            || gse_steps.is_some();
+        if use_qudit {
+            let dims = self.inner.dims();
+            let mpo = hamiltonian.into_mpo(&dims)?;
+            let q = self.inner.promote_to_qudit()?;
+            let opts = QuditTdvpOptions {
+                max_bond: max_bond.unwrap_or_else(|| q.max_bond_cap()),
+                cutoff: cutoff.unwrap_or_else(|| q.cutoff()),
+                gse_steps,
+                gse_eps,
+                krylov_dim,
+                one_site,
+            };
+            return py
+                .detach(|| q.tdvp(&mpo, time, steps, &opts))
+                .map_err(to_py_err);
+        }
         let sum = hamiltonian.into_sum()?;
-        let mps = &mut self.inner;
+        let MpsInner::Qubit(ref mut mps) = self.inner else {
+            unreachable!()
+        };
         py.detach(|| mps.tdvp(&sum, time, steps)).map_err(to_py_err)
     }
 
-    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
-        let mps = &self.inner;
-        py.detach(|| mps.expectation(&sum)).map_err(to_py_err)
+    /// Single TDVP step `exp(-i H dt)` (for time-dependent ramps `H(t)`).
+    #[pyo3(signature = (
+        hamiltonian,
+        dt,
+        max_bond=None,
+        cutoff=None,
+        krylov_dim=14,
+        one_site=None,
+        auto_gse=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn tdvp_step(
+        &mut self,
+        py: Python<'_>,
+        hamiltonian: Observable,
+        dt: f64,
+        max_bond: Option<usize>,
+        cutoff: Option<f64>,
+        krylov_dim: usize,
+        one_site: Option<bool>,
+        auto_gse: Option<bool>,
+    ) -> PyResult<()> {
+        let dims = self.inner.dims();
+        let mpo = hamiltonian.into_mpo(&dims)?;
+        let q = self.inner.promote_to_qudit()?;
+        let opts = QuditTdvpStepOptions {
+            max_bond: max_bond.unwrap_or_else(|| q.max_bond_cap()),
+            cutoff: cutoff.unwrap_or_else(|| q.cutoff()),
+            krylov_dim,
+            one_site,
+            auto_gse,
+        };
+        py.detach(|| q.tdvp_step(&mpo, dt, &opts))
+            .map_err(to_py_err)
     }
 
-    /// `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for each of `observables` (each anything
-    /// `expectation` takes), as a list, sharing the work: each Pauli
-    /// string is contracted only over its own span, from environments built
-    /// by one sweep from the orthogonality centre, strings with a common
-    /// start share their contraction, and strings run in parallel. For many
-    /// local observables on a long chain this is far faster than separate
-    /// `expectation` calls, which each contract from the string to the
-    /// centre. With charges, strings of `I` and `Z` are contracted block by
-    /// block.
+    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Accepts `PauliSum`, `Operator`, `QuditMpo`, label,
+    /// or `(label, coeff)` list.
+    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
+        match &self.inner {
+            MpsInner::Qudit(q) => {
+                let mpo = observable.into_mpo(&q.dims())?;
+                py.detach(|| q.expectation(&mpo)).map_err(to_py_err)
+            }
+            MpsInner::Qubit(mps) => match observable {
+                Observable::Mpo(mpo) => {
+                    let q = self.inner.as_qudit_clone()?;
+                    py.detach(|| q.expectation(&mpo.inner)).map_err(to_py_err)
+                }
+                Observable::Op(op) => {
+                    if let Some(sum) = op.inner.as_pauli_sum() {
+                        py.detach(|| mps.expectation(sum)).map_err(to_py_err)
+                    } else {
+                        let q = self.inner.as_qudit_clone()?;
+                        let mpo = op.inner.mpo().map_err(to_py_err)?;
+                        py.detach(|| q.expectation(mpo)).map_err(to_py_err)
+                    }
+                }
+                other => {
+                    let sum = other.into_sum()?;
+                    py.detach(|| mps.expectation(&sum)).map_err(to_py_err)
+                }
+            },
+        }
+    }
+
+    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `QuditMpo`.
+    fn expectation_complex(&self, py: Python<'_>, observable: Observable) -> PyResult<C64> {
+        let q = self.inner.as_qudit_clone()?;
+        let mpo = observable.into_mpo(&q.dims())?;
+        py.detach(|| q.expectation_complex(&mpo)).map_err(to_py_err)
+    }
+
+    /// Exact single-site diagonal probabilities `p_i(s)` at every site.
+    fn local_probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let q = self.inner.as_qudit_clone()?;
+        let list = PyList::empty(py);
+        for p in q.local_probabilities() {
+            list.append(PyArray1::from_vec(py, p))?;
+        }
+        Ok(list)
+    }
+
+    /// Stoudenmire-White zip-up `H|ψ⟩` (accepts `QuditMpo` or `Operator`).
+    #[pyo3(signature = (mpo, max_bond=None, cutoff=0.0))]
+    fn apply_mpo(
+        &self,
+        py: Python<'_>,
+        mpo: qudit::MpoOrOp,
+        max_bond: Option<usize>,
+        cutoff: f64,
+    ) -> PyResult<Self> {
+        let h = mpo.into_mpo()?;
+        let q = self.inner.as_qudit_clone()?;
+        let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
+        let out = py
+            .detach(|| q.apply_mpo(&h, mb, cutoff))
+            .map_err(to_py_err)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(out),
+            rng: self.rng.clone(),
+        })
+    }
+
+    /// Krylov global subspace expansion (zero state perturbation).
+    #[pyo3(signature = (mpo, eps=1e-5, max_bond=None))]
+    fn enrich_krylov(
+        &mut self,
+        py: Python<'_>,
+        mpo: qudit::MpoOrOp,
+        eps: f64,
+        max_bond: Option<usize>,
+    ) -> PyResult<()> {
+        let h = mpo.into_mpo()?;
+        let q = self.inner.promote_to_qudit()?;
+        let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
+        py.detach(|| q.enrich_krylov(&h, eps, mb))
+            .map_err(to_py_err)
+    }
+
+    /// Return site tensors as a list of 3D NumPy arrays `(chi_L, d_i, chi_R)`.
+    fn to_tensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let q = self.inner.as_qudit_clone()?;
+        qudit::qudit_mps_to_py_tensors(py, &q)
+    }
+
+    /// Compress the MPS in place to bond dimension `<= max_bond` and cutoff.
+    #[pyo3(signature = (max_bond, cutoff=0.0))]
+    fn compress(&mut self, py: Python<'_>, max_bond: usize, cutoff: f64) -> PyResult<()> {
+        let q = self.inner.promote_to_qudit()?;
+        py.detach(|| q.compress(max_bond, cutoff))
+            .map_err(to_py_err)
+    }
+
+    /// Bring the MPS into right-canonical form (orthogonality center at site 0).
+    fn canonicalize_right(&mut self, py: Python<'_>) -> PyResult<()> {
+        let q = self.inner.promote_to_qudit()?;
+        py.detach(|| q.canonicalize_right());
+        Ok(())
+    }
+
+    /// Inner product `⟨self|other⟩`.
+    fn inner(&self, other: PyRef<'_, PyMps>) -> PyResult<C64> {
+        let a = self.inner.as_qudit_clone()?;
+        let b = other.inner.as_qudit_clone()?;
+        a.inner(&b).map_err(to_py_err)
+    }
+
+    /// Form the direct-sum superposition `c1 * self + c2 * other` (optionally normalised).
+    #[pyo3(signature = (other, c1=C64::new(1.0, 0.0), c2=C64::new(1.0, 0.0), normalize=true))]
+    fn add_superposition(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyMps>,
+        c1: C64,
+        c2: C64,
+        normalize: bool,
+    ) -> PyResult<Self> {
+        let a = self.inner.as_qudit_clone()?;
+        let b = other.inner.as_qudit_clone()?;
+        let out = py
+            .detach(|| a.add_superposition(&b, c1, c2, normalize))
+            .map_err(to_py_err)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(out),
+            rng: self.rng.clone(),
+        })
+    }
+
     fn expectations(&self, py: Python<'_>, observables: Vec<Observable>) -> PyResult<Vec<f64>> {
-        let sums = observables
-            .into_iter()
-            .map(Observable::into_sum)
-            .collect::<PyResult<Vec<_>>>()?;
-        let mps = &self.inner;
-        py.detach(|| mps.expectations(&sums)).map_err(to_py_err)
+        match &self.inner {
+            MpsInner::Qubit(mps) => {
+                let sums = observables
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<Vec<_>>>()?;
+                py.detach(|| mps.expectations(&sums)).map_err(to_py_err)
+            }
+            MpsInner::Qudit(q) => {
+                let dims = q.dims();
+                let mut out = Vec::with_capacity(observables.len());
+                for obs in observables {
+                    let mpo = obs.into_mpo(&dims)?;
+                    out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// The amplitude of a basis state, given as a Qiskit-style bitstring
-    /// (qubit 0 rightmost) or an integer index.
+    /// (qubit 0 rightmost), a little-endian integer index, or a list of site
+    /// indices `[p_0, …, p_{n-1}]`.
     fn amplitude(&self, state: BasisState) -> PyResult<C64> {
-        Ok(self.inner.amplitude(&state.bits(self.inner.n_qubits())?))
-    }
-
-    /// The full statevector; at most 30 qubits.
-    fn to_statevector(&self) -> PyResult<PyStatevector> {
-        if self.inner.n_qubits() > 30 {
-            return Err(PyValueError::new_err("too many qubits to expand"));
+        match &self.inner {
+            MpsInner::Qubit(m) => Ok(m.amplitude(&state.bits(m.n_qubits())?)),
+            MpsInner::Qudit(q) => {
+                let idxs = state.site_indices(&q.dims())?;
+                q.amplitude(&idxs).map_err(to_py_err)
+            }
         }
-        let state = Statevector::from_amplitudes(self.inner.to_amplitudes()).map_err(to_py_err)?;
-        Ok(PyStatevector::wrap(State::Complex(state), self.rng.clone()))
     }
 
-    /// Draw `shots` basis-state indices; at most 64 qubits.
+    /// The full `Statevector` (exact expansion).
+    fn to_statevector(&self) -> PyResult<PyStatevector> {
+        match &self.inner {
+            MpsInner::Qubit(m) => {
+                if m.n_qubits() > 30 {
+                    return Err(PyValueError::new_err("too many qubits to expand"));
+                }
+                let state = Statevector::from_amplitudes(m.to_amplitudes()).map_err(to_py_err)?;
+                Ok(PyStatevector::wrap(State::Complex(state), self.rng.clone()))
+            }
+            MpsInner::Qudit(q) => {
+                let dims = q.dims();
+                let amps = q.to_statevector().map_err(to_py_err)?;
+                let sv = QuditStatevector::from_amplitudes(&dims, amps).map_err(to_py_err)?;
+                Ok(PyStatevector::wrap_qudit(sv, self.rng.clone()))
+            }
+        }
+    }
+
+    /// Draw `shots` samples. Returns a 1-D array of basis indices for qubit MPS
+    /// (`<= 64` qubits), or a 2-D `(shots, n_sites)` `int64` array via parallel
+    /// Ferris-Vidal sampling for mixed-dimension MPS.
+    #[pyo3(signature = (shots, seed=None))]
     fn sample<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
-    ) -> PyResult<Bound<'py, PyArray1<usize>>> {
-        self.check_indexable()?;
-        let samples = self.inner.sample(shots, &mut self.rng);
-        Ok(PyArray1::from_vec(py, samples))
+        seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match &mut self.inner {
+            MpsInner::Qubit(m) => {
+                if m.n_qubits() > usize::BITS as usize {
+                    return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
+                }
+                let mut local_rng;
+                let rng = match seed {
+                    Some(sd) => {
+                        local_rng = rand::SeedableRng::seed_from_u64(sd);
+                        &mut local_rng
+                    }
+                    None => &mut self.rng,
+                };
+                let samples = m.sample(shots, rng);
+                Ok(PyArray1::from_vec(py, samples).into_any())
+            }
+            MpsInner::Qudit(q) => {
+                let sd = seed.unwrap_or_else(|| self.rng.random());
+                let n_sites = q.n_sites();
+                let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
+                Ok(qudit::qudit_samples_to_array(py, cfgs, n_sites)?.into_any())
+            }
+        }
     }
 
-    /// Counts keyed by bitstring, most significant qubit first.
+    /// Counts keyed by bitstring (for qubit MPS) or outcome tuple (for
+    /// mixed-dimension MPS).
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.check_indexable()?;
-        let n = self.inner.n_qubits();
-        let dict = PyDict::new(py);
-        for (index, count) in self.inner.sample_counts(shots, &mut self.rng) {
-            dict.set_item(format!("{index:0n$b}"), count)?;
+        match &mut self.inner {
+            MpsInner::Qubit(m) => {
+                if m.n_qubits() > usize::BITS as usize {
+                    return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
+                }
+                let n = m.n_qubits();
+                let dict = PyDict::new(py);
+                for (index, count) in m.sample_counts(shots, &mut self.rng) {
+                    dict.set_item(format!("{index:0n$b}"), count)?;
+                }
+                Ok(dict)
+            }
+            MpsInner::Qudit(q) => {
+                let sd: u64 = self.rng.random();
+                let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
+                let mut counts: std::collections::BTreeMap<Vec<usize>, usize> =
+                    std::collections::BTreeMap::new();
+                for c in cfgs {
+                    *counts.entry(c).or_insert(0) += 1;
+                }
+                let dict = PyDict::new(py);
+                for (cfg, count) in counts {
+                    dict.set_item(PyTuple::new(py, cfg)?, count)?;
+                }
+                Ok(dict)
+            }
         }
-        Ok(dict)
-    }
-}
-
-impl PyMps {
-    fn check_indexable(&self) -> PyResult<()> {
-        if self.inner.n_qubits() > usize::BITS as usize {
-            return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
-        }
-        Ok(())
     }
 }
 
@@ -679,11 +1285,16 @@ impl PyPeriodicMps {
 
     /// Wrap an open-boundary `MPS` as a `PeriodicMPS` with seam bond dimension 1.
     #[staticmethod]
-    fn from_mps(mps: PyRef<'_, PyMps>) -> Self {
-        PyPeriodicMps {
-            inner: PeriodicMps::from_mps(&mps.inner),
+    fn from_mps(mps: PyRef<'_, PyMps>) -> PyResult<Self> {
+        let MpsInner::Qubit(ref inner) = mps.inner else {
+            return Err(PyValueError::new_err(
+                "PeriodicMPS.from_mps requires a qubit (d=2) MPS",
+            ));
+        };
+        Ok(PyPeriodicMps {
+            inner: PeriodicMps::from_mps(inner),
             rng: mps.rng.clone(),
-        }
+        })
     }
 
     /// A random normalised periodic MPS with bond dimension `bond` on every

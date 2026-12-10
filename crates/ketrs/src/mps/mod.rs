@@ -563,6 +563,29 @@ impl Mps {
         rows.into_iter().map(|r| r[0]).collect()
     }
 
+    /// Convert this qubit MPS (`d = 2` on every site) into a general [`QuditMps`]
+    /// preserving all site tensors and truncation settings.
+    pub fn to_qudit_mps(&self) -> Result<QuditMps, Error> {
+        let dense = if self.charges().is_some() {
+            self.to_dense()
+        } else {
+            self.clone()
+        };
+        let sites: Vec<QuditMpsSite> = dense
+            .tensors
+            .into_iter()
+            .map(|t| QuditMpsSite {
+                left: t.left,
+                phys: 2,
+                right: t.right,
+                data: t.data,
+            })
+            .collect();
+        let mut q = QuditMps::from_tensors(sites)?;
+        q.set_truncation(self.options.max_bond, self.options.cutoff)?;
+        Ok(q)
+    }
+
     /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Each term is contracted only over the sites
     /// between it and the orthogonality centre.
     pub fn expectation(&self, observable: &PauliSum) -> Result<f64, Error> {

@@ -487,6 +487,50 @@ fn small_circuit() -> impl Strategy<Value = Circuit> {
     })
 }
 
+#[test]
+fn basis_cx_lowers_multi_controlled_and_qudit_circuits_to_pure_cx_1q() {
+    // 1. Multi-controlled qubit circuit -> pure {CX, 1Q} with zero `ctrl(` in QASM.
+    let mut circ = Circuit::new(4);
+    circ.h(0)
+        .ry(0.5, 1)
+        .ccx(0, 1, 2)
+        .cswap(0, 2, 3)
+        .mcx(&[0, 1, 2], 3);
+    let opt = circ.optimize_with(&OptimizeOptions {
+        level: OptimizationLevel::Level2,
+        basis: Basis::Cx,
+        ..Default::default()
+    });
+    assert_unitary_equal(&circ, &opt);
+    let qasm = opt.to_qasm().unwrap();
+    assert!(
+        !qasm.contains("ctrl("),
+        "Basis::Cx QASM should not contain ctrl(k) modifiers:\n{qasm}"
+    );
+    assert!(
+        !qasm.contains("cswap"),
+        "Basis::Cx QASM should not contain cswap:\n{qasm}"
+    );
+
+    // 2. Lowered mixed-dimension [2, 3] circuit (Gray encoding) -> pure {CX, 1Q}.
+    let mut mixed = Circuit::from_dims(vec![2, 3]).unwrap();
+    mixed.h(0).ry(0.7, 1).cx(0, 1).cz(0, 1);
+    let lowered = mixed.to_qubit_circuit_with(ketrs::Encoding::Gray).unwrap();
+    let lowered_cx = lowered.optimize_with(&OptimizeOptions {
+        level: OptimizationLevel::Level3,
+        basis: Basis::Cx,
+        ..Default::default()
+    });
+    assert_unitary_equal(&lowered, &lowered_cx);
+    let qasm_mixed = lowered_cx.to_qasm().unwrap();
+    assert!(
+        !qasm_mixed.contains("ctrl("),
+        "Lowered mixed-dim Basis::Cx QASM should have zero ctrl(k):\n{qasm_mixed}"
+    );
+    let parsed = ketrs::qasm::parse(&qasm_mixed).unwrap();
+    assert_unitary_equal(&lowered, &parsed);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
