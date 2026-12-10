@@ -297,13 +297,23 @@ impl PyGpuStatevector {
 
     /// Draw `shots` basis-state indices on the GPU, without changing the
     /// state; only the sampled blocks of amplitudes are downloaded.
+    #[pyo3(signature = (shots, seed=None))]
     fn sample<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray1<usize>>> {
         let (state, rng) = (&mut self.inner, &mut self.rng);
-        let samples = py.detach(|| state.sample(shots, rng)).map_err(to_py_err)?;
+        let mut local_rng;
+        let r = match seed {
+            Some(sd) => {
+                local_rng = rng_from_seed(Some(sd));
+                &mut local_rng
+            }
+            None => rng,
+        };
+        let samples = py.detach(|| state.sample(shots, r)).map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, samples))
     }
 

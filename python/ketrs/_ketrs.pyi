@@ -587,12 +587,12 @@ class Statevector:
 
     @staticmethod
     def ground_state(
-        operator: Operator | MPO,
+        operator: Observable,
         tol: float = 1e-12,
         max_iterations: int = 500,
         seed: int = 0,
     ) -> tuple[float, Statevector]:
-        """Exact ground state `(energy, Statevector)` of an `Operator` or `MPO` via matrix-free Lanczos."""
+        """Exact ground state `(energy, Statevector)` of an observable via matrix-free Lanczos."""
         ...
 
     @property
@@ -880,7 +880,7 @@ class SectorStatevector:
         """Evolve in place by exact `exp(-iHt)` within the sector (requires a complex dtype)."""
         ...
 
-    def sample(self, shots: int) -> NDArray[np.uintp]:
+    def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:
         """Draw `shots` full computational basis-state indices."""
         ...
 
@@ -1028,7 +1028,7 @@ class DensityMatrix:
         """Return `⟨ψ|ρ|ψ⟩` against a pure `complex128` `Statevector`."""
         ...
 
-    def sample(self, shots: int) -> NDArray[np.uintp]:
+    def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:
         """Draw `shots` basis-state indices from the diagonal probabilities."""
         ...
 
@@ -1627,7 +1627,7 @@ class PeriodicMPS:
         """Post-select onto `|outcome⟩⟨outcome|` on one or more qubits and renormalise."""
         ...
 
-    def sample(self, shots: int) -> NDArray[np.uintp]:
+    def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:
         """Draw `shots` basis-state indices (up to 64 qubits)."""
         ...
 
@@ -1749,7 +1749,7 @@ class GpuStatevector:
         """Compute `⟨ψ|ψ⟩` on the GPU."""
         ...
 
-    def sample(self, shots: int) -> NDArray[np.uintp]:
+    def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:
         """Draw `shots` basis-state indices on the GPU without downloading the full state."""
         ...
 
@@ -2054,18 +2054,6 @@ class FockState:
     def measure_threshold(self, mode: int) -> bool: ...
     def measure_homodyne(self, phi: float, mode: int) -> float: ...
     def measure_heterodyne(self, mode: int) -> tuple[float, float]: ...
-    def to_mps(self) -> MPS:
-        """Convert to a unified `MPS` (`dims = [cutoff] * n_modes`) for DMRG, TDVP, and MPO ops."""
-        ...
-    @staticmethod
-    def from_mps(
-        mps: MPS,
-        max_bond: int = 64,
-        cutoff_tol: float = 1e-10,
-        seed: int | None = None,
-    ) -> BosonicMps:
-        """Construct a `BosonicMps` from a uniform-dimension `MPS`."""
-        ...
     def __repr__(self) -> str: ...
 
 class FockDensityMatrix:
@@ -2371,6 +2359,8 @@ class CvPlan:
     def max_bond(self) -> int | None: ...
     @property
     def window_width(self) -> int | None: ...
+    @property
+    def tolerance(self) -> float: ...
     def run(self, circuit: ModeCircuit, seed: int | None = None) -> CvState:
         """Execute a measurement-free `ModeCircuit` using this plan."""
         ...

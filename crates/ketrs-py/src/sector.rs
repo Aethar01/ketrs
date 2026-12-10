@@ -334,9 +334,23 @@ impl PySectorStatevector {
     }
 
     /// Draw `shots` full basis-state indices.
-    fn sample<'py>(&mut self, py: Python<'py>, shots: usize) -> Bound<'py, PyArray1<usize>> {
+    #[pyo3(signature = (shots, seed=None))]
+    fn sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        shots: usize,
+        seed: Option<u64>,
+    ) -> Bound<'py, PyArray1<usize>> {
         let Self { state, rng } = self;
-        let samples = dispatch!(Kind, state, s => py.detach(|| s.sample(shots, rng)));
+        let mut local_rng;
+        let r = match seed {
+            Some(sd) => {
+                local_rng = rng_from_seed(Some(sd));
+                &mut local_rng
+            }
+            None => rng,
+        };
+        let samples = dispatch!(Kind, state, s => py.detach(|| s.sample(shots, r)));
         PyArray1::from_vec(py, samples)
     }
 

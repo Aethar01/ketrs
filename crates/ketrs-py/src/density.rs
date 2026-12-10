@@ -172,11 +172,21 @@ impl PyDensityMatrix {
     /// |0…0⟩⟨0…0| on `n_qubits` qubits.
     #[new]
     #[pyo3(signature = (n_qubits, seed=None))]
-    fn new(py: Python<'_>, n_qubits: usize, seed: Option<u64>) -> Self {
-        PyDensityMatrix {
-            inner: py.detach(|| DensityMatrix::zero(n_qubits)),
+    fn new(py: Python<'_>, n_qubits: &Bound<'_, PyAny>, seed: Option<u64>) -> PyResult<Self> {
+        let n = if let Ok(n) = n_qubits.extract::<usize>() {
+            n
+        } else if n_qubits.extract::<Vec<usize>>().is_ok() {
+            return Err(PyValueError::new_err(
+                "DensityMatrix supports qubits (d=2) only; pass an integer n_qubits or use \
+                 DensityMatrix.from_circuit(circuit, encoding='binary')",
+            ));
+        } else {
+            n_qubits.extract::<usize>()?
+        };
+        Ok(PyDensityMatrix {
+            inner: py.detach(|| DensityMatrix::zero(n)),
             rng: rng_from_seed(seed),
-        }
+        })
     }
 
     /// Run `circuit` on `|0…0⟩⟨0…0|`, optionally applying `noise` after every gate.
@@ -357,9 +367,23 @@ impl PyDensityMatrix {
     }
 
     /// Draw `shots` basis-state indices without modifying the density matrix.
-    fn sample<'py>(&mut self, py: Python<'py>, shots: usize) -> Bound<'py, PyArray1<usize>> {
+    #[pyo3(signature = (shots, seed=None))]
+    fn sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        shots: usize,
+        seed: Option<u64>,
+    ) -> Bound<'py, PyArray1<usize>> {
         let Self { inner, rng } = self;
-        let samples = py.detach(|| inner.sample(shots, rng));
+        let mut local_rng;
+        let r = match seed {
+            Some(sd) => {
+                local_rng = rng_from_seed(Some(sd));
+                &mut local_rng
+            }
+            None => rng,
+        };
+        let samples = py.detach(|| inner.sample(shots, r));
         PyArray1::from_vec(py, samples)
     }
 

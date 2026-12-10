@@ -32,10 +32,10 @@ pub(crate) enum MpoOrOp {
 }
 
 impl MpoOrOp {
-    pub(crate) fn into_mpo(self) -> PyResult<QuditMpo> {
+    pub(crate) fn into_mpo(self, py: Python<'_>) -> PyResult<QuditMpo> {
         match self {
             MpoOrOp::Mpo(m) => Ok(m.inner),
-            MpoOrOp::Op(o) => o.inner.mpo().cloned().map_err(to_py_err),
+            MpoOrOp::Op(o) => py.detach(|| o.inner.mpo().cloned()).map_err(to_py_err),
         }
     }
 }
@@ -524,7 +524,7 @@ fn parse_local_chain(item: &Bound<'_, PyAny>, dims: &[usize]) -> PyResult<LocalC
 /// (`d = 2`) or mixed-dimension qudits (`dims = [d_0, d_1, ...]`).
 ///
 /// Compiles lazily to whatever representation an engine needs:
-/// - norm-balanced sparse `QuditMpo` for `MPS` (`dmrg`, `tdvp`, `expectation`),
+/// - norm-balanced sparse `MPO` for `MPS` (`dmrg`, `tdvp`, `expectation`),
 /// - matrix-free application for `Statevector`,
 /// - binary- or Gray-encoded `PauliSum` for Trotterization and hardware export.
 #[pyclass(name = "Operator", module = "ketrs", frozen, from_py_object)]
@@ -575,7 +575,7 @@ impl PyOperator {
         })
     }
 
-    /// Wrap a pre-built `QuditMpo` as an `Operator`.
+    /// Wrap a pre-built `MPO` as an `Operator`.
     #[staticmethod]
     fn from_mpo(mpo: PyRef<'_, PyQuditMpo>) -> Self {
         PyOperator {
@@ -616,7 +616,7 @@ impl PyOperator {
         self.inner.qubit_layout()
     }
 
-    /// Compile this operator to a norm-balanced, sparse `QuditMpo`.
+    /// Compile this operator to a norm-balanced, sparse `MPO`.
     #[pyo3(signature = (compress_tol=1e-12, max_bond=None))]
     fn to_mpo(
         &self,
@@ -693,7 +693,7 @@ pub(crate) struct PyQuditMpo {
 
 #[pymethods]
 impl PyQuditMpo {
-    /// Construct a `QuditMpo` from a sequence of per-site 4D NumPy arrays of
+    /// Construct an `MPO` from a sequence of per-site 4D NumPy arrays of
     /// shape `(wL, wR, d_i, d_i)` (`float64` or `complex128`).
     #[new]
     fn new(tensors: &Bound<'_, PySequence>) -> PyResult<Self> {
@@ -702,13 +702,13 @@ impl PyQuditMpo {
         })
     }
 
-    /// Construct a `QuditMpo` from per-site 4D NumPy arrays `(wL, wR, d_i, d_i)`.
+    /// Construct an `MPO` from per-site 4D NumPy arrays `(wL, wR, d_i, d_i)`.
     #[staticmethod]
     fn from_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<Self> {
         Self::new(tensors)
     }
 
-    /// Build a compressed, norm-balanced `QuditMpo` from single-site operators
+    /// Build a compressed, norm-balanced `MPO` from single-site operators
     /// and multi-site operator chains.
     ///
     /// - `dims`: sequence of local dimensions `[d_0, d_1, …]`.

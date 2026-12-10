@@ -17,7 +17,7 @@ use rand::rngs::StdRng;
 
 /// Internal storage behind the unified Python `MPS`.
 /// Pure-qubit (`d = 2`) chains run on the specialised `Mps` (charges, Vulkan
-/// FP64 GPU sweeps, TEBD); mixed-dimension chains and general `QuditMpo`
+/// FP64 GPU sweeps, TEBD); mixed-dimension chains and general `MPO`
 /// operations run on `QuditMps`.
 #[derive(Clone)]
 enum MpsInner {
@@ -58,7 +58,7 @@ impl MpsInner {
 ///
 /// Pure-qubit chains use the specialised `d = 2` kernel (conserved `U(1)`/`Z_n`
 /// charges, TEBD, Vulkan FP64 GPU sweeps). Mixed-dimension chains and general
-/// `Operator`/`QuditMpo` solvers automatically run on the sparse-MPO qudit
+/// `Operator`/`MPO` solvers automatically run on the sparse-MPO qudit
 /// engine with automatic real `f64` fast-path and auto 2-site vs GSE-1-site
 /// DMRG/TDVP.
 #[pyclass(name = "MPS", module = "ketrs")]
@@ -255,6 +255,7 @@ impl PyMps {
     #[new]
     #[pyo3(signature = (n_qubits=None, max_bond=64, cutoff=1e-14, seed=None, *, dims=None, gpu=false))]
     fn new(
+        py: Python<'_>,
         n_qubits: Option<CircuitSpec>,
         max_bond: usize,
         cutoff: f64,
@@ -299,7 +300,7 @@ impl PyMps {
             rng: rng_from_seed(seed),
         };
         if gpu {
-            mps.set_gpu(true)?;
+            mps.set_gpu(py, true)?;
         }
         Ok(mps)
     }
@@ -334,7 +335,7 @@ impl PyMps {
             rng: rng_from_seed(seed),
         };
         if gpu {
-            mps.set_gpu(true)?;
+            mps.set_gpu(py, true)?;
         }
         Ok(mps)
     }
@@ -344,6 +345,7 @@ impl PyMps {
     #[staticmethod]
     #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-12, seed=None, *, gpu=false))]
     fn product_state(
+        py: Python<'_>,
         dims: Vec<usize>,
         indices: Vec<usize>,
         max_bond: usize,
@@ -377,7 +379,7 @@ impl PyMps {
                 rng: rng_from_seed(seed),
             };
             if gpu {
-                out.set_gpu(true)?;
+                out.set_gpu(py, true)?;
             }
             return Ok(out);
         }
@@ -388,7 +390,7 @@ impl PyMps {
             rng: rng_from_seed(seed),
         };
         if gpu {
-            out.set_gpu(true)?;
+            out.set_gpu(py, true)?;
         }
         Ok(out)
     }
@@ -451,13 +453,13 @@ impl PyMps {
             rng: rng_from_seed(Some(seed)),
         };
         if gpu {
-            out.set_gpu(true)?;
+            out.set_gpu(py, true)?;
         }
         Ok(out)
     }
 
     /// Find the ground state of `hamiltonian` (`PauliSum`, `Operator`,
-    /// `QuditMpo`, Pauli label, or term list) by DMRG. Returns
+    /// `MPO`, Pauli label, or term list) by DMRG. Returns
     /// `(energy, sweep_energies, converged)`.
     #[pyo3(signature = (
         hamiltonian,
@@ -496,9 +498,9 @@ impl PyMps {
             || one_site.is_some();
         if use_qudit {
             let dims = self.inner.dims();
-            let mpo = hamiltonian.into_mpo(&dims)?;
+            let mpo = hamiltonian.into_mpo(py, &dims)?;
             let gse_h = match gse_mpo {
-                Some(g) => Some(g.into_mpo()?),
+                Some(g) => Some(g.into_mpo(py)?),
                 None => None,
             };
             let q = self.inner.promote_to_qudit()?;
@@ -611,29 +613,31 @@ impl PyMps {
     }
 
     #[setter]
-    fn set_gpu(&mut self, enabled: bool) -> PyResult<()> {
+    fn set_gpu(&mut self, py: Python<'_>, enabled: bool) -> PyResult<()> {
         match &mut self.inner {
             MpsInner::Qubit(m) => {
                 #[cfg(feature = "gpu")]
                 {
                     let ctx = if enabled {
-                        Some(super::gpu::context()?)
+                        Some(py.detach(super::gpu::context)?)
                     } else {
                         None
                     };
-                    m.set_gpu(ctx).map_err(to_py_err)
+                    py.detach(|| m.set_gpu(ctx)).map_err(to_py_err)
                 }
                 #[cfg(not(feature = "gpu"))]
                 if enabled {
-                    let _ = m;
+                    let _ = (m, py);
                     Err(pyo3::exceptions::PyRuntimeError::new_err(
                         "ketrs was built without GPU support (the `gpu` feature)",
                     ))
                 } else {
+                    let _ = py;
                     Ok(())
                 }
             }
             MpsInner::Qudit(_) => {
+                let _ = py;
                 if enabled {
                     Err(PyValueError::new_err(
                         "GPU MPS sweeps are currently only implemented for qubit (d=2) MPS",
@@ -932,7 +936,7 @@ impl PyMps {
     }
 
     /// Evolve by `exp(-iHt)` with `steps` steps of TDVP. Accepts `PauliSum`,
-    /// `Operator`, `QuditMpo`, Pauli label, or term list.
+    /// `Operator`, `MPO`, Pauli label, or term list.
     #[pyo3(signature = (
         hamiltonian,
         time,
@@ -965,7 +969,7 @@ impl PyMps {
             || gse_steps.is_some();
         if use_qudit {
             let dims = self.inner.dims();
-            let mpo = hamiltonian.into_mpo(&dims)?;
+            let mpo = hamiltonian.into_mpo(py, &dims)?;
             let q = self.inner.promote_to_qudit()?;
             let opts = QuditTdvpOptions {
                 max_bond: max_bond.unwrap_or_else(|| q.max_bond_cap()),
@@ -983,7 +987,22 @@ impl PyMps {
         let MpsInner::Qubit(ref mut mps) = self.inner else {
             unreachable!()
         };
-        py.detach(|| mps.tdvp(&sum, time, steps)).map_err(to_py_err)
+        let prev_opts = if max_bond.is_some() || cutoff.is_some() {
+            let prev = mps.options();
+            let override_opts = options(
+                max_bond.unwrap_or(prev.max_bond),
+                cutoff.unwrap_or(prev.cutoff),
+            )?;
+            mps.set_options(override_opts);
+            Some(prev)
+        } else {
+            None
+        };
+        let res = py.detach(|| mps.tdvp(&sum, time, steps)).map_err(to_py_err);
+        if let Some(prev) = prev_opts {
+            mps.set_options(prev);
+        }
+        res
     }
 
     /// Single TDVP step `exp(-i H dt)` (for time-dependent ramps `H(t)`).
@@ -1009,7 +1028,7 @@ impl PyMps {
         auto_gse: Option<bool>,
     ) -> PyResult<()> {
         let dims = self.inner.dims();
-        let mpo = hamiltonian.into_mpo(&dims)?;
+        let mpo = hamiltonian.into_mpo(py, &dims)?;
         let q = self.inner.promote_to_qudit()?;
         let opts = QuditTdvpStepOptions {
             max_bond: max_bond.unwrap_or_else(|| q.max_bond_cap()),
@@ -1022,26 +1041,29 @@ impl PyMps {
             .map_err(to_py_err)
     }
 
-    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Accepts `PauliSum`, `Operator`, `QuditMpo`, label,
+    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Accepts `PauliSum`, `Operator`, `MPO`, label,
     /// or `(label, coeff)` list.
     fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
         match &self.inner {
             MpsInner::Qudit(q) => {
-                let mpo = observable.into_mpo(&q.dims())?;
+                let mpo = observable.into_mpo(py, &q.dims())?;
                 py.detach(|| q.expectation(&mpo)).map_err(to_py_err)
             }
             MpsInner::Qubit(mps) => match observable {
                 Observable::Mpo(mpo) => {
-                    let q = self.inner.as_qudit_clone()?;
+                    let q = py.detach(|| self.inner.as_qudit_clone())?;
                     py.detach(|| q.expectation(&mpo.inner)).map_err(to_py_err)
                 }
                 Observable::Op(op) => {
                     if let Some(sum) = op.inner.as_pauli_sum() {
                         py.detach(|| mps.expectation(sum)).map_err(to_py_err)
                     } else {
-                        let q = self.inner.as_qudit_clone()?;
-                        let mpo = op.inner.mpo().map_err(to_py_err)?;
-                        py.detach(|| q.expectation(mpo)).map_err(to_py_err)
+                        let q = py.detach(|| self.inner.as_qudit_clone())?;
+                        py.detach(|| {
+                            let mpo = op.inner.mpo()?;
+                            q.expectation(mpo)
+                        })
+                        .map_err(to_py_err)
                     }
                 }
                 other => {
@@ -1052,24 +1074,27 @@ impl PyMps {
         }
     }
 
-    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `QuditMpo`.
+    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `MPO`.
     fn expectation_complex(&self, py: Python<'_>, observable: Observable) -> PyResult<C64> {
-        let q = self.inner.as_qudit_clone()?;
-        let mpo = observable.into_mpo(&q.dims())?;
+        let q = py.detach(|| self.inner.as_qudit_clone())?;
+        let mpo = observable.into_mpo(py, &q.dims())?;
         py.detach(|| q.expectation_complex(&mpo)).map_err(to_py_err)
     }
 
     /// Exact single-site diagonal probabilities `p_i(s)` at every site.
     fn local_probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let q = self.inner.as_qudit_clone()?;
+        let rows = py.detach(|| {
+            let q = self.inner.as_qudit_clone()?;
+            Ok::<_, PyErr>(q.local_probabilities())
+        })?;
         let list = PyList::empty(py);
-        for p in q.local_probabilities() {
+        for p in rows {
             list.append(PyArray1::from_vec(py, p))?;
         }
         Ok(list)
     }
 
-    /// Stoudenmire-White zip-up `H|ψ⟩` (accepts `QuditMpo` or `Operator`).
+    /// Stoudenmire-White zip-up `H|ψ⟩` (accepts `MPO` or `Operator`).
     #[pyo3(signature = (mpo, max_bond=None, cutoff=0.0))]
     fn apply_mpo(
         &self,
@@ -1078,8 +1103,8 @@ impl PyMps {
         max_bond: Option<usize>,
         cutoff: f64,
     ) -> PyResult<Self> {
-        let h = mpo.into_mpo()?;
-        let q = self.inner.as_qudit_clone()?;
+        let h = mpo.into_mpo(py)?;
+        let q = py.detach(|| self.inner.as_qudit_clone())?;
         let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
         let out = py
             .detach(|| q.apply_mpo(&h, mb, cutoff))
@@ -1100,8 +1125,8 @@ impl PyMps {
         max_bond: Option<usize>,
         cutoff: f64,
     ) -> PyResult<Self> {
-        let q = self.inner.as_qudit_clone()?;
-        let h = operator.into_mpo(&q.dims())?;
+        let q = py.detach(|| self.inner.as_qudit_clone())?;
+        let h = operator.into_mpo(py, &q.dims())?;
         let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
         let out = py
             .detach(|| q.apply_mpo(&h, mb, cutoff))
@@ -1121,7 +1146,7 @@ impl PyMps {
         eps: f64,
         max_bond: Option<usize>,
     ) -> PyResult<()> {
-        let h = mpo.into_mpo()?;
+        let h = mpo.into_mpo(py)?;
         let q = self.inner.promote_to_qudit()?;
         let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
         py.detach(|| q.enrich_krylov(&h, eps, mb))
@@ -1130,7 +1155,7 @@ impl PyMps {
 
     /// Return site tensors as a list of 3D NumPy arrays `(chi_L, d_i, chi_R)`.
     fn to_tensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let q = self.inner.as_qudit_clone()?;
+        let q = py.detach(|| self.inner.as_qudit_clone())?;
         qudit::qudit_mps_to_py_tensors(py, &q)
     }
 
@@ -1150,10 +1175,13 @@ impl PyMps {
     }
 
     /// Inner product `⟨self|other⟩`.
-    fn inner(&self, other: PyRef<'_, PyMps>) -> PyResult<C64> {
-        let a = self.inner.as_qudit_clone()?;
-        let b = other.inner.as_qudit_clone()?;
-        a.inner(&b).map_err(to_py_err)
+    fn inner(&self, py: Python<'_>, other: PyRef<'_, PyMps>) -> PyResult<C64> {
+        let (a_inner, b_inner) = (&self.inner, &other.inner);
+        py.detach(|| {
+            let a = a_inner.as_qudit_clone()?;
+            let b = b_inner.as_qudit_clone()?;
+            a.inner(&b).map_err(to_py_err)
+        })
     }
 
     /// Form the direct-sum superposition `c1 * self + c2 * other` (optionally normalised).
@@ -1166,11 +1194,13 @@ impl PyMps {
         c2: C64,
         normalize: bool,
     ) -> PyResult<Self> {
-        let a = self.inner.as_qudit_clone()?;
-        let b = other.inner.as_qudit_clone()?;
-        let out = py
-            .detach(|| a.add_superposition(&b, c1, c2, normalize))
-            .map_err(to_py_err)?;
+        let (a_inner, b_inner) = (&self.inner, &other.inner);
+        let out = py.detach(|| {
+            let a = a_inner.as_qudit_clone()?;
+            let b = b_inner.as_qudit_clone()?;
+            a.add_superposition(&b, c1, c2, normalize)
+                .map_err(to_py_err)
+        })?;
         Ok(PyMps {
             inner: MpsInner::Qudit(out),
             rng: self.rng.clone(),
@@ -1180,17 +1210,32 @@ impl PyMps {
     fn expectations(&self, py: Python<'_>, observables: Vec<Observable>) -> PyResult<Vec<f64>> {
         match &self.inner {
             MpsInner::Qubit(mps) => {
-                let sums = observables
-                    .into_iter()
-                    .map(Observable::into_sum)
-                    .collect::<PyResult<Vec<_>>>()?;
-                py.detach(|| mps.expectations(&sums)).map_err(to_py_err)
+                let needs_qudit = observables.iter().any(|obs| {
+                    matches!(obs, Observable::Mpo(_))
+                        || matches!(obs, Observable::Op(o) if o.inner.as_pauli_sum().is_none())
+                });
+                if !needs_qudit {
+                    let sums = observables
+                        .into_iter()
+                        .map(Observable::into_sum)
+                        .collect::<PyResult<Vec<_>>>()?;
+                    py.detach(|| mps.expectations(&sums)).map_err(to_py_err)
+                } else {
+                    let q = py.detach(|| self.inner.as_qudit_clone())?;
+                    let dims = q.dims();
+                    let mut out = Vec::with_capacity(observables.len());
+                    for obs in observables {
+                        let mpo = obs.into_mpo(py, &dims)?;
+                        out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
+                    }
+                    Ok(out)
+                }
             }
             MpsInner::Qudit(q) => {
                 let dims = q.dims();
                 let mut out = Vec::with_capacity(observables.len());
                 for obs in observables {
-                    let mpo = obs.into_mpo(&dims)?;
+                    let mpo = obs.into_mpo(py, &dims)?;
                     out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
                 }
                 Ok(out)
@@ -1332,7 +1377,9 @@ impl PyPeriodicMps {
     /// `|0…0⟩` on a periodic ring of `n_qubits` qubits.
     #[new]
     #[pyo3(signature = (n_qubits, max_bond=64, cutoff=1e-14, transfer_rank=None, transfer_cutoff=1e-12, seed=None, *, gpu=false))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         n_qubits: usize,
         max_bond: usize,
         cutoff: f64,
@@ -1359,7 +1406,7 @@ impl PyPeriodicMps {
             rng: rng_from_seed(seed),
         };
         if gpu {
-            pmps.set_gpu(true)?;
+            pmps.set_gpu(py, true)?;
         }
         Ok(pmps)
     }
@@ -1388,7 +1435,7 @@ impl PyPeriodicMps {
             rng: rng_from_seed(seed),
         };
         if gpu {
-            pmps.set_gpu(true)?;
+            pmps.set_gpu(py, true)?;
         }
         Ok(pmps)
     }
@@ -1430,7 +1477,7 @@ impl PyPeriodicMps {
             rng: rng_from_seed(Some(seed)),
         };
         if gpu {
-            pmps.set_gpu(true)?;
+            pmps.set_gpu(py, true)?;
         }
         Ok(pmps)
     }
@@ -1559,22 +1606,24 @@ impl PyPeriodicMps {
     }
 
     #[setter]
-    fn set_gpu(&mut self, enabled: bool) -> PyResult<()> {
+    fn set_gpu(&mut self, py: Python<'_>, enabled: bool) -> PyResult<()> {
         #[cfg(feature = "gpu")]
         {
             let ctx = if enabled {
-                Some(super::gpu::context()?)
+                Some(py.detach(super::gpu::context)?)
             } else {
                 None
             };
-            self.inner.set_gpu(ctx).map_err(to_py_err)
+            py.detach(|| self.inner.set_gpu(ctx)).map_err(to_py_err)
         }
         #[cfg(not(feature = "gpu"))]
         if enabled {
+            let _ = py;
             Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "ketrs was built without GPU support (the `gpu` feature)",
             ))
         } else {
+            let _ = py;
             Ok(())
         }
     }
@@ -1752,16 +1801,26 @@ impl PyPeriodicMps {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (shots, seed=None))]
     fn sample<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray1<usize>>> {
         if self.inner.n_qubits() > usize::BITS as usize {
             return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
         }
         let Self { inner, rng } = self;
-        let samples = py.detach(|| inner.sample(shots, rng));
+        let mut local_rng;
+        let r = match seed {
+            Some(sd) => {
+                local_rng = rng_from_seed(Some(sd));
+                &mut local_rng
+            }
+            None => rng,
+        };
+        let samples = py.detach(|| inner.sample(shots, r));
         Ok(PyArray1::from_vec(py, samples))
     }
 

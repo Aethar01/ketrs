@@ -25,11 +25,52 @@ use ketrs::cv::{GpuFockState, permanent_gpu as rust_permanent_gpu};
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use rand::rngs::StdRng;
 use std::borrow::Cow;
+
+fn warn_if_auto_truncated(
+    py: Python<'_>,
+    context: &str,
+    cutoff: usize,
+    trunc_err: f64,
+    tol: f64,
+) -> PyResult<()> {
+    if trunc_err > tol {
+        let msg = format!(
+            "{context}: auto-estimated cutoff={cutoff} left truncation error {trunc_err:.2e} \
+             (exceeding tolerance {tol:.1e}); pass a larger explicit cutoff="
+        );
+        let msg = std::ffi::CString::new(msg).expect("no NUL bytes");
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &msg, 1)?;
+    }
+    Ok(())
+}
+
+fn warn_cv_state_if_auto_truncated(
+    py: Python<'_>,
+    context: &str,
+    state: &CvState,
+    tol: f64,
+) -> PyResult<()> {
+    match state {
+        CvState::Fock(s) => {
+            let err = py.detach(|| s.truncation_error());
+            warn_if_auto_truncated(py, context, s.cutoff(), err, tol)
+        }
+        CvState::FockDensityMatrix(dm) => {
+            let err = (1.0 - py.detach(|| dm.trace())).max(0.0);
+            warn_if_auto_truncated(py, context, dm.cutoff(), err, tol)
+        }
+        CvState::BosonicMps(mps) => {
+            let err = mps.truncation_error();
+            warn_if_auto_truncated(py, context, mps.cutoff(), err, tol)
+        }
+        CvState::Gaussian(_) | CvState::GaussianMixture(_) | CvState::FixedN(_) => Ok(()),
+    }
+}
 
 /// Flatten a `nrows × ncols` table of sample rows into a single contiguous buffer.
 fn flatten_rows<T: Copy>(mut rows: Vec<Vec<T>>, nrows: usize, ncols: usize) -> Vec<T> {
@@ -1689,10 +1730,15 @@ impl PyFockState {
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let auto = cutoff.is_none();
         let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let inner = py
             .detach(|| FockState::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
+        if auto {
+            let err = py.detach(|| inner.truncation_error());
+            warn_if_auto_truncated(py, "FockState.from_circuit", cutoff, err, 1e-6)?;
+        }
         Ok(PyFockState {
             inner,
             rng: rng_from_seed(seed),
@@ -2043,10 +2089,15 @@ impl PyFockDensityMatrix {
         cutoff: Option<usize>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let auto = cutoff.is_none();
         let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let inner = py
             .detach(|| FockDensityMatrix::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
+        if auto {
+            let err = (1.0 - py.detach(|| inner.trace())).max(0.0);
+            warn_if_auto_truncated(py, "FockDensityMatrix.from_circuit", cutoff, err, 1e-6)?;
+        }
         Ok(PyFockDensityMatrix { inner })
     }
 
@@ -2988,6 +3039,7 @@ impl PyBosonicMps {
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let auto = cutoff.is_none();
         let cutoff = cutoff.unwrap_or_else(|| estimate_cutoff(circ));
         let opts = BosonicMpsOptions {
             max_bond,
@@ -2996,6 +3048,10 @@ impl PyBosonicMps {
         let inner = py
             .detach(|| BosonicMps::from_circuit(circ, cutoff, opts))
             .map_err(to_py_err)?;
+        if auto {
+            let err = inner.truncation_error();
+            warn_if_auto_truncated(py, "BosonicMps.from_circuit", cutoff, err, 1e-6)?;
+        }
         Ok(PyBosonicMps {
             inner,
             rng: rng_from_seed(seed),
@@ -3331,14 +3387,15 @@ impl PyBosonicMps {
         cutoff_tol: f64,
         seed: Option<u64>,
     ) -> PyResult<Self> {
-        let q = mps.as_qudit_clone()?;
         let opts = BosonicMpsOptions {
             max_bond,
             cutoff_tol,
         };
-        let inner = py
-            .detach(|| BosonicMps::from_qudit_mps(&q, opts))
-            .map_err(to_py_err)?;
+        let mps_ref: &PyMps = &mps;
+        let inner = py.detach(|| {
+            let q = mps_ref.as_qudit_clone()?;
+            BosonicMps::from_qudit_mps(&q, opts).map_err(to_py_err)
+        })?;
         Ok(PyBosonicMps {
             inner,
             rng: rng_from_seed(seed),
@@ -3389,6 +3446,11 @@ impl PyCvPlan {
         self.inner.window_width
     }
 
+    #[getter]
+    fn tolerance(&self) -> f64 {
+        self.inner.tolerance
+    }
+
     /// Execute a measurement-free `ModeCircuit` using this plan, returning the
     /// planned state object (`GaussianState`, `GaussianMixture`, `FixedNFockState`,
     /// `FockState`, `FockDensityMatrix`, or `BosonicMps`).
@@ -3401,6 +3463,9 @@ impl PyCvPlan {
     ) -> PyResult<Py<PyAny>> {
         let circ = &circuit.inner;
         let state = py.detach(|| self.inner.run(circ)).map_err(to_py_err)?;
+        if !self.inner.has_explicit_cutoff() {
+            warn_cv_state_if_auto_truncated(py, "CvPlan.run", &state, self.inner.tolerance)?;
+        }
         wrap_cv_state(py, state, seed)
     }
 
@@ -3541,6 +3606,9 @@ fn run_cv(
     };
     let circ = &circuit.inner;
     let state = py.detach(|| rust_run_cv(circ, &opts)).map_err(to_py_err)?;
+    if cutoff.is_none() {
+        warn_cv_state_if_auto_truncated(py, "run_cv", &state, tolerance)?;
+    }
     wrap_cv_state(py, state, seed)
 }
 
@@ -4331,10 +4399,15 @@ impl PyHybridState {
         seed: Option<u64>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
+        let auto = cutoff.is_none();
         let cutoff = cutoff.unwrap_or_else(|| estimate_hybrid_cutoff(circ));
         let inner = py
             .detach(|| HybridState::from_circuit(circ, cutoff))
             .map_err(to_py_err)?;
+        if auto {
+            let err = (1.0 - py.detach(|| inner.norm_sqr())).max(0.0);
+            warn_if_auto_truncated(py, "HybridState.from_circuit", cutoff, err, 1e-6)?;
+        }
         Ok(PyHybridState {
             inner,
             rng: rng_from_seed(seed),

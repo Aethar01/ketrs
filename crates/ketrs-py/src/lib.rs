@@ -1203,16 +1203,17 @@ impl PyCircuit {
         Ok(slf)
     }
 
-    /// Append continuous-time Hamiltonian evolution `exp(-i H time)` under a
-    /// `QuditMpo` or `Operator`.
+    /// Append continuous-time Hamiltonian evolution `exp(-i H time)` under an
+    /// `MPO` or `Operator`.
     #[pyo3(signature = (mpo, time, steps=None))]
     fn evolve<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         mpo: qudit::MpoOrOp,
         time: f64,
         steps: Option<usize>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let m = mpo.into_mpo()?;
+        let m = mpo.into_mpo(py)?;
         slf.inner.evolve(m, time, steps).map_err(to_py_err)?;
         Ok(slf)
     }
@@ -1426,9 +1427,7 @@ impl Observable {
                     ))
                 }
             }
-            Observable::Mpo(_) => Err(PyValueError::new_err(
-                "expected a PauliSum here, got QuditMpo",
-            )),
+            Observable::Mpo(_) => Err(PyValueError::new_err("expected a PauliSum here, got MPO")),
             Observable::Sum(s) => Ok(s.inner),
             Observable::Label(label) => PauliString::from_label(&label)
                 .map(PauliSum::from)
@@ -1437,18 +1436,20 @@ impl Observable {
         }
     }
 
-    fn into_mpo(self, dims: &[usize]) -> PyResult<QuditMpo> {
+    fn into_mpo(self, py: Python<'_>, dims: &[usize]) -> PyResult<QuditMpo> {
         match self {
             Observable::Mpo(m) => Ok(m.inner),
-            Observable::Op(o) => o.inner.mpo().cloned().map_err(to_py_err),
+            Observable::Op(o) => py.detach(|| o.inner.mpo().cloned()).map_err(to_py_err),
             Observable::Sum(s) => {
                 if dims.iter().all(|&d| d == 2) {
-                    Operator::from_pauli_sum(s.inner, dims.len())
-                        .and_then(|o| o.to_mpo(1e-12, None))
-                        .map_err(to_py_err)
+                    let n = dims.len();
+                    py.detach(|| {
+                        Operator::from_pauli_sum(s.inner, n).and_then(|o| o.to_mpo(1e-12, None))
+                    })
+                    .map_err(to_py_err)
                 } else {
                     Err(PyValueError::new_err(
-                        "PauliSum requires qubit (d=2) sites; use Operator or QuditMpo for \
+                        "PauliSum requires qubit (d=2) sites; use Operator or MPO for \
                          mixed-dimension states",
                     ))
                 }
@@ -1457,11 +1458,11 @@ impl Observable {
                 let sum = PauliString::from_label(&label)
                     .map(PauliSum::from)
                     .map_err(to_py_err)?;
-                Observable::Sum(PyPauliSum { inner: sum }).into_mpo(dims)
+                Observable::Sum(PyPauliSum { inner: sum }).into_mpo(py, dims)
             }
             Observable::List(terms) => {
                 let sum = PyPauliSum::new(terms)?;
-                Observable::Sum(sum).into_mpo(dims)
+                Observable::Sum(sum).into_mpo(py, dims)
             }
             Observable::Sparse(_) => Err(PyValueError::new_err(
                 "SparseOperator is only supported on pure-qubit Statevector",
@@ -1673,6 +1674,12 @@ impl PyStatevector {
                         by_dtype!(State, dt, T => py.detach(|| DenseState::<T>::zero(n))),
                     )
                 } else {
+                    if dt != DType::Complex {
+                        return Err(PyValueError::new_err(format!(
+                            "mixed-dimension Statevector currently supports dtype='complex128' only, got '{}'",
+                            dt.name()
+                        )));
+                    }
                     let zeros = vec![0usize; d.len()];
                     SvInner::Qudit(
                         py.detach(|| QuditStatevector::product_state(&d, &zeros))
@@ -1707,13 +1714,20 @@ impl PyStatevector {
         seed: Option<u64>,
         dtype: &str,
     ) -> PyResult<Self> {
+        let dt = DType::parse(dtype)?;
         let circ = &circuit.inner;
         if circ.is_qubit_only() {
-            let state = by_dtype!(State, DType::parse(dtype)?, T => py
+            let state = by_dtype!(State, dt, T => py
                 .detach(|| DenseState::<T>::try_from_circuit(circ))
                 .map_err(to_py_err)?);
             Ok(Self::wrap(state, rng_from_seed(seed)))
         } else {
+            if dt != DType::Complex {
+                return Err(PyValueError::new_err(format!(
+                    "mixed-dimension Statevector currently supports dtype='complex128' only, got '{}'",
+                    dt.name()
+                )));
+            }
             let sv = py
                 .detach(|| QuditStatevector::from_circuit(circ))
                 .map_err(to_py_err)?;
@@ -1813,22 +1827,94 @@ impl PyStatevector {
         Ok(Self::wrap(state, rng_from_seed(seed)))
     }
 
-    /// Exact ground state `(energy, Statevector)` of an `Operator` or `QuditMpo`
-    /// via matrix-free Lanczos.
+    /// Exact ground state `(energy, Statevector)` of an observable (`PauliSum`,
+    /// `SparseOperator`, `Operator`, `MPO`, Pauli label, or term list) via
+    /// matrix-free Lanczos.
     #[staticmethod]
     #[pyo3(signature = (operator, tol=1e-12, max_iterations=500, seed=0))]
     fn ground_state(
         py: Python<'_>,
-        operator: qudit::MpoOrOp,
+        operator: Observable,
         tol: f64,
         max_iterations: usize,
         seed: u64,
     ) -> PyResult<(f64, Self)> {
-        let mpo = operator.into_mpo()?;
-        let (energy, sv) = py
-            .detach(|| QuditStatevector::ground_state(&mpo, tol, max_iterations, seed))
-            .map_err(to_py_err)?;
-        Ok((energy, Self::wrap_qudit(sv, rng_from_seed(Some(seed)))))
+        let opts = EigenOptions {
+            tolerance: tol,
+            max_iterations,
+            seed,
+        };
+        match operator {
+            Observable::Mpo(mpo) => {
+                let (energy, sv) = py
+                    .detach(|| {
+                        QuditStatevector::ground_state(&mpo.inner, tol, max_iterations, seed)
+                    })
+                    .map_err(to_py_err)?;
+                Ok((energy, Self::wrap_qudit(sv, rng_from_seed(Some(seed)))))
+            }
+            Observable::Op(op) => {
+                if !op.inner.is_qubit()
+                    || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())
+                {
+                    let (energy, sv) = py
+                        .detach(|| {
+                            let mpo = op.inner.mpo()?;
+                            QuditStatevector::ground_state(mpo, tol, max_iterations, seed)
+                        })
+                        .map_err(to_py_err)?;
+                    Ok((energy, Self::wrap_qudit(sv, rng_from_seed(Some(seed)))))
+                } else if let Some(sp) = op.inner.as_sparse() {
+                    let mut found = py
+                        .detach(|| Statevector::lowest_eigenstates_sparse(sp, 1, &opts))
+                        .map_err(to_py_err)?;
+                    let e = found.remove(0);
+                    Ok((
+                        e.energy,
+                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                    ))
+                } else {
+                    let n = op.inner.n_sites();
+                    let sum = op.inner.as_pauli_sum().unwrap();
+                    let mut found = py
+                        .detach(|| Statevector::lowest_eigenstates(sum, n, 1, &opts))
+                        .map_err(to_py_err)?;
+                    let e = found.remove(0);
+                    Ok((
+                        e.energy,
+                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                    ))
+                }
+            }
+            Observable::Sparse(sp) => {
+                let mut found = py
+                    .detach(|| Statevector::lowest_eigenstates_sparse(&sp.inner, 1, &opts))
+                    .map_err(to_py_err)?;
+                let e = found.remove(0);
+                Ok((
+                    e.energy,
+                    Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                ))
+            }
+            other => {
+                let sum = other.into_sum()?;
+                let n = sum.min_qubits();
+                if n == 0 {
+                    return Err(PyValueError::new_err(
+                        "cannot infer n_qubits from an empty or identity-only Hamiltonian; \
+                         use lowest_eigenstates(H, n_qubits=...) instead",
+                    ));
+                }
+                let mut found = py
+                    .detach(|| Statevector::lowest_eigenstates(&sum, n, 1, &opts))
+                    .map_err(to_py_err)?;
+                let e = found.remove(0);
+                Ok((
+                    e.energy,
+                    Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                ))
+            }
+        }
     }
 
     #[getter]
@@ -1860,19 +1946,23 @@ impl PyStatevector {
         self.state.dtype_name()
     }
 
-    fn copy(&self) -> Self {
+    #[pyo3(signature = (seed=None))]
+    fn copy(&self, seed: Option<u64>) -> Self {
         PyStatevector {
             state: self.state.clone(),
-            rng: self.rng.clone(),
+            rng: match seed {
+                Some(_) => rng_from_seed(seed),
+                None => self.rng.clone(),
+            },
         }
     }
 
     fn __copy__(&self) -> Self {
-        self.copy()
+        self.copy(None)
     }
 
     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy()
+        self.copy(None)
     }
 
     fn __repr__(&self) -> String {
@@ -2008,52 +2098,64 @@ impl PyStatevector {
 
     /// Exact single-site diagonal probabilities `p_i(s)` at every site.
     fn local_probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let rows: Vec<Vec<f64>> = match &self.state {
+            SvInner::Qudit(q) => py.detach(|| q.local_probabilities()),
+            SvInner::Qubit(s) => py
+                .detach(|| {
+                    let n = dispatch!(State, s, x => x.n_qubits());
+                    let mut out = Vec::with_capacity(n);
+                    for q in 0..n {
+                        let p1 = dispatch!(State, s, x => x.probability_one(q))?;
+                        out.push(vec![(1.0 - p1).max(0.0), p1]);
+                    }
+                    Ok::<_, ketrs::Error>(out)
+                })
+                .map_err(to_py_err)?,
+        };
         let list = PyList::empty(py);
-        match &self.state {
-            SvInner::Qudit(q) => {
-                for p in q.local_probabilities() {
-                    list.append(PyArray1::from_vec(py, p))?;
-                }
-            }
-            SvInner::Qubit(s) => {
-                let n = dispatch!(State, s, x => x.n_qubits());
-                for q in 0..n {
-                    let p1 = dispatch!(State, s, x => x.probability_one(q)).map_err(to_py_err)?;
-                    list.append(PyArray1::from_vec(py, vec![(1.0 - p1).max(0.0), p1]))?;
-                }
-            }
+        for p in rows {
+            list.append(PyArray1::from_vec(py, p))?;
         }
         Ok(list)
     }
 
-    fn norm_sqr(&self) -> f64 {
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
         match &self.state {
-            SvInner::Qubit(s) => dispatch!(State, s, x => x.probabilities().iter().sum::<f64>()),
-            SvInner::Qudit(q) => q.norm_sqr(),
+            SvInner::Qubit(s) => py.detach(|| {
+                dispatch!(State, s, x => x
+                    .amplitudes()
+                    .iter()
+                    .map(|a| a.to_complex().norm_sqr())
+                    .sum::<f64>())
+            }),
+            SvInner::Qudit(q) => py.detach(|| q.norm_sqr()),
         }
     }
 
-    fn norm(&self) -> f64 {
-        self.norm_sqr().max(0.0).sqrt()
+    fn norm(&self, py: Python<'_>) -> f64 {
+        self.norm_sqr(py).max(0.0).sqrt()
     }
 
     /// `⟨self|other⟩`.
-    fn inner(&self, other: PyRef<'_, PyStatevector>) -> PyResult<C64> {
-        match (&self.state, &other.state) {
+    fn inner(&self, py: Python<'_>, other: PyRef<'_, PyStatevector>) -> PyResult<C64> {
+        let (a, b) = (&self.state, &other.state);
+        match (a, b) {
             (SvInner::Qubit(a), SvInner::Qubit(b)) => same_dtype!(State, a, b, (x, y) => {
-                x.inner(y).map(Scalar::to_complex).map_err(to_py_err)
+                py.detach(|| x.inner(y)).map(Scalar::to_complex).map_err(to_py_err)
             }),
-            (SvInner::Qudit(a), SvInner::Qudit(b)) => a.inner(b).map_err(to_py_err),
-            (a, b) => a.to_qudit().inner(&b.to_qudit()).map_err(to_py_err),
+            (SvInner::Qudit(a), SvInner::Qudit(b)) => py.detach(|| a.inner(b)).map_err(to_py_err),
+            (a, b) => py
+                .detach(|| a.to_qudit().inner(&b.to_qudit()))
+                .map_err(to_py_err),
         }
     }
 
-    /// `⟨ψ|H|ψ⟩`. Accepts a `PauliSum`, `SparseOperator`, `Operator`, `QuditMpo`,
+    /// `⟨ψ|H|ψ⟩`. Accepts a `PauliSum`, `SparseOperator`, `Operator`, `MPO`,
     /// a Pauli label such as `"ZZ"`, or a list of `(label, coeff)` pairs.
     fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
         match &self.state {
             SvInner::Qudit(q) => {
-                let mpo = observable.into_mpo(q.dims())?;
+                let mpo = observable.into_mpo(py, q.dims())?;
                 py.detach(|| q.expectation(&mpo)).map_err(to_py_err)
             }
             SvInner::Qubit(state) => match observable {
@@ -2063,9 +2165,9 @@ impl PyStatevector {
                         .map_err(to_py_err)
                 }
                 Observable::Mpo(mpo) => {
-                    let q = self.state.to_qudit();
                     let h = &mpo.inner;
-                    py.detach(|| q.expectation(h)).map_err(to_py_err)
+                    py.detach(|| self.state.to_qudit().expectation(h))
+                        .map_err(to_py_err)
                 }
                 Observable::Op(op) => {
                     if let Some(sum) = op.inner.as_pauli_sum() {
@@ -2075,9 +2177,12 @@ impl PyStatevector {
                         dispatch!(State, state, s => py.detach(|| s.expectation_sparse(sp)))
                             .map_err(to_py_err)
                     } else {
-                        let q = self.state.to_qudit();
-                        let h = op.inner.mpo().map_err(to_py_err)?;
-                        py.detach(|| q.expectation(h)).map_err(to_py_err)
+                        py.detach(|| {
+                            let q = self.state.to_qudit();
+                            let h = op.inner.mpo()?;
+                            q.expectation(h)
+                        })
+                        .map_err(to_py_err)
                     }
                 }
                 other => {
@@ -2089,11 +2194,12 @@ impl PyStatevector {
         }
     }
 
-    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `QuditMpo`.
+    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `MPO`.
     fn expectation_complex(&self, py: Python<'_>, observable: Observable) -> PyResult<C64> {
-        let q = self.state.to_qudit();
-        let mpo = observable.into_mpo(q.dims())?;
-        py.detach(|| q.expectation_complex(&mpo)).map_err(to_py_err)
+        let dims = self.state.dims();
+        let mpo = observable.into_mpo(py, &dims)?;
+        py.detach(|| self.state.to_qudit().expectation_complex(&mpo))
+            .map_err(to_py_err)
     }
 
     /// `H|ψ⟩` as a new, generally unnormalised, statevector.
@@ -2102,11 +2208,11 @@ impl PyStatevector {
     }
 
     /// Apply any linear operator (`PauliSum`, `SparseOperator`, `Operator`, or
-    /// `QuditMpo`) to this state, returning `O|ψ⟩`.
+    /// `MPO`) to this state, returning `O|ψ⟩`.
     fn apply_operator(&self, py: Python<'_>, operator: Observable) -> PyResult<Self> {
         match &self.state {
             SvInner::Qudit(q) => {
-                let mpo = operator.into_mpo(q.dims())?;
+                let mpo = operator.into_mpo(py, q.dims())?;
                 let out = py.detach(|| q.apply_mpo(&mpo)).map_err(to_py_err)?;
                 Ok(Self::wrap_qudit(out, self.rng.clone()))
             }
@@ -2119,8 +2225,9 @@ impl PyStatevector {
                     Ok(Self::wrap(next, self.rng.clone()))
                 }
                 Observable::Mpo(mpo) => {
-                    let q = self.state.to_qudit();
-                    let out = py.detach(|| q.apply_mpo(&mpo.inner)).map_err(to_py_err)?;
+                    let out = py
+                        .detach(|| self.state.to_qudit().apply_mpo(&mpo.inner))
+                        .map_err(to_py_err)?;
                     Ok(Self::wrap_qudit(out, self.rng.clone()))
                 }
                 Observable::Op(op) => {
@@ -2135,9 +2242,13 @@ impl PyStatevector {
                         });
                         Ok(Self::wrap(next, self.rng.clone()))
                     } else {
-                        let q = self.state.to_qudit();
-                        let h = op.inner.mpo().map_err(to_py_err)?;
-                        let out = py.detach(|| q.apply_mpo(h)).map_err(to_py_err)?;
+                        let out = py
+                            .detach(|| {
+                                let q = self.state.to_qudit();
+                                let h = op.inner.mpo()?;
+                                q.apply_mpo(h)
+                            })
+                            .map_err(to_py_err)?;
                         Ok(Self::wrap_qudit(out, self.rng.clone()))
                     }
                 }
@@ -2153,11 +2264,11 @@ impl PyStatevector {
     }
 
     /// Evolve by `exp(-iHt)` exactly (to machine precision) via Krylov.
-    /// Accepts `PauliSum`, `SparseOperator`, `Operator`, or `QuditMpo`.
+    /// Accepts `PauliSum`, `SparseOperator`, `Operator`, or `MPO`.
     fn evolve(&mut self, py: Python<'_>, hamiltonian: Observable, time: f64) -> PyResult<()> {
         match &mut self.state {
             SvInner::Qudit(q) => {
-                let mpo = hamiltonian.into_mpo(q.dims())?;
+                let mpo = hamiltonian.into_mpo(py, q.dims())?;
                 py.detach(|| q.evolve(&mpo, time)).map_err(to_py_err)
             }
             SvInner::Qubit(state) => match hamiltonian {
@@ -2205,7 +2316,7 @@ impl PyStatevector {
                             )),
                         }
                     } else {
-                        let mpo = op.inner.mpo().cloned().map_err(to_py_err)?;
+                        let mpo = py.detach(|| op.inner.mpo().cloned()).map_err(to_py_err)?;
                         let q = self.state.promote_to_qudit();
                         py.detach(|| q.evolve(&mpo, time)).map_err(to_py_err)
                     }
@@ -2242,10 +2353,14 @@ impl PyStatevector {
             || matches!(observable, Observable::Mpo(_))
             || matches!(&observable, Observable::Op(o) if o.inner.as_pauli_sum().is_none());
         if use_qudit {
-            let q = self.state.to_qudit();
-            let mpo = observable.into_mpo(q.dims())?;
+            let dims = self.state.dims();
+            let mpo = observable.into_mpo(py, &dims)?;
             let (value, gradient) = py
-                .detach(|| q.expectation_gradient(circ, &parameters, &mpo))
+                .detach(|| {
+                    self.state
+                        .to_qudit()
+                        .expectation_gradient(circ, &parameters, &mpo)
+                })
                 .map_err(to_py_err)?;
             return Ok((value, PyArray1::from_vec(py, gradient)));
         }
@@ -2519,7 +2634,7 @@ fn lowest_eigenstates(
                 && (!op.inner.is_qubit()
                     || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())) =>
         {
-            Some(op.inner.mpo().map_err(to_py_err)?.clone())
+            Some(py.detach(|| op.inner.mpo().cloned()).map_err(to_py_err)?)
         }
         _ => None,
     };
