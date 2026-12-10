@@ -1684,17 +1684,7 @@ impl PyStatevector {
         dtype: &str,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
-        let is_pure_qubit = circ.is_qubit()
-            && circ.ops().iter().all(|op| {
-                !matches!(
-                    op,
-                    Operation::Evolve { .. }
-                        | Operation::QuditUnitary1 { .. }
-                        | Operation::QuditUnitary2 { .. }
-                        | Operation::QuditRotation { .. }
-                )
-            });
-        if is_pure_qubit {
+        if circ.is_qubit_only() {
             let state = by_dtype!(State, DType::parse(dtype)?, T => py
                 .detach(|| DenseState::<T>::try_from_circuit(circ))
                 .map_err(to_py_err)?);
@@ -1835,17 +1825,7 @@ impl PyStatevector {
         noise: Option<PyRef<'_, density::PyNoiseModel>>,
     ) -> PyResult<Option<Vec<usize>>> {
         let circ = &circuit.inner;
-        let needs_qudit = matches!(self.state, SvInner::Qudit(_))
-            || !circ.is_qubit()
-            || circ.ops().iter().any(|op| {
-                matches!(
-                    op,
-                    Operation::Evolve { .. }
-                        | Operation::QuditUnitary1 { .. }
-                        | Operation::QuditUnitary2 { .. }
-                        | Operation::QuditRotation { .. }
-                )
-            });
+        let needs_qudit = matches!(self.state, SvInner::Qudit(_)) || !circ.is_qubit_only();
         if needs_qudit {
             if noise.is_some() {
                 return Err(PyValueError::new_err(

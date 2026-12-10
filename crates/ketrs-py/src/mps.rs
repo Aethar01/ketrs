@@ -5,9 +5,8 @@ use super::{
     to_py_err,
 };
 use ketrs::{
-    Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, Operation, PeriodicMps,
-    QuditDmrgOptions, QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
-    Statevector,
+    Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PeriodicMps, QuditDmrgOptions,
+    QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions, Statevector,
 };
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
@@ -241,17 +240,7 @@ impl PyMps {
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = &circuit.inner;
-        let is_pure_qubit = circ.is_qubit()
-            && circ.ops().iter().all(|op| {
-                !matches!(
-                    op,
-                    Operation::Evolve { .. }
-                        | Operation::QuditUnitary1 { .. }
-                        | Operation::QuditUnitary2 { .. }
-                        | Operation::QuditRotation { .. }
-                )
-            });
-        let inner = if is_pure_qubit {
+        let inner = if circ.is_qubit_only() {
             MpsInner::Qubit(
                 py.detach(|| Mps::from_circuit(circ, opts))
                     .map_err(to_py_err)?,
@@ -529,7 +518,7 @@ impl PyMps {
     fn max_bond(&self) -> usize {
         match &self.inner {
             MpsInner::Qubit(m) => m.options().max_bond,
-            MpsInner::Qudit(q) => q.max_bond(),
+            MpsInner::Qudit(q) => q.max_bond_cap(),
         }
     }
 
@@ -715,17 +704,7 @@ impl PyMps {
         circuit: PyRef<'_, PyCircuit>,
     ) -> PyResult<Option<Vec<usize>>> {
         let circ = &circuit.inner;
-        let needs_qudit = matches!(self.inner, MpsInner::Qudit(_))
-            || !circ.is_qubit()
-            || circ.ops().iter().any(|op| {
-                matches!(
-                    op,
-                    Operation::Evolve { .. }
-                        | Operation::QuditUnitary1 { .. }
-                        | Operation::QuditUnitary2 { .. }
-                        | Operation::QuditRotation { .. }
-                )
-            });
+        let needs_qudit = matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only();
         if needs_qudit {
             let q = self.inner.promote_to_qudit()?;
             if circ.is_unitary() {
@@ -988,6 +967,41 @@ impl PyMps {
         let q = self.inner.promote_to_qudit()?;
         py.detach(|| q.compress(max_bond, cutoff))
             .map_err(to_py_err)
+    }
+
+    /// Bring the MPS into right-canonical form (orthogonality center at site 0).
+    fn canonicalize_right(&mut self, py: Python<'_>) -> PyResult<()> {
+        let q = self.inner.promote_to_qudit()?;
+        py.detach(|| q.canonicalize_right());
+        Ok(())
+    }
+
+    /// Inner product `⟨self|other⟩`.
+    fn inner(&self, other: PyRef<'_, PyMps>) -> PyResult<C64> {
+        let a = self.inner.as_qudit_clone()?;
+        let b = other.inner.as_qudit_clone()?;
+        a.inner(&b).map_err(to_py_err)
+    }
+
+    /// Form the direct-sum superposition `c1 * self + c2 * other` (optionally normalised).
+    #[pyo3(signature = (other, c1=C64::new(1.0, 0.0), c2=C64::new(1.0, 0.0), normalize=true))]
+    fn add_superposition(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyMps>,
+        c1: C64,
+        c2: C64,
+        normalize: bool,
+    ) -> PyResult<Self> {
+        let a = self.inner.as_qudit_clone()?;
+        let b = other.inner.as_qudit_clone()?;
+        let out = py
+            .detach(|| a.add_superposition(&b, c1, c2, normalize))
+            .map_err(to_py_err)?;
+        Ok(PyMps {
+            inner: MpsInner::Qudit(out),
+            rng: self.rng.clone(),
+        })
     }
 
     fn expectations(&self, py: Python<'_>, observables: Vec<Observable>) -> PyResult<Vec<f64>> {

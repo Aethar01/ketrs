@@ -1,4 +1,4 @@
-"""Tests for mixed-dimension QuditMps and QuditMpo Python bindings."""
+"""Tests for unified mixed-dimension Statevector, MPS, Operator, and QuditMpo Python bindings."""
 
 from __future__ import annotations
 
@@ -133,14 +133,14 @@ def test_mps_utilities_observables_sampling_and_zip_up():
     mpo = build_mixed_mpo(dims)
     h_mat = mpo.to_matrix()
 
-    psi = ketrs.QuditMps.random(dims, bond=8, seed=11, real=True)
+    psi = ketrs.MPS.random(dims, bond=8, seed=11, real=True)
     assert psi.dims == dims
     assert psi.n_sites == 4
     assert psi.is_real
     assert abs(psi.norm() - 1.0) < 1e-13
 
     # Round-trip to_tensors / from_tensors / copy.
-    psi_rt = ketrs.QuditMps.from_tensors(psi.to_tensors())
+    psi_rt = ketrs.MPS.from_tensors(psi.to_tensors())
     assert abs(psi.inner(psi_rt) - 1.0) < 1e-13
     psi_cp = copy.deepcopy(psi)
     assert abs(psi.inner(psi_cp) - 1.0) < 1e-13
@@ -148,18 +148,20 @@ def test_mps_utilities_observables_sampling_and_zip_up():
     # Zip-up apply_mpo vs exact dense H @ psi.
     hpsi = psi.apply_mpo(mpo, max_bond=64, cutoff=0.0)
     assert hpsi.is_real
-    np.testing.assert_allclose(hpsi.to_statevector(), h_mat @ psi.to_statevector(), atol=1e-11)
+    np.testing.assert_allclose(
+        hpsi.to_statevector().amplitudes(), h_mat @ psi.to_statevector().amplitudes(), atol=1e-11
+    )
 
     # Expectation value.
-    sv = psi.to_statevector()
+    sv = psi.to_statevector().amplitudes()
     exact_exp = float(np.real(sv.conj() @ (h_mat @ sv)))
     assert abs(psi.expectation(mpo) - exact_exp) < 1e-12
 
     # Local probabilities on complex entangled state (little-endian Fortran order).
-    psi_c = ketrs.QuditMps.random(dims, bond=8, seed=29, real=False)
+    psi_c = ketrs.MPS.random(dims, bond=8, seed=29, real=False)
     assert not psi_c.is_real
     probs = psi_c.local_probabilities()
-    svc = psi_c.to_statevector().reshape(dims, order="F")
+    svc = psi_c.to_statevector().amplitudes().reshape(dims, order="F")
     for site, d in enumerate(dims):
         axes = tuple(a for a in range(len(dims)) if a != site)
         exact_p = np.sum(np.abs(svc) ** 2, axis=axes)
@@ -178,8 +180,8 @@ def test_mps_utilities_observables_sampling_and_zip_up():
         assert np.all(np.abs(counts - exact) < 5.0 * sigma + 1e-3)
 
     # add_superposition + compress + canonicalize_right.
-    a = ketrs.QuditMps.product_state(dims, [0, 1, 2, 0])
-    b = ketrs.QuditMps.product_state(dims, [2, 0, 3, 1])
+    a = ketrs.MPS.product_state(dims, [0, 1, 2, 0])
+    b = ketrs.MPS.product_state(dims, [2, 0, 3, 1])
     sup = a.add_superposition(b, 0.6, 0.8j, normalize=True)
     assert not sup.is_real
     assert abs(sup.norm() - 1.0) < 1e-13
@@ -200,13 +202,13 @@ def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
     psi_ed = evecs[:, 0]
 
     # 2-site DMRG.
-    psi_2s = ketrs.QuditMps.product_state(dims, [0] * len(dims))
+    psi_2s = ketrs.MPS.product_state(dims, [0] * len(dims))
     e_2s, sweeps_2s, conv_2s = psi_2s.dmrg(
         mpo,
         max_bond=32,
         cutoff=1e-12,
-        n_sweeps=10,
-        tol=1e-12,
+        max_sweeps=10,
+        tolerance=1e-12,
         gse_sweeps=2,
         one_site=False,
         krylov_dim=12,
@@ -214,17 +216,17 @@ def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
     assert len(sweeps_2s) >= 2
     assert psi_2s.is_real == (not complex_terms)
     assert abs(e_2s - e_ed) < 1e-10
-    fid_2s = abs(np.vdot(psi_ed, psi_2s.to_statevector())) ** 2
+    fid_2s = abs(np.vdot(psi_ed, psi_2s.to_statevector().amplitudes())) ** 2
     assert fid_2s > 1.0 - 1e-10
 
     # GSE-1-site DMRG (with explicit gse_mpo).
-    psi_1s = ketrs.QuditMps.product_state(dims, [0] * len(dims))
+    psi_1s = ketrs.MPS.product_state(dims, [0] * len(dims))
     e_1s, sweeps_1s, conv_1s = psi_1s.dmrg(
         mpo,
         max_bond=32,
         cutoff=1e-12,
-        n_sweeps=12,
-        tol=1e-12,
+        max_sweeps=12,
+        tolerance=1e-12,
         gse_mpo=mpo,
         gse_sweeps=3,
         one_site=True,
@@ -233,7 +235,7 @@ def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
     assert len(sweeps_1s) >= 3
     assert psi_1s.is_real == (not complex_terms)
     assert abs(e_1s - e_ed) < 1e-10
-    fid_1s = abs(np.vdot(psi_ed, psi_1s.to_statevector())) ** 2
+    fid_1s = abs(np.vdot(psi_ed, psi_1s.to_statevector().amplitudes())) ** 2
     assert fid_1s > 1.0 - 1e-10
 
 
@@ -242,8 +244,8 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
     mpo = build_mixed_mpo(dims)
     h_mat = mpo.to_matrix()
 
-    psi0 = ketrs.QuditMps.product_state(dims, [0, 1, 0, 2])
-    sv0 = psi0.to_statevector().astype(np.complex128)
+    psi0 = ketrs.MPS.product_state(dims, [0, 1, 0, 2])
+    sv0 = psi0.to_statevector().amplitudes().astype(np.complex128)
     e0 = psi0.expectation(mpo)
 
     t_max = 0.4
@@ -251,15 +253,15 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
 
     # 2-site TDVP.
     psi_2s = psi0.copy()
-    psi_2s.tdvp(mpo, t_max, n_steps=20, max_bond=36, cutoff=0.0, gse_steps=3, one_site=False)
-    np.testing.assert_allclose(psi_2s.to_statevector(), exact_sv, atol=1e-6)
+    psi_2s.tdvp(mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=3, one_site=False)
+    np.testing.assert_allclose(psi_2s.to_statevector().amplitudes(), exact_sv, atol=1e-6)
     assert abs(psi_2s.norm() - 1.0) < 1e-12
     assert abs(psi_2s.expectation(mpo) - e0) < 1e-12
 
     # GSE-1-site TDVP.
     psi_1s = psi0.copy()
-    psi_1s.tdvp(mpo, t_max, n_steps=20, max_bond=36, cutoff=0.0, gse_steps=4, one_site=True)
-    np.testing.assert_allclose(psi_1s.to_statevector(), exact_sv, atol=1e-5)
+    psi_1s.tdvp(mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=4, one_site=True)
+    np.testing.assert_allclose(psi_1s.to_statevector().amplitudes(), exact_sv, atol=1e-5)
     assert abs(psi_1s.norm() - 1.0) < 1e-12
     assert abs(psi_1s.expectation(mpo) - e0) < 1e-12
 
@@ -290,14 +292,14 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
             psi_ramp.enrich_krylov(mpo_s, eps=1e-5, max_bond=36)
         psi_ramp.tdvp_step(mpo_s, dt, max_bond=36, cutoff=0.0, krylov_dim=14, one_site=True)
 
-    np.testing.assert_allclose(psi_ramp.to_statevector(), sv_exact, atol=1e-4)
+    np.testing.assert_allclose(psi_ramp.to_statevector().amplitudes(), sv_exact, atol=1e-4)
 
 
 def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     dims = [2, 3, 4, 2, 3]
     mpo = build_mixed_mpo(dims)
 
-    # Write ONE unified Circuit once, run on both QuditStatevector and QuditMps.
+    # Write ONE unified Circuit once, run on both Statevector and MPS.
     circ = (
         ketrs.Circuit(dims)
         .set_basis([0, 1, 2, 0, 1])
@@ -316,10 +318,10 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     assert not circ.is_qubit
     assert len(circ) == 13  # 3 non-zero basis shifts + 10 gates/evolve
 
-    sv = ketrs.QuditStatevector.from_circuit(circ)
-    mps = ketrs.QuditMps.from_circuit(circ)
+    sv = ketrs.Statevector.from_circuit(circ)
+    mps = ketrs.MPS.from_circuit(circ)
 
-    np.testing.assert_allclose(mps.to_statevector(), sv.amplitudes(), atol=1e-6)
+    np.testing.assert_allclose(mps.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-6)
     assert abs(mps.expectation(mpo) - sv.expectation(mpo)) < 1e-7
     for p_m, p_s in zip(mps.local_probabilities(), sv.local_probabilities()):
         np.testing.assert_allclose(p_m, p_s, atol=1e-7)
@@ -332,43 +334,37 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
 
     # Inverse cancels circuit back to |0, …, 0⟩.
     rt = circ.copy().extend(circ.inverse())
-    sv_rt = ketrs.QuditStatevector.from_circuit(rt)
-    sv_zero = ketrs.QuditStatevector.product_state(dims, [0] * len(dims))
+    sv_rt = ketrs.Statevector.from_circuit(rt)
+    sv_zero = ketrs.Statevector.product_state(dims, [0] * len(dims))
     np.testing.assert_allclose(sv_rt.amplitudes(), sv_zero.amplitudes(), atol=1e-10)
 
     # Zero-config ground state on high-d chain (auto picks GSE-1-site for d > 4).
     high_dims = [5, 6, 5]
     high_mpo = build_mixed_mpo(high_dims)
-    e_exact, gs_sv = ketrs.QuditStatevector.ground_state(high_mpo)
+    e_exact, gs_sv = ketrs.Statevector.ground_state(high_mpo)
     assert gs_sv.is_real
-    gs_mps = ketrs.QuditMps.product_state(high_dims, [0, 0, 0])
+    gs_mps = ketrs.MPS.product_state(high_dims, [0, 0, 0])
     e_mps, _, _ = gs_mps.dmrg(high_mpo)  # zero solver knobs!
     assert abs(e_mps - e_exact) < 1e-8
 
     # Zero-config tdvp_step ramp (no manual enrich_krylov needed!).
-    sv_ev = ketrs.QuditStatevector.product_state(high_dims, [1, 2, 0])
-    mps_ev = ketrs.QuditMps.product_state(high_dims, [1, 2, 0])
+    sv_ev = ketrs.Statevector.product_state(high_dims, [1, 2, 0])
+    mps_ev = ketrs.MPS.product_state(high_dims, [1, 2, 0])
     for _ in range(16):
         sv_ev.evolve(high_mpo, 0.0125)
         mps_ev.tdvp_step(high_mpo, 0.0125)
-    np.testing.assert_allclose(mps_ev.to_statevector(), sv_ev.amplitudes(), atol=1e-4)
+    np.testing.assert_allclose(mps_ev.to_statevector().amplitudes(), sv_ev.amplitudes(), atol=1e-4)
 
 
 def test_unified_default_qubit_circuit_and_hardware_lowering():
-    # Default Circuit(3) is d=2 qubits and runs across Statevector, MPS,
-    # QuditStatevector, and QuditMps.
+    # Default Circuit(3) is d=2 qubits and runs identically on Statevector and MPS.
     qc = ketrs.Circuit(3).h(0).ry(0.7, 1).cx(0, 2).rzz(0.4, 1, 2).ccx(0, 1, 2)
     assert qc.is_qubit
     assert qc.dims == [2, 2, 2]
 
     sv_std = ketrs.Statevector.from_circuit(qc).amplitudes()
-    sv_q = ketrs.QuditStatevector.from_circuit(qc).amplitudes()
     mps_std = ketrs.MPS.from_circuit(qc).to_statevector().amplitudes()
-    mps_q = ketrs.QuditMps.from_circuit(qc).to_statevector()
-    # All four engines share exact little-endian ordering bit-for-bit.
-    np.testing.assert_allclose(sv_q, sv_std, atol=1e-12)
     np.testing.assert_allclose(mps_std, sv_std, atol=1e-12)
-    np.testing.assert_allclose(mps_q, sv_std, atol=1e-12)
 
     # Mixed-dim Circuit(dims=[2, 3, 5]) runs natively on unified Statevector and
     # MPS, and lowers to 6 qubits (binary or Gray), optimizes to pure {CX, 1Q},
@@ -389,10 +385,8 @@ def test_unified_default_qubit_circuit_and_hardware_lowering():
     with pytest.raises(ValueError):
         mixed.to_qasm()
 
-    sv_unified = ketrs.Statevector.from_circuit(mixed).amplitudes()
+    sv_native = ketrs.Statevector.from_circuit(mixed).amplitudes()
     mps_unified = ketrs.MPS.from_circuit(mixed).to_statevector().amplitudes()
-    sv_native = ketrs.QuditStatevector.from_circuit(mixed).amplitudes()
-    np.testing.assert_allclose(sv_unified, sv_native, atol=1e-12)
     np.testing.assert_allclose(mps_unified, sv_native, atol=1e-12)
 
     for enc in ("binary", "gray"):
@@ -545,12 +539,15 @@ def test_qudit_parametric_adjoint_gradients_and_dynamic_trajectories():
 
 def test_validation_errors():
     with pytest.raises(ValueError):
-        ketrs.QuditMps.product_state([2, 3], [0, 3])
+        ketrs.MPS.product_state([2, 3], [0, 3])
     with pytest.raises(ValueError):
-        ketrs.QuditMps.product_state([], [])
+        ketrs.MPS.product_state([], [])
     with pytest.raises(ValueError):
         ketrs.QuditMpo([])
-    psi = ketrs.QuditMps.product_state([2, 3], [0, 0])
+    psi = ketrs.MPS.product_state([2, 3], [0, 0])
     mpo = ketrs.QuditMpo.from_local_terms([2, 4], one_site_ops={0: spin_z(2)})
     with pytest.raises(ValueError):
         psi.expectation(mpo)
+    # max_bond property round-trips truncation cap consistently for mixed dims.
+    psi.max_bond = 48
+    assert psi.max_bond == 48

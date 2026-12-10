@@ -665,6 +665,12 @@ impl Circuit {
         self.dims.iter().all(|&d| d == 2)
     }
 
+    /// Whether every site is a qubit (`d = 2`) and every operation (including
+    /// inside nested control-flow blocks) is a discrete qubit operation.
+    pub fn is_qubit_only(&self) -> bool {
+        self.check_qubit_only("Circuit").is_ok()
+    }
+
     /// Check that this circuit uses only qubit (`d = 2`) sites and discrete
     /// qubit operations, returning a descriptive error for qubit-only engines.
     pub(crate) fn check_qubit_only(&self, engine: &str) -> Result<(), Error> {
