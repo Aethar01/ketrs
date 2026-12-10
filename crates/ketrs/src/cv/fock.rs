@@ -124,7 +124,7 @@ impl FockState {
         }
         if !circuit.is_unitary() {
             return Err(Error::InvalidArgument(
-                "circuit has measurements; use FockState::run or FockState::sample".into(),
+                "circuit has measurements or noise channels; use run_trajectory/sample_circuit (Python) or FockState::run/sample (Rust)".into(),
             ));
         }
         let mut state = Self::from_inputs(circuit.inputs(), cutoff)?;
@@ -1705,7 +1705,7 @@ impl FockDensityMatrix {
         }
         if circuit.has_measurements() {
             return Err(Error::InvalidArgument(
-                "FockDensityMatrix::apply_circuit requires a measurement-free circuit".into(),
+                "FockDensityMatrix requires a measurement-free circuit".into(),
             ));
         }
         for op in circuit.ops() {

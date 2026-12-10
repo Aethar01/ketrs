@@ -3487,18 +3487,22 @@ impl HybridState {
 }
 
 fn sample_discrete<R: Rng + ?Sized>(probs: &[f64], rng: &mut R) -> usize {
-    let total: f64 = probs.iter().sum();
+    let total: f64 = probs.iter().copied().filter(|p| *p > 0.0).sum();
     if total <= 0.0 {
         return 0;
     }
-    let mut r = rng.random::<f64>() * total;
+    let last_nonzero = probs.iter().rposition(|&p| p > 0.0).unwrap_or(0);
+    let u = rng.random::<f64>() * total;
+    let mut cum = 0.0;
     for (i, &p) in probs.iter().enumerate() {
-        r -= p;
-        if r <= 0.0 {
-            return i;
+        if p > 0.0 {
+            cum += p;
+            if u < cum {
+                return i;
+            }
         }
     }
-    probs.len() - 1
+    last_nonzero
 }
 
 fn is_stochastic_op(op: &HybridOp) -> bool {
@@ -3754,5 +3758,14 @@ mod tests {
         close(st2.mean_x(0).unwrap(), 2.0 * 0.3 * 0.1f64.cos(), 1e-4);
         close(st2.mean_p(0).unwrap(), 2.0 * 0.3 * 0.1f64.sin(), 1e-4);
         close(st2.mean_photons(1).unwrap(), 0.2f64.sinh().powi(2), 1e-4);
+    }
+
+    #[test]
+    fn sample_discrete_skips_zero_probabilities() {
+        let mut rng = StdRng::seed_from_u64(12345);
+        for _ in 0..200 {
+            assert_eq!(sample_discrete(&[0.0, 0.0, 1.0, 0.0], &mut rng), 2);
+            assert_eq!(sample_discrete(&[0.0, 1e-12, 0.0], &mut rng), 1);
+        }
     }
 }

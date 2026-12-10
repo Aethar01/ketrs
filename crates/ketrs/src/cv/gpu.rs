@@ -365,7 +365,7 @@ impl GpuFockState {
         }
         if !circuit.is_unitary() {
             return Err(Error::InvalidArgument(
-                "GpuFockState::run expects a measurement-free circuit".into(),
+                "GpuFockState requires a measurement-free circuit".into(),
             ));
         }
         self.host_pool.clear();

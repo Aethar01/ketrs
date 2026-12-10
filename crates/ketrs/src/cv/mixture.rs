@@ -388,9 +388,13 @@ impl GaussianMixture {
                     self.squeeze(r.evaluate(results)?, phi.evaluate(results)?, *mode)
                 }
                 ModeGate::QuadraticPhase { s } => self.quadratic_phase(s.evaluate(results)?, *mode),
-                _ => Err(Error::InvalidArgument(format!(
-                    "gate {gate:?} is not Gaussian; GaussianMixture runs Gaussian circuits"
-                ))),
+                ModeGate::CubicPhase { .. } => Err(Error::InvalidArgument(
+                    "cubic_phase gate is not Gaussian; GaussianMixture runs Gaussian circuits"
+                        .into(),
+                )),
+                ModeGate::Kerr { .. } => Err(Error::InvalidArgument(
+                    "kerr gate is not Gaussian; GaussianMixture runs Gaussian circuits".into(),
+                )),
             },
             ModeOp::TwoModeGate { gate, modes } => {
                 let [a, b] = *modes;
@@ -403,9 +407,10 @@ impl GaussianMixture {
                     }
                     TwoModeGate::ControlledX { s } => self.cx(s.evaluate(results)?, a, b),
                     TwoModeGate::ControlledZ { s } => self.cz(s.evaluate(results)?, a, b),
-                    _ => Err(Error::InvalidArgument(format!(
-                        "gate {gate:?} is not Gaussian; GaussianMixture runs Gaussian circuits"
-                    ))),
+                    TwoModeGate::CrossKerr { .. } => Err(Error::InvalidArgument(
+                        "cross_kerr gate is not Gaussian; GaussianMixture runs Gaussian circuits"
+                            .into(),
+                    )),
                 }
             }
             ModeOp::Passive { modes, matrix } => self.apply_passive(modes, matrix),

@@ -144,6 +144,7 @@ impl Circuit {
         for b in self.bindings() {
             binding_of[b.op] = Some(*b);
         }
+        let dims = self.dims();
         for (i, op) in self.ops().iter().enumerate() {
             let binding = binding_of[i];
             let new_block = |frozen| {
@@ -151,9 +152,9 @@ impl Circuit {
                 block.binding = binding;
                 block
             };
-            let span = small_qubits(op);
-            // Larger operations, identity rotations acting on no qubit, and
-            // parametric operations are kept as they are.
+            let span = small_qubits(op, dims);
+            // Larger operations, ops touching d != 2 sites, identity rotations
+            // acting on no qubit, and parametric operations are kept as they are.
             let fuse = !matches!(span, QubitSpan::Other) && binding.is_none() && eligible(op);
             match span {
                 QubitSpan::Other => {
@@ -213,25 +214,23 @@ enum QubitSpan {
     Other,
 }
 
-fn small_qubits(op: &Operation) -> QubitSpan {
+fn small_qubits(op: &Operation, dims: &[usize]) -> QubitSpan {
+    let is_qubit = |q: usize| dims.get(q).copied() == Some(2);
     match *op {
-        Operation::Gate { target, .. } => QubitSpan::One(target),
+        Operation::Gate { target, .. } if is_qubit(target) => QubitSpan::One(target),
         Operation::Controlled {
             control, target, ..
-        } => QubitSpan::Two(control, target),
-        Operation::Swap(a, b) => QubitSpan::Two(a, b),
-        Operation::Unitary2 { qubits, .. } => QubitSpan::Two(qubits[0], qubits[1]),
+        } if is_qubit(control) && is_qubit(target) => QubitSpan::Two(control, target),
+        Operation::Swap(a, b) if is_qubit(a) && is_qubit(b) => QubitSpan::Two(a, b),
+        Operation::Unitary2 { qubits, .. } if is_qubit(qubits[0]) && is_qubit(qubits[1]) => {
+            QubitSpan::Two(qubits[0], qubits[1])
+        }
         Operation::PauliRotation { ref pauli, .. } => match *pauli.ops() {
-            [(q, _)] => QubitSpan::One(q),
-            [(a, _), (b, _)] => QubitSpan::Two(a, b),
+            [(q, _)] if is_qubit(q) => QubitSpan::One(q),
+            [(a, _), (b, _)] if is_qubit(a) && is_qubit(b) => QubitSpan::Two(a, b),
             _ => QubitSpan::Other,
         },
-        Operation::MultiControlled { .. }
-        | Operation::ControlledSwap { .. }
-        | Operation::QuditUnitary1 { .. }
-        | Operation::QuditUnitary2 { .. }
-        | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => QubitSpan::Other,
+        _ => QubitSpan::Other,
     }
 }
 
@@ -460,5 +459,19 @@ mod tests {
         let mut circ = Circuit::new(3);
         circ.cx(0, 1).cx(1, 2).cx(0, 1);
         assert_eq!(circ.fused().len(), 3);
+    }
+
+    #[test]
+    fn qudit_swap_not_fused_as_qubit_unitary2() {
+        let mut circ = Circuit::from_dims(vec![3, 3]).unwrap();
+        circ.swap(0, 1).swap(0, 1);
+        let fused = circ.fused();
+        assert_eq!(fused.len(), 2);
+        assert!(
+            fused
+                .ops()
+                .iter()
+                .all(|op| matches!(op, Operation::Swap(0, 1)))
+        );
     }
 }

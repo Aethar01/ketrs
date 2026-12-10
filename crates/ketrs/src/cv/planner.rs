@@ -135,13 +135,17 @@ pub struct CvPlan {
     pub backend: CvBackend,
     /// Human-readable explanation of why this backend was chosen.
     pub reason: String,
-    /// Recommended Fock cutoff (if the chosen backend uses one).
+    /// Recommended Fock cutoff (if the chosen backend uses one and the circuit
+    /// was bound, or if the caller supplied an explicit cutoff).
     pub cutoff: Option<usize>,
     /// Recommended MPS bond dimension (if `BosonicMps` was chosen).
     pub max_bond: Option<usize>,
     /// Active causal window width (reported for `WindowSampler` and local/time-bin
     /// `GbsSampler` circuits).
     pub window_width: Option<usize>,
+    /// Target accuracy tolerance used for cutoff and LCG pruning.
+    pub tolerance: f64,
+    explicit_cutoff: bool,
 }
 
 /// Polymorphic CV state produced by [`CvPlan::run`] and [`run_cv`].
@@ -162,18 +166,39 @@ pub enum CvState {
 }
 
 impl CvPlan {
+    /// Whether the caller explicitly pinned `cutoff` (as opposed to auto-estimating it).
+    pub fn has_explicit_cutoff(&self) -> bool {
+        self.explicit_cutoff
+    }
+
+    fn resolved_cutoff(&self, circuit: &ModeCircuit) -> usize {
+        if self.explicit_cutoff
+            && let Some(c) = self.cutoff
+        {
+            return c;
+        }
+        estimate_cutoff_with_tolerance(circuit, self.tolerance)
+    }
+
+    fn mixture_options(&self) -> MixtureOptions {
+        MixtureOptions {
+            prune_tol: self.tolerance,
+            ..MixtureOptions::default()
+        }
+    }
+
     /// Execute a measurement-free [`ModeCircuit`] on the planned state backend.
     ///
     /// Sampling-only plans (`BosonSampler`, `GbsSampler`, `WindowSampler`)
     /// cannot return a state object; use [`CvPlan::sample`] or re-plan with
-    /// `sampling: false`.
+    /// `sampling=False` (`sampling: false`).
     pub fn run(&self, circuit: &ModeCircuit) -> Result<CvState, Error> {
-        let cutoff = self.cutoff.unwrap_or_else(|| estimate_cutoff(circuit));
+        let cutoff = self.resolved_cutoff(circuit);
         let max_bond = self.max_bond.unwrap_or(64);
         match self.backend {
             CvBackend::Gaussian => Ok(CvState::Gaussian(GaussianState::from_circuit(circuit)?)),
             CvBackend::GaussianMixture => Ok(CvState::GaussianMixture(
-                GaussianMixture::from_circuit(circuit, MixtureOptions::default())?,
+                GaussianMixture::from_circuit(circuit, self.mixture_options())?,
             )),
             CvBackend::FixedN => Ok(CvState::FixedN(FixedNFockState::from_circuit(circuit)?)),
             CvBackend::Fock => Ok(CvState::Fock(FockState::from_circuit(circuit, cutoff)?)),
@@ -191,7 +216,7 @@ impl CvPlan {
             CvBackend::BosonSampler | CvBackend::GbsSampler | CvBackend::WindowSampler => {
                 Err(Error::InvalidArgument(format!(
                     "planned backend {:?} is a sampling-only backend; call plan.sample(circuit, shots) \
-                     or plan_circuit(circuit, sampling=false)",
+                     or re-plan without sampling",
                     self.backend.as_str()
                 )))
             }
@@ -212,15 +237,12 @@ impl CvPlan {
                 "circuit has unbound parameters; bind it first".into(),
             ));
         }
-        if shots == 0 {
-            return Ok(Vec::new());
-        }
-        let cutoff = self.cutoff.unwrap_or_else(|| estimate_cutoff(circuit));
+        let cutoff = self.resolved_cutoff(circuit);
         let max_bond = self.max_bond.unwrap_or(64);
         match self.backend {
             CvBackend::Gaussian => GaussianState::sample(circuit, shots, rng),
             CvBackend::GaussianMixture => {
-                GaussianMixture::sample(circuit, MixtureOptions::default(), shots, rng)
+                GaussianMixture::sample(circuit, self.mixture_options(), shots, rng)
             }
             CvBackend::FixedN => FixedNFockState::sample(circuit, shots, rng),
             CvBackend::Fock => FockState::sample(circuit, cutoff, shots, rng),
@@ -263,14 +285,24 @@ pub fn sample_cv<R: Rng + ?Sized>(
     plan.sample(circuit, shots, rng)
 }
 
+#[derive(Clone, Copy)]
+struct TerminalFockMeas {
+    mode: usize,
+    is_threshold: bool,
+    /// True if `mode` was already destructively measured earlier in the terminal
+    /// block (so it is now in vacuum `|0⟩` and subsequent measurements yield `0`).
+    is_repeat: bool,
+}
+
 fn split_terminal_fock_measurements(
     circuit: &ModeCircuit,
-) -> Result<(ModeCircuit, Vec<(usize, bool)>), Error> {
+) -> Result<(ModeCircuit, Vec<TerminalFockMeas>), Error> {
     let ops = circuit.ops();
     let first_meas = ops
         .iter()
         .position(|op| matches!(op, ModeOp::Measure { .. }))
         .unwrap_or(ops.len());
+    let mut seen = vec![false; circuit.n_modes()];
     let mut meas = Vec::new();
     for op in &ops[first_meas..] {
         match op {
@@ -278,12 +310,28 @@ fn split_terminal_fock_measurements(
                 measurement: Measurement::PhotonCount,
                 mode,
                 ..
-            } => meas.push((*mode, false)),
+            } => {
+                let is_repeat = seen[*mode];
+                seen[*mode] = true;
+                meas.push(TerminalFockMeas {
+                    mode: *mode,
+                    is_threshold: false,
+                    is_repeat,
+                });
+            }
             ModeOp::Measure {
                 measurement: Measurement::Threshold,
                 mode,
                 ..
-            } => meas.push((*mode, true)),
+            } => {
+                let is_repeat = seen[*mode];
+                seen[*mode] = true;
+                meas.push(TerminalFockMeas {
+                    mode: *mode,
+                    is_threshold: true,
+                    is_repeat,
+                });
+            }
             _ => {
                 return Err(Error::InvalidArgument(
                     "planned sampler requires terminal photon-number or threshold measurements"
@@ -308,18 +356,27 @@ fn sample_planned_gbs<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> Result<Vec<Vec<f64>>, Error> {
     let (prefix, meas) = split_terminal_fock_measurements(circuit)?;
+    let state = GaussianState::from_circuit(&prefix)?;
+    if shots == 0 {
+        return Ok(Vec::new());
+    }
     if meas.is_empty() {
         return Ok(vec![Vec::new(); shots]);
     }
-    let state = GaussianState::from_circuit(&prefix)?;
-    let all_threshold = meas.iter().all(|&(_, is_thresh)| is_thresh);
+    let all_threshold = meas.iter().all(|m| m.is_threshold);
     if all_threshold {
         let clicks = sample_gbs_threshold(&state, shots, rng)?;
         Ok(clicks
             .into_iter()
             .map(|row| {
                 meas.iter()
-                    .map(|&(mode, _)| if row[mode] { 1.0 } else { 0.0 })
+                    .map(|m| {
+                        if !m.is_repeat && row[m.mode] {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
                     .collect()
             })
             .collect())
@@ -329,11 +386,13 @@ fn sample_planned_gbs<R: Rng + ?Sized>(
             .into_iter()
             .map(|row| {
                 meas.iter()
-                    .map(|&(mode, is_thresh)| {
-                        if is_thresh {
-                            if row[mode] > 0 { 1.0 } else { 0.0 }
+                    .map(|m| {
+                        if m.is_repeat {
+                            0.0
+                        } else if m.is_threshold {
+                            if row[m.mode] > 0 { 1.0 } else { 0.0 }
                         } else {
-                            row[mode] as f64
+                            row[m.mode] as f64
                         }
                     })
                     .collect()
@@ -348,9 +407,6 @@ fn sample_planned_boson<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> Result<Vec<Vec<f64>>, Error> {
     let (prefix, meas) = split_terminal_fock_measurements(circuit)?;
-    if meas.is_empty() {
-        return Ok(vec![Vec::new(); shots]);
-    }
     let m = circuit.n_modes();
     let mut input = Vec::with_capacity(m);
     for st in circuit.inputs() {
@@ -371,16 +427,24 @@ fn sample_planned_boson<R: Rng + ?Sized>(
     for op in prefix.ops() {
         fuse_passive_op(&mut u, m, op)?;
     }
+    if shots == 0 {
+        return Ok(Vec::new());
+    }
+    if meas.is_empty() {
+        return Ok(vec![Vec::new(); shots]);
+    }
     let samples = boson_sample(&u, &input, shots, rng)?;
     Ok(samples
         .into_iter()
         .map(|row| {
             meas.iter()
-                .map(|&(mode, is_thresh)| {
-                    if is_thresh {
-                        if row[mode] > 0 { 1.0 } else { 0.0 }
+                .map(|m| {
+                    if m.is_repeat {
+                        0.0
+                    } else if m.is_threshold {
+                        if row[m.mode] > 0 { 1.0 } else { 0.0 }
                     } else {
-                        row[mode] as f64
+                        row[m.mode] as f64
                     }
                 })
                 .collect()
@@ -395,10 +459,13 @@ fn sample_planned_fock_dm<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> Result<Vec<Vec<f64>>, Error> {
     let (prefix, meas) = split_terminal_fock_measurements(circuit)?;
+    let dm = FockDensityMatrix::from_circuit(&prefix, cutoff)?;
+    if shots == 0 {
+        return Ok(Vec::new());
+    }
     if meas.is_empty() {
         return Ok(vec![Vec::new(); shots]);
     }
-    let dm = FockDensityMatrix::from_circuit(&prefix, cutoff)?;
     let probs = dm.probabilities();
     let total: f64 = probs.iter().sum();
     if total <= 0.0 {
@@ -406,6 +473,7 @@ fn sample_planned_fock_dm<R: Rng + ?Sized>(
             "FockDensityMatrix has zero trace".into(),
         ));
     }
+    let last_nonzero = probs.iter().rposition(|&p| p > 0.0).unwrap_or(0);
     let mut cdf = Vec::with_capacity(probs.len());
     let mut acc = 0.0;
     for &p in &probs {
@@ -423,12 +491,15 @@ fn sample_planned_fock_dm<R: Rng + ?Sized>(
     let mut out = Vec::with_capacity(shots);
     for _ in 0..shots {
         let r: f64 = rng.random();
-        let idx = cdf.partition_point(|&c| c < r).min(probs.len() - 1);
+        let idx = cdf.partition_point(|&c| c <= r).min(last_nonzero);
         let row = meas
             .iter()
-            .map(|&(mode, is_thresh)| {
-                let n = (idx / strides[mode]) % cutoff;
-                if is_thresh {
+            .map(|m| {
+                if m.is_repeat {
+                    return 0.0;
+                }
+                let n = (idx / strides[m.mode]) % cutoff;
+                if m.is_threshold {
                     if n > 0 { 1.0 } else { 0.0 }
                 } else {
                     n as f64
@@ -458,24 +529,48 @@ fn sample_planned_fock_dm<R: Rng + ?Sized>(
 ///    memory, else [`CvBackend::BosonicMps`].
 pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     let m = circuit.n_modes();
-    let cutoff = options.cutoff.unwrap_or_else(|| estimate_cutoff(circuit));
+    let explicit_cutoff = options.cutoff.is_some();
+    let has_unbound = circuit.n_parameters() > 0;
+    let cutoff = options
+        .cutoff
+        .unwrap_or_else(|| estimate_cutoff_with_tolerance(circuit, options.tolerance));
+    let plan_cutoff = |uses_cutoff: bool| -> Option<usize> {
+        if !uses_cutoff {
+            None
+        } else if explicit_cutoff || !has_unbound {
+            Some(cutoff)
+        } else {
+            None
+        }
+    };
+    let make_plan = |backend: CvBackend,
+                     reason: String,
+                     uses_cutoff: bool,
+                     max_bond: Option<usize>,
+                     window_width: Option<usize>| CvPlan {
+        backend,
+        reason,
+        cutoff: plan_cutoff(uses_cutoff),
+        max_bond,
+        window_width,
+        tolerance: options.tolerance,
+        explicit_cutoff,
+    };
 
     if let Some(backend) = options.prefer_backend {
-        return CvPlan {
+        return make_plan(
             backend,
-            reason: format!("explicitly overridden to {}", backend.as_str()),
-            cutoff: matches!(
+            format!("explicitly overridden to {}", backend.as_str()),
+            matches!(
                 backend,
                 CvBackend::Fock
                     | CvBackend::FockDensityMatrix
                     | CvBackend::BosonicMps
                     | CvBackend::WindowSampler
-            )
-            .then_some(cutoff),
-            max_bond: (backend == CvBackend::BosonicMps).then_some(options.max_bond),
-            window_width: (backend == CvBackend::WindowSampler)
-                .then(|| WindowSampler::max_window_width(circuit)),
-        };
+            ),
+            (backend == CvBackend::BosonicMps).then_some(options.max_bond),
+            (backend == CvBackend::WindowSampler).then(|| WindowSampler::max_window_width(circuit)),
+        );
     }
 
     let ops = circuit.ops();
@@ -532,33 +627,33 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
             if m > 1 {
                 let width = WindowSampler::max_window_width(circuit);
                 if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
-                    return CvPlan {
-                        backend: CvBackend::GbsSampler,
-                        reason: format!(
+                    return make_plan(
+                        CvBackend::GbsSampler,
+                        format!(
                             "local/time-bin Gaussian circuit on {m} modes with causal window width {width} (GBS PNR/threshold sampling)"
                         ),
-                        cutoff: None,
-                        max_bond: None,
-                        window_width: Some(width),
-                    };
+                        false,
+                        None,
+                        Some(width),
+                    );
                 }
             }
-            return CvPlan {
-                backend: CvBackend::GbsSampler,
-                reason: "Gaussian circuit with terminal PNR/threshold sampling".into(),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+            return make_plan(
+                CvBackend::GbsSampler,
+                "Gaussian circuit with terminal PNR/threshold sampling".into(),
+                false,
+                None,
+                None,
+            );
         }
         if !has_pnr_or_thresh {
-            return CvPlan {
-                backend: CvBackend::Gaussian,
-                reason: "all inputs, gates, and measurements are Gaussian".into(),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+            return make_plan(
+                CvBackend::Gaussian,
+                "all inputs, gates, and measurements are Gaussian".into(),
+                false,
+                None,
+                None,
+            );
         }
     }
 
@@ -576,15 +671,15 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
         if options.sampling && has_measurements && m > 1 && dim > MAX_FIXED_N_SAMPLING_DIM {
             let width = WindowSampler::max_window_width(circuit);
             if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
-                return CvPlan {
-                    backend: CvBackend::WindowSampler,
-                    reason: format!(
+                return make_plan(
+                    CvBackend::WindowSampler,
+                    format!(
                         "streaming Fock circuit on {m} modes has narrow causal window width {width} (N={total_n})"
                     ),
-                    cutoff: None,
-                    max_bond: None,
-                    window_width: Some(width),
-                };
+                    false,
+                    None,
+                    Some(width),
+                );
             }
         }
         if options.sampling
@@ -592,33 +687,33 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
             && terminal_measurements_only
             && dim > MAX_FIXED_N_SAMPLING_DIM
         {
-            return CvPlan {
-                backend: CvBackend::BosonSampler,
-                reason: format!(
+            return make_plan(
+                CvBackend::BosonSampler,
+                format!(
                     "passive Fock sampling with large subspace C({m}+{total_n}-1, {total_n}) = {dim}"
                 ),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+                false,
+                None,
+                None,
+            );
         }
         if dim <= 2_000_000 {
-            return CvPlan {
-                backend: CvBackend::FixedN,
-                reason: format!("photon-number-conserving Fock circuit (N={total_n}, dim={dim})"),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+            return make_plan(
+                CvBackend::FixedN,
+                format!("photon-number-conserving Fock circuit (N={total_n}, dim={dim})"),
+                false,
+                None,
+                None,
+            );
         }
         if options.sampling && circuit.is_passive() && terminal_measurements_only {
-            return CvPlan {
-                backend: CvBackend::BosonSampler,
-                reason: format!("passive Fock sampling (m={m}, N={total_n})"),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+            return make_plan(
+                CvBackend::BosonSampler,
+                format!("passive Fock sampling (m={m}, N={total_n})"),
+                false,
+                None,
+                None,
+            );
         }
     }
 
@@ -626,13 +721,13 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     if all_gaussian_gates && !all_gaussian_inputs && all_lcg_inputs && !has_pnr_or_thresh {
         let est_terms = estimate_lcg_terms(inputs, options.tolerance);
         if est_terms <= MAX_AUTO_MIXTURE_TERMS {
-            return CvPlan {
-                backend: CvBackend::GaussianMixture,
-                reason: format!("Gaussian circuit on non-Gaussian inputs (~{est_terms} LCG terms)"),
-                cutoff: None,
-                max_bond: None,
-                window_width: None,
-            };
+            return make_plan(
+                CvBackend::GaussianMixture,
+                format!("Gaussian circuit on non-Gaussian inputs (~{est_terms} LCG terms)"),
+                false,
+                None,
+                None,
+            );
         }
     }
 
@@ -640,15 +735,13 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     if options.sampling && all_pure_inputs && has_measurements && m > 1 {
         let width = WindowSampler::max_window_width(circuit);
         if width < m && width <= MAX_AUTO_WINDOW_WIDTH {
-            return CvPlan {
-                backend: CvBackend::WindowSampler,
-                reason: format!(
-                    "streaming circuit on {m} modes has narrow active window width {width}"
-                ),
-                cutoff: Some(cutoff),
-                max_bond: None,
-                window_width: Some(width),
-            };
+            return make_plan(
+                CvBackend::WindowSampler,
+                format!("streaming circuit on {m} modes has narrow active window width {width}"),
+                true,
+                None,
+                Some(width),
+            );
         }
     }
 
@@ -658,160 +751,281 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     //    does not support mixed inputs or noise channels).
     if !all_pure_inputs || has_channels {
         if options.sampling && all_pure_inputs {
-            return CvPlan {
-                backend: CvBackend::Fock,
-                reason: format!(
+            return make_plan(
+                CvBackend::Fock,
+                format!(
                     "noisy non-Gaussian sampling circuit uses FockState trajectories ({cutoff}^{m} amplitudes)"
                 ),
-                cutoff: Some(cutoff),
-                max_bond: None,
-                window_width: None,
-            };
+                true,
+                None,
+                None,
+            );
         }
-        return CvPlan {
-            backend: CvBackend::FockDensityMatrix,
-            reason: format!(
+        return make_plan(
+            CvBackend::FockDensityMatrix,
+            format!(
                 "non-Gaussian circuit with mixed inputs or noise channels requires FockDensityMatrix (dim={cutoff}^{m})"
             ),
-            cutoff: Some(cutoff),
-            max_bond: None,
-            window_width: None,
-        };
+            true,
+            None,
+            None,
+        );
     }
 
     // 6. Universal pure non-Gaussian: dense FockState if d^m fits, else BosonicMps.
     let fock_dim = (cutoff as u128).checked_pow(m as u32);
     if fock_dim.is_some_and(|dim| dim <= MAX_DENSE_FOCK_DIM as u128) {
-        CvPlan {
-            backend: CvBackend::Fock,
-            reason: format!(
+        make_plan(
+            CvBackend::Fock,
+            format!(
                 "universal non-Gaussian circuit fits in dense Fock state ({cutoff}^{m} amplitudes)"
             ),
-            cutoff: Some(cutoff),
-            max_bond: None,
-            window_width: None,
-        }
+            true,
+            None,
+            None,
+        )
     } else {
-        CvPlan {
-            backend: CvBackend::BosonicMps,
-            reason: format!(
+        make_plan(
+            CvBackend::BosonicMps,
+            format!(
                 "non-Gaussian circuit ({cutoff}^{m} > {MAX_DENSE_FOCK_DIM}) exceeds dense Fock budget; using BosonicMps"
             ),
-            cutoff: Some(cutoff),
-            max_bond: Some(options.max_bond),
-            window_width: None,
-        }
+            true,
+            Some(options.max_bond),
+            None,
+        )
     }
 }
 
-/// Estimate a conservative default Fock cutoff `d` from a [`ModeCircuit`]'s
-/// inputs and displacement / squeezing gates.
+/// Upper safety ceiling for automatically estimated Fock cutoffs (callers can
+/// always pass an explicit `cutoff` above this ceiling).
+const MAX_AUTO_CUTOFF: usize = 256;
+
+/// Exact Fock cutoff `d` such that the squeezed vacuum tail `P(n >= d) <= tol`,
+/// clamped to `[12, MAX_AUTO_CUTOFF]`.
+fn squeezed_tail_cutoff(r: f64, tol: f64) -> usize {
+    let r = r.abs();
+    if r == 0.0 {
+        return 12;
+    }
+    let tol = tol.clamp(1e-12, 1e-2);
+    let t2 = r.tanh().powi(2);
+    let mut p = 1.0 / r.cosh();
+    let mut cdf = p;
+    let mut k = 0usize;
+    while 1.0 - cdf > tol && 2 * k + 2 < MAX_AUTO_CUTOFF {
+        k += 1;
+        p *= t2 * (2 * k - 1) as f64 / (2 * k) as f64;
+        cdf += p;
+        if p == 0.0 {
+            break;
+        }
+    }
+    // Include one extra even Fock level beyond `2*k` as safety margin.
+    (2 * k + 3).clamp(12, MAX_AUTO_CUTOFF)
+}
+
+/// Exact Fock cutoff `d` such that the coherent-state Poisson tail
+/// `P(n >= d) <= tol` for `|α| = r`, clamped to `[12, MAX_AUTO_CUTOFF]`.
+fn coherent_tail_cutoff(r: f64, tol: f64) -> usize {
+    let lam = r * r;
+    if lam == 0.0 {
+        return 12;
+    }
+    let tol = tol.clamp(1e-12, 1e-2);
+    if lam > 100.0 {
+        return MAX_AUTO_CUTOFF;
+    }
+    let mut ln_p = -lam;
+    let ln_lam = lam.ln();
+    let mut cdf = ln_p.exp();
+    let mut n = 0usize;
+    while (n as f64 <= lam || 1.0 - cdf > tol) && n + 1 < MAX_AUTO_CUTOFF {
+        n += 1;
+        ln_p += ln_lam - (n as f64).ln();
+        cdf += ln_p.exp();
+    }
+    (n + 2).clamp(12, MAX_AUTO_CUTOFF)
+}
+
+/// Exact Fock cutoff `d` such that the thermal geometric tail
+/// `(n̄ / (1 + n̄))^d <= tol`, clamped to `[12, MAX_AUTO_CUTOFF]`.
+fn thermal_tail_cutoff(mean_photons: f64, tol: f64) -> usize {
+    if mean_photons <= 0.0 {
+        return 12;
+    }
+    let tol = tol.clamp(1e-12, 1e-2);
+    let q = mean_photons / (1.0 + mean_photons);
+    let need = (tol.ln() / q.ln()).ceil() as usize + 2;
+    need.clamp(12, MAX_AUTO_CUTOFF)
+}
+
+fn per_mode_cutoff(base_n: usize, r_disp: f64, r_sq: f64, min_d: usize, tol: f64) -> usize {
+    let d_disp = if r_disp > 0.0 {
+        coherent_tail_cutoff(r_disp, tol)
+    } else {
+        0
+    };
+    let d_sq = if r_sq > 0.0 {
+        squeezed_tail_cutoff(r_sq, tol)
+    } else {
+        0
+    };
+    // Combine base Fock excitation with gate displacement/squeezing tails on the same mode.
+    let combined = base_n
+        .saturating_add(d_disp.saturating_sub(if base_n > 0 { 2 } else { 0 }))
+        .saturating_add(d_sq.saturating_sub(if base_n > 0 && d_disp > 0 { 4 } else { 0 }));
+    combined
+        .max(base_n.saturating_add(6))
+        .max(d_disp)
+        .max(d_sq)
+        .max(min_d)
+        .clamp(12, MAX_AUTO_CUTOFF)
+}
+
+/// Estimate a default Fock cutoff `d` from a [`ModeCircuit`]'s per-mode inputs
+/// and displacement / squeezing gates at the default tolerance (`1e-6`).
 pub fn estimate_cutoff(circuit: &ModeCircuit) -> usize {
-    let mut d = estimate_input_cutoff(circuit.inputs());
-    let mut r_disp = 0.0f64;
-    let mut r_sq = 0.0f64;
+    estimate_cutoff_with_tolerance(circuit, 1e-6)
+}
+
+/// Estimate a per-mode Fock cutoff `d` targeting tail truncation error `<= tol`.
+pub fn estimate_cutoff_with_tolerance(circuit: &ModeCircuit, tol: f64) -> usize {
+    let m = circuit.n_modes();
+    if m == 0 {
+        return 12;
+    }
+    let (mut base_n, mut r_disp, mut r_sq, mut min_d) = seed_mode_stats(circuit.inputs(), tol);
     for op in circuit.ops() {
         match op {
             ModeOp::Gate {
                 gate: ModeGate::Displacement { r, .. },
-                ..
+                mode,
             } => {
                 if let Ok(v) = r.evaluate(&[]) {
-                    r_disp += v.abs();
+                    r_disp[*mode] += v.abs();
                 }
             }
             ModeOp::Gate {
                 gate: ModeGate::Squeezing { r, .. },
-                ..
+                mode,
             } => {
                 if let Ok(v) = r.evaluate(&[]) {
-                    r_sq += v.abs();
+                    r_sq[*mode] += v.abs();
                 }
             }
             ModeOp::TwoModeGate {
                 gate: TwoModeGate::TwoModeSqueezing { r, .. },
-                ..
+                modes: [a, b],
             } => {
                 if let Ok(v) = r.evaluate(&[]) {
-                    r_sq += v.abs();
+                    r_sq[*a] += v.abs();
+                    r_sq[*b] += v.abs();
+                }
+            }
+            ModeOp::Gate {
+                gate: ModeGate::CubicPhase { gamma, .. },
+                mode,
+            } => {
+                if let Ok(v) = gamma.evaluate(&[])
+                    && v.abs() > 0.0
+                {
+                    min_d[*mode] = min_d[*mode].max(16);
                 }
             }
             _ => {}
         }
     }
-    if r_disp > 0.0 {
-        let need = ((r_disp * r_disp + 5.0 * r_disp + 8.0).ceil() as usize).clamp(12, 128);
-        d = d.max(need);
+    // Passive beam splitters can redistribute excitations between modes; keep
+    // at least the largest single-mode cutoff across the register.
+    let mut d = 12usize;
+    for i in 0..m {
+        d = d.max(per_mode_cutoff(
+            base_n[i], r_disp[i], r_sq[i], min_d[i], tol,
+        ));
     }
-    if r_sq > 0.0 {
-        let nbar = r_sq.min(3.0).sinh().powi(2);
-        let need = ((6.0 * nbar + 12.0).ceil() as usize).clamp(12, 128);
-        d = d.max(need);
-    }
+    // Avoid unused mut warnings if base_n isn't mutated after seeding.
+    let _ = &mut base_n;
     d
 }
 
-/// Estimate a conservative default Fock cutoff `d` for a [`HybridCircuit`].
+/// Estimate a per-mode default Fock cutoff `d` for a [`HybridCircuit`] at
+/// tolerance `1e-6`.
 pub fn estimate_hybrid_cutoff(circuit: &HybridCircuit) -> usize {
-    let mut d = estimate_input_cutoff(circuit.mode_inputs());
-    let mut r_disp = 0.0f64;
-    let mut r_sq = 0.0f64;
+    estimate_hybrid_cutoff_with_tolerance(circuit, 1e-6)
+}
+
+/// Estimate a per-mode Fock cutoff `d` for a [`HybridCircuit`] targeting tail
+/// truncation error `<= tol`.
+pub fn estimate_hybrid_cutoff_with_tolerance(circuit: &HybridCircuit, tol: f64) -> usize {
+    let m = circuit.n_modes();
+    if m == 0 {
+        return 12;
+    }
+    let (base_n, mut r_disp, mut r_sq, mut min_d) = seed_mode_stats(circuit.mode_inputs(), tol);
     for op in circuit.ops() {
         match op {
-            HybridOp::Displacement { r, .. } | HybridOp::ConditionalDisplacement { r, .. } => {
+            HybridOp::Displacement { r, mode, .. }
+            | HybridOp::ConditionalDisplacement { r, mode, .. } => {
                 if let Ok(v) = r.evaluate(&[]) {
-                    r_disp += v.abs();
+                    r_disp[*mode] += v.abs();
                 }
             }
-            HybridOp::Squeezing { r, .. }
-            | HybridOp::TwoModeSqueezing { r, .. }
-            | HybridOp::ConditionalSqueezing { r, .. } => {
+            HybridOp::Squeezing { r, mode, .. }
+            | HybridOp::ConditionalSqueezing { r, mode, .. } => {
                 if let Ok(v) = r.evaluate(&[]) {
-                    r_sq += v.abs();
+                    r_sq[*mode] += v.abs();
                 }
             }
-            HybridOp::Snap { phases, .. } | HybridOp::ConditionalSnap { phases, .. } => {
-                d = d.max(phases.len() + 4);
+            HybridOp::TwoModeSqueezing { r, a, b, .. } => {
+                if let Ok(v) = r.evaluate(&[]) {
+                    r_sq[*a] += v.abs();
+                    r_sq[*b] += v.abs();
+                }
+            }
+            HybridOp::Snap { phases, mode } | HybridOp::ConditionalSnap { phases, mode, .. } => {
+                min_d[*mode] = min_d[*mode].max(phases.len().saturating_add(4));
             }
             _ => {}
         }
     }
-    if r_disp > 0.0 {
-        let need = ((r_disp * r_disp + 5.0 * r_disp + 8.0).ceil() as usize).clamp(12, 128);
-        d = d.max(need);
-    }
-    if r_sq > 0.0 {
-        let nbar = r_sq.min(3.0).sinh().powi(2);
-        let need = ((6.0 * nbar + 12.0).ceil() as usize).clamp(12, 128);
-        d = d.max(need);
+    let mut d = 12usize;
+    for i in 0..m {
+        d = d.max(per_mode_cutoff(
+            base_n[i], r_disp[i], r_sq[i], min_d[i], tol,
+        ));
     }
     d
 }
 
-fn estimate_input_cutoff(inputs: &[ModeState]) -> usize {
-    let mut d = 12usize;
-    for st in inputs {
-        let need = match st {
-            ModeState::Vacuum => 8,
-            ModeState::Fock(n) => (*n + 6).max(8),
+fn seed_mode_stats(inputs: &[ModeState], tol: f64) -> (Vec<usize>, Vec<f64>, Vec<f64>, Vec<usize>) {
+    let m = inputs.len();
+    let mut base_n = vec![0usize; m];
+    let mut r_disp = vec![0.0f64; m];
+    let mut r_sq = vec![0.0f64; m];
+    let mut min_d = vec![12usize; m];
+    for (i, st) in inputs.iter().enumerate() {
+        match st {
+            ModeState::Vacuum => {}
+            ModeState::Fock(n) => base_n[i] = *n,
             ModeState::Coherent { r, .. } | ModeState::Cat { r, .. } => {
-                ((r * r + 5.0 * r.abs() + 8.0).ceil() as usize).max(12)
+                r_disp[i] = r.abs();
             }
             ModeState::Squeezed { r, .. } => {
-                let nbar = r.sinh().powi(2);
-                ((6.0 * nbar + 12.0).ceil() as usize).max(12)
+                r_sq[i] = r.abs();
             }
             ModeState::Thermal { mean_photons } => {
-                ((6.0 * mean_photons + 12.0).ceil() as usize).max(12)
+                min_d[i] = thermal_tail_cutoff(*mean_photons, tol);
             }
             ModeState::Gkp { epsilon, .. } => {
-                ((5.0 / epsilon.max(0.05)).ceil() as usize).clamp(24, 128)
+                min_d[i] = ((5.0 / epsilon.max(0.05)).ceil() as usize).clamp(24, MAX_AUTO_CUTOFF);
             }
-            ModeState::FockVector(v) => v.len().max(8),
-        };
-        d = d.max(need);
+            ModeState::FockVector(v) => {
+                min_d[i] = v.len().clamp(12, MAX_AUTO_CUTOFF);
+            }
+        }
     }
-    d
+    (base_n, r_disp, r_sq, min_d)
 }
 
 fn estimate_lcg_terms(inputs: &[ModeState], tol: f64) -> usize {
@@ -1144,5 +1358,111 @@ mod tests {
         );
         assert_eq!(plan_gbs_tbi.backend, CvBackend::GbsSampler);
         assert_eq!(plan_gbs_tbi.window_width, Some(2));
+    }
+
+    #[test]
+    fn auto_cutoff_meets_tolerance_and_is_per_mode() {
+        let mut sq = ModeCircuit::new(1);
+        sq.squeeze(1.5, 0.0, 0);
+        let d_sq = estimate_cutoff_with_tolerance(&sq, 1e-6);
+        let st = crate::cv::FockState::from_circuit(&sq, d_sq).unwrap();
+        assert!(
+            st.truncation_error() <= 1e-6,
+            "d={d_sq}, truncation_error={}",
+            st.truncation_error()
+        );
+
+        let d_loose = estimate_cutoff_with_tolerance(&sq, 1e-3);
+        let d_tight = estimate_cutoff_with_tolerance(&sq, 1e-8);
+        assert!(d_loose < d_sq && d_sq < d_tight);
+
+        let mut many = ModeCircuit::new(20);
+        for m in 0..20 {
+            many.squeeze(0.2, 0.0, m);
+        }
+        let d_many = estimate_cutoff_with_tolerance(&many, 1e-6);
+        assert!(
+            d_many <= 24,
+            "per-mode squeeze(0.2) across 20 modes should stay compact, got d={d_many}"
+        );
+    }
+
+    #[test]
+    fn unbound_parametric_plan_reestimates_cutoff_on_bound_run() {
+        let mut c = ModeCircuit::new(1);
+        let p = c.parameter();
+        c.displace(p, 0.0, 0).kerr(0.1, 0);
+        let plan = plan_circuit(&c, &PlanOptions::default());
+        assert_eq!(plan.backend, CvBackend::Fock);
+        assert_eq!(plan.cutoff, None);
+        assert!(!plan.has_explicit_cutoff());
+
+        let bound = c.bind(&[3.0]).unwrap();
+        let res = plan.run(&bound).unwrap();
+        let CvState::Fock(st) = res else {
+            panic!("expected Fock result");
+        };
+        assert!(
+            st.truncation_error() <= 1e-6,
+            "truncation_error={}",
+            st.truncation_error()
+        );
+    }
+
+    #[test]
+    fn repeated_terminal_measurement_emits_zero_and_validates_zero_shots() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        // GBS repeated measurement on the same mode -> second column must be 0.0.
+        let mut gbs = ModeCircuit::new(2);
+        gbs.squeeze(1.0, 0.0, 0);
+        gbs.measure_photons(0);
+        gbs.measure_photons(0);
+        let plan = plan_circuit(
+            &gbs,
+            &PlanOptions {
+                sampling: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.backend, CvBackend::GbsSampler);
+        let mut rng = StdRng::seed_from_u64(42);
+        let samples = plan.sample(&gbs, 64, &mut rng).unwrap();
+        assert_eq!(samples.len(), 64);
+        assert!(samples.iter().any(|row| row[0] > 0.0));
+        assert!(samples.iter().all(|row| row[1] == 0.0));
+
+        // BosonSampler repeated measurement on mode 0 -> second column must be 0.0.
+        let mut bs = ModeCircuit::new(2);
+        bs.set_input(0, ModeState::Fock(2)).unwrap();
+        bs.measure_photons(0);
+        bs.measure_photons(0);
+        let bs_plan = plan_circuit(
+            &bs,
+            &PlanOptions {
+                sampling: true,
+                prefer_backend: Some(CvBackend::BosonSampler),
+                ..Default::default()
+            },
+        );
+        let mut rng2 = StdRng::seed_from_u64(7);
+        let bs_samples = bs_plan.sample(&bs, 16, &mut rng2).unwrap();
+        assert!(bs_samples.iter().all(|row| row[0] == 2.0 && row[1] == 0.0));
+
+        // Zero shots still validates invalid inputs/gates for forced backend.
+        let mut bad = ModeCircuit::new(1);
+        bad.kerr(0.5, 0);
+        bad.measure_photons(0);
+        let forced_gbs = plan_circuit(
+            &bad,
+            &PlanOptions {
+                sampling: true,
+                prefer_backend: Some(CvBackend::GbsSampler),
+                ..Default::default()
+            },
+        );
+        let mut rng3 = StdRng::seed_from_u64(1);
+        assert!(forced_gbs.sample(&bad, 0, &mut rng3).is_err());
     }
 }

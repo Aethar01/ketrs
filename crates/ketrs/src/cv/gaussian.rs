@@ -338,9 +338,12 @@ impl GaussianState {
                     self.squeeze(r.evaluate(results)?, phi.evaluate(results)?, *mode)
                 }
                 ModeGate::QuadraticPhase { s } => self.quadratic_phase(s.evaluate(results)?, *mode),
-                ModeGate::CubicPhase { .. } | ModeGate::Kerr { .. } => Err(Error::InvalidArgument(
-                    format!("gate {gate:?} is not Gaussian"),
+                ModeGate::CubicPhase { .. } => Err(Error::InvalidArgument(
+                    "cubic_phase gate is not Gaussian".into(),
                 )),
+                ModeGate::Kerr { .. } => {
+                    Err(Error::InvalidArgument("kerr gate is not Gaussian".into()))
+                }
             },
             ModeOp::TwoModeGate { gate, modes } => {
                 let [a, b] = *modes;
