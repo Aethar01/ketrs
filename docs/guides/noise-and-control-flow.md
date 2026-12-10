@@ -26,7 +26,7 @@ import ketrs
 bell = ketrs.Circuit(2).h(0).cx(0, 1)
 
 rho = ketrs.DensityMatrix(2, seed=0)
-rho.run_noisy(bell, noise)
+rho.run(bell, noise=noise)
 
 # Apply an extra channel directly to a specific qubit
 rho.apply_channel(ketrs.Channel.amplitude_damping(0.05), [1])

@@ -249,7 +249,7 @@ bell = ketrs.Circuit(2).h(0).cx(0, 1)
 
 # Exact density matrix
 rho = ketrs.DensityMatrix(2)
-rho.run_noisy(bell, noise)
+rho.run(bell, noise=noise)
 ideal = ketrs.Statevector.from_circuit(bell)
 print(f"Fidelity: {rho.fidelity(ideal):.4f}, Purity: {rho.purity():.4f}")
 

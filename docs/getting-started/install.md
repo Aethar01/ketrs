@@ -16,13 +16,13 @@ pip install "ketrs[qiskit]"
 
 ### Prebuilt Wheels & GPU Support
 
-| Platform | Architecture | CPU Engines | Vulkan GPU (`GpuStatevector`, `mps.gpu`) |
+| Platform | Architecture | CPU Engines | Vulkan GPU (`GpuStatevector`, `mps.gpu`\*, `GpuFockState`\*) |
 |---|---|---|---|
 | **Linux** (glibc 2.28+) | x86-64, arm64 | Included | Included (needs Vulkan driver at runtime) |
 | **Windows** | x86-64 | Included | Included (needs Vulkan driver at runtime) |
-| **macOS** | Apple Silicon | Included | Included (bundles MoltenVK; `GpuStatevector` in `complex64`) |
+| **macOS** | Apple Silicon | Included | `GpuStatevector` in `complex64` via bundled MoltenVK\* |
 
-On platforms without a matching wheel, `pip` builds from source (requires Rust 1.88+).
+\* Apple Silicon GPUs lack native FP64 (`shaderFloat64`), so FP64-only GPU engines (`mps.gpu` and `GpuFockState`) are unavailable on macOS; use the CPU engines there. On platforms without a matching wheel, `pip` builds from source (requires Rust 1.88+).
 
 !!! tip "Checking GPU availability"
     ```python

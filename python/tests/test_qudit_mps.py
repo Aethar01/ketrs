@@ -630,3 +630,61 @@ def test_unified_discrete_api_and_lowest_eigenstates():
     assert es_sp[0].energy == pytest.approx(-2.0, abs=1e-9)
     assert es_sp[1].energy == pytest.approx(0.5, abs=1e-9)
 
+
+def test_review_regressions_statevector_mps_density_and_fusion():
+    # 1. Consecutive Swap on d=3 qudits must not fuse as 4x4 qubit Unitary2
+    c_swap = ketrs.Circuit([3, 3]).shift(0, 2).swap(0, 1).swap(0, 1)
+    sv_swap = ketrs.Statevector.from_circuit(c_swap)
+    assert sv_swap.probabilities()[2] == pytest.approx(1.0, abs=1e-12)
+
+    # 2. Statevector.copy(seed=...) works and reseeds independently
+    sv = ketrs.Statevector.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
+    sv_a = sv.copy(seed=123)
+    sv_b = sv.copy(seed=123)
+    np.testing.assert_array_equal(sv_a.sample(32), sv_b.sample(32))
+
+    # 3. Statevector.ground_state accepts PauliSum, string labels, SparseOperator, Operator, MPO
+    e_str, gs_str = ketrs.Statevector.ground_state("ZZ")
+    assert e_str == pytest.approx(-1.0, abs=1e-10)
+    assert gs_str.expectation("ZZ") == pytest.approx(-1.0, abs=1e-10)
+
+    e_ps, gs_ps = ketrs.Statevector.ground_state(ketrs.PauliSum([("ZZ", 1.0), ("XI", 0.5)]))
+    es_ref = ketrs.lowest_eigenstates(ketrs.PauliSum([("ZZ", 1.0), ("XI", 0.5)]), k=1)
+    assert e_ps == pytest.approx(es_ref[0].energy, abs=1e-10)
+    assert gs_ps.norm_sqr() == pytest.approx(1.0, abs=1e-12)
+
+    # 4. MPS.tdvp honours max_bond on qubit MPS fast path and restores options afterwards
+    mps = ketrs.MPS(4, max_bond=16)
+    H_q = ketrs.PauliSum([("XXII", 1.0), ("IXXI", 1.0), ("IIXX", 1.0), ("ZZII", 0.5)])
+    mps.tdvp(H_q, 0.5, steps=4, max_bond=2)
+    assert max(mps.bond_dims) <= 2
+    assert mps.max_bond == 16
+
+    # 5. MPS.expectations supports MPO and mixed Operator on qubit MPS
+    mpo_q = ketrs.MPO.from_local_terms([2, 2], one_site_ops={0: spin_z(2), 1: spin_z(2)})
+    bell_mps = ketrs.MPS.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
+    vals = bell_mps.expectations(["ZZ", mpo_q])
+    assert vals[0] == pytest.approx(1.0, abs=1e-12)
+    assert vals[1] == pytest.approx(0.0, abs=1e-12)
+
+    # 6. DensityMatrix([2, 3]) raises a clear ValueError; sample(seed=...) works everywhere
+    with pytest.raises(ValueError, match="qubits"):
+        ketrs.DensityMatrix([2, 3])
+
+    dm = ketrs.DensityMatrix.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
+    np.testing.assert_array_equal(dm.sample(32, seed=9), dm.sample(32, seed=9))
+
+    pmps = ketrs.PeriodicMPS.from_circuit(ketrs.Circuit(4).h(0).cx(0, 1))
+    np.testing.assert_array_equal(pmps.sample(32, seed=9), pmps.sample(32, seed=9))
+
+    basis = ketrs.SectorBasis(2, [([0, 1], 1)])
+    sec = ketrs.SectorStatevector.from_circuit(ketrs.Circuit(2).rzz(0.3, 0, 1), basis, 0b01)
+    np.testing.assert_array_equal(sec.sample(32, seed=9), sec.sample(32, seed=9))
+
+    # 7. Mixed-dimension Statevector rejects unsupported non-complex128 dtypes
+    with pytest.raises(ValueError, match="complex128"):
+        ketrs.Statevector([2, 3], dtype="float32")
+    with pytest.raises(ValueError, match="complex128"):
+        ketrs.Statevector.from_circuit(ketrs.Circuit([2, 3]), dtype="float64")
+
+

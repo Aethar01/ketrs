@@ -731,3 +731,47 @@ def test_hybrid_parameters_feedforward_noise_and_bridges():
     assert bm_back.amplitude([1, 0, 0]) == pytest.approx(bm.amplitude([1, 0, 0]), abs=1e-12)
 
 
+def test_cv_auto_cutoff_tolerance_warnings_and_planner_edge_cases():
+    import warnings
+
+    # FockState does not expose BosonicMps-only bridge methods
+    assert not hasattr(ketrs.FockState, "to_mps")
+    assert not hasattr(ketrs.FockState, "from_mps")
+
+    # Squeezed state auto-cutoff hits 1e-6 accuracy without warning
+    for r in (1.0, 1.5):
+        c = ketrs.ModeCircuit(1).squeeze(r, 0.0, 0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            st = ketrs.FockState.from_circuit(c)
+        assert st.truncation_error() <= 1e-6
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    # Extreme squeezing capped at MAX_AUTO_CUTOFF emits RuntimeWarning when auto-estimated
+    extreme = ketrs.ModeCircuit(1).squeeze(3.0, 0.0, 0)
+    with pytest.warns(RuntimeWarning, match="auto-estimated cutoff"):
+        ketrs.FockState.from_circuit(extreme)
+
+    # Unbound parametric CvPlan defers cutoff until run(bound) and honours tolerance
+    pc = ketrs.ModeCircuit(1)
+    p = pc.parameter()
+    pc.displace(p, 0.0, 0).kerr(0.1, 0)
+    plan = ketrs.plan_circuit(pc, tolerance=1e-6)
+    assert plan.backend == "fock"
+    assert plan.cutoff is None
+    assert plan.tolerance == pytest.approx(1e-6)
+    st_bound = plan.run(pc.bind([3.0]))
+    assert isinstance(st_bound, ketrs.FockState)
+    assert st_bound.truncation_error() <= 1e-6
+
+    # Repeated terminal measurement on the same mode emits 0.0 on the second column
+    rep = ketrs.ModeCircuit(2).squeeze(1.0, 0.0, 0)
+    rep.measure_photons(0)
+    rep.measure_photons(0)
+    samples = ketrs.sample_cv(rep, 64, seed=42)
+    assert samples.shape == (64, 2)
+    assert np.any(samples[:, 0] > 0.0)
+    assert np.all(samples[:, 1] == 0.0)
+
+
+

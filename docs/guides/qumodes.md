@@ -62,7 +62,7 @@ final_state, results = ketrs.GaussianState.run_trajectory(c, seed=42)
 
 ## Automatic Backend Planner & Zero-Config Execution
 
-Use `run_cv` / `sample_cv` to plan and run any `ModeCircuit` automatically (always overridable with `prefer_backend`), or inspect and execute a `CvPlan` directly with `plan_circuit`:
+Use `run_cv` for measurement-free `ModeCircuit`s and `sample_cv` for measured circuits to plan and run automatically (always overridable with `prefer_backend`), or inspect and execute a `CvPlan` directly with `plan_circuit`:
 
 ```python
 # Zero-config execution: picks the fastest exact or controlled-accuracy engine
@@ -77,7 +77,7 @@ custom = ketrs.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
 mps_state = custom.run(bound)
 ```
 
-Cutoff-based engines (`FockState`, `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, `HybridState`) auto-estimate a conservative Fock `cutoff` when omitted, and all engines accept `(circuit, shots, ...)` in `sample_circuit` and mutate in place via `state.run(circuit)`.
+Cutoff-based engines (`FockState`, `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, `HybridState`) auto-estimate a per-mode Fock `cutoff` targeting `tolerance` (default `1e-6`) when omitted, emitting a `RuntimeWarning` if truncation still exceeds the target. Every CV and hybrid engine mutates in place via `state.run(circuit)`; engines that support measurements also expose `run_trajectory(circuit, ...)` for a fresh single-shot `(state, results)` run and static `sample_circuit(circuit, shots, ...)` returning a `(shots, n_results)` array (`FockDensityMatrix` and `GpuFockState` are measurement-free).
 
 | Circuit Class | Backend | Approximation | Highlights |
 |---|---|---|---|

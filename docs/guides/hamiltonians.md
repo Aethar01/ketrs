@@ -50,15 +50,15 @@ import ketrs
 
 sz2 = np.diag([0.5, -0.5])
 sz3 = np.diag([1.0, 0.0, -1.0])
-H = ketrs.Operator.from_terms([2, 3], one_site_ops={0: sz2, 1: sz3})
+H_mixed = ketrs.Operator.from_terms([2, 3], one_site_ops={0: sz2, 1: sz3})
 
 # Runs natively on Statevector, MPS (DMRG/TDVP), and lowest_eigenstates
-es = ketrs.lowest_eigenstates(H, k=2)
+es = ketrs.lowest_eigenstates(H_mixed, k=2)
 print("Ground energy:", es[0].energy)
 
 # Compile lazily to a compressed sparse MPO or a qubit PauliSum (Binary or Gray)
-mpo = H.to_mpo()
-pauli = H.to_pauli_sum(encoding="gray")
+mpo = H_mixed.to_mpo()
+pauli = H_mixed.to_pauli_sum(encoding="gray")
 ```
 
 ---

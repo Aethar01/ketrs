@@ -30,6 +30,14 @@ jobs:
         env:
           KETRS_NO_SIMD: "1"
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+
   python:
     runs-on: ubuntu-latest
     steps:
