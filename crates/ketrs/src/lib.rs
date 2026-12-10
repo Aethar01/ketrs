@@ -3,6 +3,29 @@
 //! Qubit ordering follows Qiskit: qubit 0 is the least significant bit of a
 //! basis-state index, so on three qubits `|q2 q1 q0⟩ = |001⟩` is index 1.
 //!
+//! ## Architecture
+//!
+//! Write a circuit once and choose the simulation engine that fits your regime:
+//!
+//! - **Discrete circuits ([`Circuit`]):** default qubits (`d = 2`) or mixed
+//!   local dimensions (`dims = [d_0, d_1, …]`).
+//!   - Qubit SIMD/GPU engines: [`Statevector`], [`RealStatevector`],
+//!     [`Statevector32`], [`RealStatevector32`], `GpuStatevector` (`gpu`
+//!     feature), [`SectorStatevector`], [`DensityMatrix`], [`Mps`], and
+//!     [`PeriodicMps`].
+//!   - Native mixed-dimension engines: [`QuditStatevector`] and [`QuditMps`]
+//!     with physics-agnostic [`Operator`] and sparse [`QuditMpo`]; lower any
+//!     mixed-dimension circuit to pure qubits with [`Circuit::to_qubit_circuit`].
+//! - **Continuous-variable circuits ([`cv::ModeCircuit`], ħ = 2):** run
+//!   automatically through [`cv::run_cv`] / [`cv::sample_cv`] (backed by
+//!   [`cv::plan_circuit`]), or pick an engine directly ([`cv::GaussianState`],
+//!   [`cv::GaussianMixture`], [`cv::FixedNFockState`], [`cv::FockState`],
+//!   [`cv::FockDensityMatrix`], [`cv::BosonicMps`], [`cv::WindowSampler`],
+//!   `cv::GpuFockState`).
+//! - **Qubit–qumode hybrids ([`cv::HybridCircuit`], [`cv::HybridState`]):**
+//!   mixed-radix `2^{n_q} · d^{n_m}` statevectors with parameters, feed-forward,
+//!   CPTP noise channels, and zero-copy conversion to [`QuditStatevector`].
+//!
 //! ```
 //! use ketrs::{Circuit, Statevector};
 //!

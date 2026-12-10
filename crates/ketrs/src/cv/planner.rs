@@ -757,16 +757,20 @@ pub fn estimate_hybrid_cutoff(circuit: &HybridCircuit) -> usize {
     let mut r_disp = 0.0f64;
     let mut r_sq = 0.0f64;
     for op in circuit.ops() {
-        match *op {
+        match op {
             HybridOp::Displacement { r, .. } | HybridOp::ConditionalDisplacement { r, .. } => {
-                r_disp += r.abs();
+                if let Ok(v) = r.evaluate(&[]) {
+                    r_disp += v.abs();
+                }
             }
             HybridOp::Squeezing { r, .. }
             | HybridOp::TwoModeSqueezing { r, .. }
             | HybridOp::ConditionalSqueezing { r, .. } => {
-                r_sq += r.abs();
+                if let Ok(v) = r.evaluate(&[]) {
+                    r_sq += v.abs();
+                }
             }
-            HybridOp::Snap { ref phases, .. } | HybridOp::ConditionalSnap { ref phases, .. } => {
+            HybridOp::Snap { phases, .. } | HybridOp::ConditionalSnap { phases, .. } => {
                 d = d.max(phases.len() + 4);
             }
             _ => {}

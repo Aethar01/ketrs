@@ -62,9 +62,22 @@ impl MpsInner {
 /// engine with automatic real `f64` fast-path and auto 2-site vs GSE-1-site
 /// DMRG/TDVP.
 #[pyclass(name = "MPS", module = "ketrs")]
-struct PyMps {
+pub(crate) struct PyMps {
     inner: MpsInner,
     rng: StdRng,
+}
+
+impl PyMps {
+    pub(crate) fn wrap_qudit(inner: QuditMps, rng: StdRng) -> Self {
+        PyMps {
+            inner: MpsInner::Qudit(inner),
+            rng,
+        }
+    }
+
+    pub(crate) fn as_qudit_clone(&self) -> PyResult<QuditMps> {
+        self.inner.as_qudit_clone()
+    }
 }
 
 /// A conserved additive charge for `MPS.with_charges`: U(1), or Z_n

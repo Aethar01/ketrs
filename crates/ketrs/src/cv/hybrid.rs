@@ -15,19 +15,25 @@
 //! squeezing, SNAP, conditional SNAP, and conditional beam splitter — run
 //! analytically without matrix exponentiation.
 
+use super::arg::{Arg, Measured};
 use super::fixed_n::{build_two_mode_blocks, givens_decompose};
 use super::fock_ops::{
     beam_splitter_blocks, cached_quad_eigen, cubic_phase_matrix, displacement_matrix,
     hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_matrix, squeezing_parity_blocks,
     two_mode_squeezing_blocks,
 };
+use super::noise::{CvChannel, amp_kraus_diags, loss_kraus_diags};
 use super::state::ModeState;
+use crate::density::Channel;
 use crate::error::Error;
+use crate::mps::QuditStatevector;
+use crate::parameter::Parameter;
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rand_distr::{Distribution, StandardNormal};
 use rayon::prelude::*;
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -46,6 +52,34 @@ pub enum HybridOp {
         qubit: usize,
         /// `2 × 2` row-major unitary matrix.
         u: [[C64; 2]; 2],
+    },
+    /// Parametric / feed-forward qubit phase gate `P(λ)` on `qubit`.
+    QubitP {
+        /// Phase angle `λ`.
+        lam: Arg,
+        /// Qubit index.
+        qubit: usize,
+    },
+    /// Parametric / feed-forward qubit `Rx(θ)` on `qubit`.
+    QubitRx {
+        /// Rotation angle `θ`.
+        theta: Arg,
+        /// Qubit index.
+        qubit: usize,
+    },
+    /// Parametric / feed-forward qubit `Ry(θ)` on `qubit`.
+    QubitRy {
+        /// Rotation angle `θ`.
+        theta: Arg,
+        /// Qubit index.
+        qubit: usize,
+    },
+    /// Parametric / feed-forward qubit `Rz(θ)` on `qubit`.
+    QubitRz {
+        /// Rotation angle `θ`.
+        theta: Arg,
+        /// Qubit index.
+        qubit: usize,
     },
     /// Qubit CNOT (`CX`) with `control` and `target`.
     QubitCx {
@@ -71,46 +105,46 @@ pub enum HybridOp {
     /// Qumode phase rotation `R(φ) = exp(i φ n̂)`.
     Rotation {
         /// Angle `φ`.
-        phi: f64,
+        phi: Arg,
         /// Mode index.
         mode: usize,
     },
     /// Qumode displacement `D(r e^{iφ})`.
     Displacement {
         /// Magnitude `r`.
-        r: f64,
+        r: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Mode index.
         mode: usize,
     },
     /// Qumode squeezing `S(r e^{iφ})`.
     Squeezing {
         /// Magnitude `r`.
-        r: f64,
+        r: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Mode index.
         mode: usize,
     },
     /// Qumode quadratic phase `P(s)`.
     QuadraticPhase {
         /// Shear `s`.
-        s: f64,
+        s: Arg,
         /// Mode index.
         mode: usize,
     },
     /// Qumode cubic phase `V(γ)`.
     CubicPhase {
         /// Coupling `γ`.
-        gamma: f64,
+        gamma: Arg,
         /// Mode index.
         mode: usize,
     },
     /// Qumode Kerr `K(κ) = exp(i κ n̂²)`.
     Kerr {
         /// Kerr strength `κ`.
-        kappa: f64,
+        kappa: Arg,
         /// Mode index.
         mode: usize,
     },
@@ -124,9 +158,9 @@ pub enum HybridOp {
     /// Two-mode beam splitter `BS(θ, φ)` on `(a, b)`.
     BeamSplitter {
         /// Angle `θ`.
-        theta: f64,
+        theta: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// First mode.
         a: usize,
         /// Second mode.
@@ -135,9 +169,9 @@ pub enum HybridOp {
     /// Two-mode squeezing `S₂(r e^{iφ})` on `(a, b)`.
     TwoModeSqueezing {
         /// Magnitude `r`.
-        r: f64,
+        r: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// First mode.
         a: usize,
         /// Second mode.
@@ -146,7 +180,7 @@ pub enum HybridOp {
     /// Two-mode `CX(s)` on `(a, b)`.
     ModeCx {
         /// Gain `s`.
-        s: f64,
+        s: Arg,
         /// Control mode.
         a: usize,
         /// Target mode.
@@ -155,7 +189,7 @@ pub enum HybridOp {
     /// Two-mode `CZ(s)` on `(a, b)`.
     ModeCz {
         /// Gain `s`.
-        s: f64,
+        s: Arg,
         /// First mode.
         a: usize,
         /// Second mode.
@@ -164,7 +198,7 @@ pub enum HybridOp {
     /// Two-mode cross-Kerr `CK(κ) = exp(i κ n̂_a n̂_b)` on `(a, b)`.
     CrossKerr {
         /// Coupling `κ`.
-        kappa: f64,
+        kappa: Arg,
         /// First mode.
         a: usize,
         /// Second mode.
@@ -181,9 +215,9 @@ pub enum HybridOp {
     /// where `α = r e^{iφ}`.
     ConditionalDisplacement {
         /// Magnitude `r`.
-        r: f64,
+        r: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Control qubit.
         qubit: usize,
         /// Target mode.
@@ -192,7 +226,7 @@ pub enum HybridOp {
     /// Conditional rotation (dispersive shift) `exp(i θ Z_q n̂_m) = |0⟩⟨0| ⊗ R(+θ) + |1⟩⟨1| ⊗ R(−θ)`.
     ConditionalRotation {
         /// Rotation angle `θ` (`π/2` gives conditional parity up to a local mode rotation `R(π/2)`).
-        theta: f64,
+        theta: Arg,
         /// Control qubit.
         qubit: usize,
         /// Target mode.
@@ -202,9 +236,9 @@ pub enum HybridOp {
     /// where `z = r e^{iφ}`.
     ConditionalSqueezing {
         /// Magnitude `r`.
-        r: f64,
+        r: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Control qubit.
         qubit: usize,
         /// Target mode.
@@ -222,9 +256,9 @@ pub enum HybridOp {
     /// Conditional beam splitter `|0⟩⟨0|_q ⊗ BS(+θ, φ)_{a,b} + |1⟩⟨1|_q ⊗ BS(−θ, φ)_{a,b}`.
     ConditionalBeamSplitter {
         /// Angle `θ`.
-        theta: f64,
+        theta: Arg,
         /// Phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Control qubit.
         qubit: usize,
         /// First mode.
@@ -236,9 +270,9 @@ pub enum HybridOp {
     /// with `|0⟩ = |g⟩`, `|1⟩ = |e⟩`, `σ_+ = |1⟩⟨0|`.
     JaynesCummings {
         /// Coupling angle `θ = g t`.
-        theta: f64,
+        theta: Arg,
         /// Coupling phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Qubit index.
         qubit: usize,
         /// Mode index.
@@ -247,13 +281,27 @@ pub enum HybridOp {
     /// Anti-Jaynes–Cummings interaction `exp(−i θ (e^{iφ} σ_+ a† + e^{-iφ} σ_- a))`.
     AntiJaynesCummings {
         /// Coupling angle `θ = g t`.
-        theta: f64,
+        theta: Arg,
         /// Coupling phase `φ`.
-        phi: f64,
+        phi: Arg,
         /// Qubit index.
         qubit: usize,
         /// Mode index.
         mode: usize,
+    },
+    /// Single-mode continuous-variable CPTP noise channel on `mode`.
+    ModeChannel {
+        /// The CV noise channel.
+        channel: CvChannel,
+        /// Mode index.
+        mode: usize,
+    },
+    /// Qubit CPTP Kraus channel on `qubits`.
+    QubitChannel {
+        /// The qubit Kraus channel.
+        channel: Channel,
+        /// Target qubit indices.
+        qubits: Vec<usize>,
     },
     /// Projective computational-basis (Z) measurement on `qubit`.
     MeasureQubit {
@@ -273,10 +321,147 @@ pub enum HybridOp {
     /// Destructive homodyne measurement of `x̂ cos φ + p̂ sin φ` on `mode`.
     MeasureHomodyne {
         /// Quadrature angle `φ`.
-        phi: f64,
+        phi: Arg,
         /// Mode index.
         mode: usize,
     },
+}
+
+impl HybridOp {
+    fn map_args(&self, f: impl Fn(Arg) -> Arg) -> HybridOp {
+        match self {
+            HybridOp::QubitP { lam, qubit } => HybridOp::QubitP {
+                lam: f(*lam),
+                qubit: *qubit,
+            },
+            HybridOp::QubitRx { theta, qubit } => HybridOp::QubitRx {
+                theta: f(*theta),
+                qubit: *qubit,
+            },
+            HybridOp::QubitRy { theta, qubit } => HybridOp::QubitRy {
+                theta: f(*theta),
+                qubit: *qubit,
+            },
+            HybridOp::QubitRz { theta, qubit } => HybridOp::QubitRz {
+                theta: f(*theta),
+                qubit: *qubit,
+            },
+            HybridOp::Rotation { phi, mode } => HybridOp::Rotation {
+                phi: f(*phi),
+                mode: *mode,
+            },
+            HybridOp::Displacement { r, phi, mode } => HybridOp::Displacement {
+                r: f(*r),
+                phi: f(*phi),
+                mode: *mode,
+            },
+            HybridOp::Squeezing { r, phi, mode } => HybridOp::Squeezing {
+                r: f(*r),
+                phi: f(*phi),
+                mode: *mode,
+            },
+            HybridOp::QuadraticPhase { s, mode } => HybridOp::QuadraticPhase {
+                s: f(*s),
+                mode: *mode,
+            },
+            HybridOp::CubicPhase { gamma, mode } => HybridOp::CubicPhase {
+                gamma: f(*gamma),
+                mode: *mode,
+            },
+            HybridOp::Kerr { kappa, mode } => HybridOp::Kerr {
+                kappa: f(*kappa),
+                mode: *mode,
+            },
+            HybridOp::BeamSplitter { theta, phi, a, b } => HybridOp::BeamSplitter {
+                theta: f(*theta),
+                phi: f(*phi),
+                a: *a,
+                b: *b,
+            },
+            HybridOp::TwoModeSqueezing { r, phi, a, b } => HybridOp::TwoModeSqueezing {
+                r: f(*r),
+                phi: f(*phi),
+                a: *a,
+                b: *b,
+            },
+            HybridOp::ModeCx { s, a, b } => HybridOp::ModeCx {
+                s: f(*s),
+                a: *a,
+                b: *b,
+            },
+            HybridOp::ModeCz { s, a, b } => HybridOp::ModeCz {
+                s: f(*s),
+                a: *a,
+                b: *b,
+            },
+            HybridOp::CrossKerr { kappa, a, b } => HybridOp::CrossKerr {
+                kappa: f(*kappa),
+                a: *a,
+                b: *b,
+            },
+            HybridOp::ConditionalDisplacement { r, phi, qubit, mode } => {
+                HybridOp::ConditionalDisplacement {
+                    r: f(*r),
+                    phi: f(*phi),
+                    qubit: *qubit,
+                    mode: *mode,
+                }
+            }
+            HybridOp::ConditionalRotation { theta, qubit, mode } => HybridOp::ConditionalRotation {
+                theta: f(*theta),
+                qubit: *qubit,
+                mode: *mode,
+            },
+            HybridOp::ConditionalSqueezing { r, phi, qubit, mode } => {
+                HybridOp::ConditionalSqueezing {
+                    r: f(*r),
+                    phi: f(*phi),
+                    qubit: *qubit,
+                    mode: *mode,
+                }
+            }
+            HybridOp::ConditionalBeamSplitter {
+                theta,
+                phi,
+                qubit,
+                a,
+                b,
+            } => HybridOp::ConditionalBeamSplitter {
+                theta: f(*theta),
+                phi: f(*phi),
+                qubit: *qubit,
+                a: *a,
+                b: *b,
+            },
+            HybridOp::JaynesCummings {
+                theta,
+                phi,
+                qubit,
+                mode,
+            } => HybridOp::JaynesCummings {
+                theta: f(*theta),
+                phi: f(*phi),
+                qubit: *qubit,
+                mode: *mode,
+            },
+            HybridOp::AntiJaynesCummings {
+                theta,
+                phi,
+                qubit,
+                mode,
+            } => HybridOp::AntiJaynesCummings {
+                theta: f(*theta),
+                phi: f(*phi),
+                qubit: *qubit,
+                mode: *mode,
+            },
+            HybridOp::MeasureHomodyne { phi, mode } => HybridOp::MeasureHomodyne {
+                phi: f(*phi),
+                mode: *mode,
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 /// A hybrid circuit acting on `n_qubits` qubits and `n_modes` qumodes.
@@ -286,6 +471,7 @@ pub struct HybridCircuit {
     n_modes: usize,
     mode_inputs: Vec<ModeState>,
     ops: Vec<HybridOp>,
+    n_parameters: usize,
     n_results: usize,
 }
 
@@ -298,6 +484,7 @@ impl HybridCircuit {
             n_modes,
             mode_inputs: vec![ModeState::Vacuum; n_modes],
             ops: Vec::new(),
+            n_parameters: 0,
             n_results: 0,
         }
     }
@@ -312,9 +499,57 @@ impl HybridCircuit {
         self.n_modes
     }
 
+    /// Number of free circuit parameters.
+    pub fn n_parameters(&self) -> usize {
+        self.n_parameters
+    }
+
     /// Number of measurement results produced per shot.
     pub fn n_results(&self) -> usize {
         self.n_results
+    }
+
+    /// Allocate a new free [`Parameter`] on this circuit.
+    pub fn parameter(&mut self) -> Parameter {
+        let p = Parameter(self.n_parameters);
+        self.n_parameters += 1;
+        p
+    }
+
+    /// Allocate `n` free [`Parameter`]s on this circuit.
+    pub fn parameters(&mut self, n: usize) -> Vec<Parameter> {
+        (0..n).map(|_| self.parameter()).collect()
+    }
+
+    /// Bind all `n_parameters()` parameters to `values`, returning a new
+    /// parameter-free `HybridCircuit`.
+    pub fn bind(&self, values: &[f64]) -> Result<HybridCircuit, Error> {
+        if values.len() != self.n_parameters {
+            return Err(Error::InvalidArgument(format!(
+                "expected {} parameter values, got {}",
+                self.n_parameters,
+                values.len()
+            )));
+        }
+        for (i, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(Error::InvalidArgument(format!(
+                    "parameter {i} value {v} is not finite"
+                )));
+            }
+        }
+        Ok(HybridCircuit {
+            n_qubits: self.n_qubits,
+            n_modes: self.n_modes,
+            mode_inputs: self.mode_inputs.clone(),
+            ops: self
+                .ops
+                .iter()
+                .map(|op| op.map_args(|a| a.bind(values)))
+                .collect(),
+            n_parameters: 0,
+            n_results: self.n_results,
+        })
     }
 
     /// Initial state of each qumode.
@@ -327,9 +562,61 @@ impl HybridCircuit {
         &self.ops
     }
 
-    /// Whether the circuit has no measurements.
+    /// Whether the circuit contains any noise channel operations.
+    pub fn has_channels(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, HybridOp::ModeChannel { .. } | HybridOp::QubitChannel { .. }))
+    }
+
+    /// Whether the circuit has no measurements and no noise channels.
     pub fn is_unitary(&self) -> bool {
-        self.n_results == 0
+        self.n_results == 0 && !self.has_channels()
+    }
+
+    fn check_arg(&self, arg: Arg) -> Result<Arg, Error> {
+        match arg {
+            Arg::Value(v) if !v.is_finite() => {
+                Err(Error::InvalidArgument(format!("argument {v} is not finite")))
+            }
+            Arg::Parameter {
+                parameter,
+                scale,
+                offset,
+            } => {
+                if parameter.0 >= self.n_parameters {
+                    return Err(Error::InvalidArgument(format!(
+                        "parameter index {} out of range ({} parameters)",
+                        parameter.0, self.n_parameters
+                    )));
+                }
+                if !scale.is_finite() || !offset.is_finite() {
+                    return Err(Error::InvalidArgument(
+                        "parameter scale and offset must be finite".into(),
+                    ));
+                }
+                Ok(arg)
+            }
+            Arg::Result {
+                result,
+                scale,
+                offset,
+            } => {
+                if result.0 >= self.n_results {
+                    return Err(Error::InvalidArgument(format!(
+                        "measurement result {} has not been measured yet",
+                        result.0
+                    )));
+                }
+                if !scale.is_finite() || !offset.is_finite() {
+                    return Err(Error::InvalidArgument(
+                        "feed-forward scale and offset must be finite".into(),
+                    ));
+                }
+                Ok(arg)
+            }
+            Arg::Value(_) => Ok(arg),
+        }
     }
 
     /// Set the initial pure state of qumode `mode`.
@@ -464,54 +751,34 @@ impl HybridCircuit {
     }
 
     /// Phase gate `P(λ) = diag(1, e^{iλ})` on `qubit`.
-    pub fn p(&mut self, lam: f64, qubit: usize) -> Result<&mut Self, Error> {
+    pub fn p(&mut self, lam: impl Into<Arg>, qubit: usize) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
-        let z = C64::new(0.0, 0.0);
-        self.ops.push(HybridOp::Qubit1 {
-            qubit,
-            u: [[C64::new(1.0, 0.0), z], [z, C64::from_polar(1.0, lam)]],
-        });
+        let lam = self.check_arg(lam.into())?;
+        self.ops.push(HybridOp::QubitP { lam, qubit });
         Ok(self)
     }
 
     /// `Rx(θ) = exp(−i θ X / 2)` on `qubit`.
-    pub fn rx(&mut self, theta: f64, qubit: usize) -> Result<&mut Self, Error> {
+    pub fn rx(&mut self, theta: impl Into<Arg>, qubit: usize) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
-        let (s, c) = (0.5 * theta).sin_cos();
-        let cc = C64::new(c, 0.0);
-        let is = C64::new(0.0, -s);
-        self.ops.push(HybridOp::Qubit1 {
-            qubit,
-            u: [[cc, is], [is, cc]],
-        });
+        let theta = self.check_arg(theta.into())?;
+        self.ops.push(HybridOp::QubitRx { theta, qubit });
         Ok(self)
     }
 
     /// `Ry(θ) = exp(−i θ Y / 2)` on `qubit`.
-    pub fn ry(&mut self, theta: f64, qubit: usize) -> Result<&mut Self, Error> {
+    pub fn ry(&mut self, theta: impl Into<Arg>, qubit: usize) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
-        let (s, c) = (0.5 * theta).sin_cos();
-        self.ops.push(HybridOp::Qubit1 {
-            qubit,
-            u: [
-                [C64::new(c, 0.0), C64::new(-s, 0.0)],
-                [C64::new(s, 0.0), C64::new(c, 0.0)],
-            ],
-        });
+        let theta = self.check_arg(theta.into())?;
+        self.ops.push(HybridOp::QubitRy { theta, qubit });
         Ok(self)
     }
 
     /// `Rz(θ) = exp(−i θ Z / 2)` on `qubit`.
-    pub fn rz(&mut self, theta: f64, qubit: usize) -> Result<&mut Self, Error> {
+    pub fn rz(&mut self, theta: impl Into<Arg>, qubit: usize) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
-        let z = C64::new(0.0, 0.0);
-        self.ops.push(HybridOp::Qubit1 {
-            qubit,
-            u: [
-                [C64::from_polar(1.0, -0.5 * theta), z],
-                [z, C64::from_polar(1.0, 0.5 * theta)],
-            ],
-        });
+        let theta = self.check_arg(theta.into())?;
+        self.ops.push(HybridOp::QubitRz { theta, qubit });
         Ok(self)
     }
 
@@ -546,43 +813,61 @@ impl HybridCircuit {
     // --- Qumode gates ---
 
     /// Qumode rotation `R(φ)` on `mode`.
-    pub fn rotation(&mut self, phi: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn rotation(&mut self, phi: impl Into<Arg>, mode: usize) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::Rotation { phi, mode });
         Ok(self)
     }
 
     /// Qumode displacement `D(r e^{iφ})` on `mode`.
-    pub fn displace(&mut self, r: f64, phi: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn displace(
+        &mut self,
+        r: impl Into<Arg>,
+        phi: impl Into<Arg>,
+        mode: usize,
+    ) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let r = self.check_arg(r.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::Displacement { r, phi, mode });
         Ok(self)
     }
 
     /// Qumode squeezing `S(r e^{iφ})` on `mode`.
-    pub fn squeeze(&mut self, r: f64, phi: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn squeeze(
+        &mut self,
+        r: impl Into<Arg>,
+        phi: impl Into<Arg>,
+        mode: usize,
+    ) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let r = self.check_arg(r.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::Squeezing { r, phi, mode });
         Ok(self)
     }
 
     /// Qumode quadratic phase `P(s)` on `mode`.
-    pub fn quadratic_phase(&mut self, s: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn quadratic_phase(&mut self, s: impl Into<Arg>, mode: usize) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let s = self.check_arg(s.into())?;
         self.ops.push(HybridOp::QuadraticPhase { s, mode });
         Ok(self)
     }
 
     /// Qumode cubic phase `V(γ)` on `mode`.
-    pub fn cubic_phase(&mut self, gamma: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn cubic_phase(&mut self, gamma: impl Into<Arg>, mode: usize) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let gamma = self.check_arg(gamma.into())?;
         self.ops.push(HybridOp::CubicPhase { gamma, mode });
         Ok(self)
     }
 
     /// Qumode Kerr `K(κ)` on `mode`.
-    pub fn kerr(&mut self, kappa: f64, mode: usize) -> Result<&mut Self, Error> {
+    pub fn kerr(&mut self, kappa: impl Into<Arg>, mode: usize) -> Result<&mut Self, Error> {
         self.check_m(mode)?;
+        let kappa = self.check_arg(kappa.into())?;
         self.ops.push(HybridOp::Kerr { kappa, mode });
         Ok(self)
     }
@@ -597,12 +882,14 @@ impl HybridCircuit {
     /// Beam splitter `BS(θ, φ)` on modes `(a, b)`.
     pub fn beam_splitter(
         &mut self,
-        theta: f64,
-        phi: f64,
+        theta: impl Into<Arg>,
+        phi: impl Into<Arg>,
         a: usize,
         b: usize,
     ) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
+        let theta = self.check_arg(theta.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::BeamSplitter { theta, phi, a, b });
         Ok(self)
     }
@@ -610,33 +897,53 @@ impl HybridCircuit {
     /// Two-mode squeezing `S₂(r e^{iφ})` on modes `(a, b)`.
     pub fn two_mode_squeeze(
         &mut self,
-        r: f64,
-        phi: f64,
+        r: impl Into<Arg>,
+        phi: impl Into<Arg>,
         a: usize,
         b: usize,
     ) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
+        let r = self.check_arg(r.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::TwoModeSqueezing { r, phi, a, b });
         Ok(self)
     }
 
     /// Two-mode `CX(s)` on modes `(a, b)`.
-    pub fn cx_mode(&mut self, s: f64, a: usize, b: usize) -> Result<&mut Self, Error> {
+    pub fn cx_mode(
+        &mut self,
+        s: impl Into<Arg>,
+        a: usize,
+        b: usize,
+    ) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
+        let s = self.check_arg(s.into())?;
         self.ops.push(HybridOp::ModeCx { s, a, b });
         Ok(self)
     }
 
     /// Two-mode `CZ(s)` on modes `(a, b)`.
-    pub fn cz_mode(&mut self, s: f64, a: usize, b: usize) -> Result<&mut Self, Error> {
+    pub fn cz_mode(
+        &mut self,
+        s: impl Into<Arg>,
+        a: usize,
+        b: usize,
+    ) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
+        let s = self.check_arg(s.into())?;
         self.ops.push(HybridOp::ModeCz { s, a, b });
         Ok(self)
     }
 
     /// Cross-Kerr `CK(κ)` on modes `(a, b)`.
-    pub fn cross_kerr(&mut self, kappa: f64, a: usize, b: usize) -> Result<&mut Self, Error> {
+    pub fn cross_kerr(
+        &mut self,
+        kappa: impl Into<Arg>,
+        a: usize,
+        b: usize,
+    ) -> Result<&mut Self, Error> {
         self.check_m_pair(a, b)?;
+        let kappa = self.check_arg(kappa.into())?;
         self.ops.push(HybridOp::CrossKerr { kappa, a, b });
         Ok(self)
     }
@@ -668,13 +975,15 @@ impl HybridCircuit {
     /// Conditional displacement `|0⟩⟨0|_q ⊗ D(+r e^{iφ})_m + |1⟩⟨1|_q ⊗ D(−r e^{iφ})_m`.
     pub fn conditional_displace(
         &mut self,
-        r: f64,
-        phi: f64,
+        r: impl Into<Arg>,
+        phi: impl Into<Arg>,
         qubit: usize,
         mode: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m(mode)?;
+        let r = self.check_arg(r.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::ConditionalDisplacement {
             r,
             phi,
@@ -687,12 +996,13 @@ impl HybridCircuit {
     /// Conditional rotation `exp(i θ Z_q n̂_m)`.
     pub fn conditional_rotation(
         &mut self,
-        theta: f64,
+        theta: impl Into<Arg>,
         qubit: usize,
         mode: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m(mode)?;
+        let theta = self.check_arg(theta.into())?;
         self.ops
             .push(HybridOp::ConditionalRotation { theta, qubit, mode });
         Ok(self)
@@ -701,13 +1011,15 @@ impl HybridCircuit {
     /// Conditional squeezing `|0⟩⟨0|_q ⊗ S(+r e^{iφ})_m + |1⟩⟨1|_q ⊗ S(−r e^{iφ})_m`.
     pub fn conditional_squeeze(
         &mut self,
-        r: f64,
-        phi: f64,
+        r: impl Into<Arg>,
+        phi: impl Into<Arg>,
         qubit: usize,
         mode: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m(mode)?;
+        let r = self.check_arg(r.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::ConditionalSqueezing {
             r,
             phi,
@@ -737,14 +1049,16 @@ impl HybridCircuit {
     /// Conditional beam splitter `|0⟩⟨0|_q ⊗ BS(+θ, φ)_{a,b} + |1⟩⟨1|_q ⊗ BS(−θ, φ)_{a,b}`.
     pub fn conditional_beam_splitter(
         &mut self,
-        theta: f64,
-        phi: f64,
+        theta: impl Into<Arg>,
+        phi: impl Into<Arg>,
         qubit: usize,
         a: usize,
         b: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m_pair(a, b)?;
+        let theta = self.check_arg(theta.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::ConditionalBeamSplitter {
             theta,
             phi,
@@ -758,13 +1072,15 @@ impl HybridCircuit {
     /// Jaynes–Cummings gate `exp(−i θ (e^{iφ} σ_+ a + e^{-iφ} σ_- a†))`.
     pub fn jaynes_cummings(
         &mut self,
-        theta: f64,
-        phi: f64,
+        theta: impl Into<Arg>,
+        phi: impl Into<Arg>,
         qubit: usize,
         mode: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m(mode)?;
+        let theta = self.check_arg(theta.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::JaynesCummings {
             theta,
             phi,
@@ -777,13 +1093,15 @@ impl HybridCircuit {
     /// Anti-Jaynes–Cummings gate `exp(−i θ (e^{iφ} σ_+ a† + e^{-iφ} σ_- a))`.
     pub fn anti_jaynes_cummings(
         &mut self,
-        theta: f64,
-        phi: f64,
+        theta: impl Into<Arg>,
+        phi: impl Into<Arg>,
         qubit: usize,
         mode: usize,
     ) -> Result<&mut Self, Error> {
         self.check_q(qubit)?;
         self.check_m(mode)?;
+        let theta = self.check_arg(theta.into())?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::AntiJaynesCummings {
             theta,
             phi,
@@ -793,38 +1111,90 @@ impl HybridCircuit {
         Ok(self)
     }
 
+    // --- Noise channels ---
+
+    /// Apply a single-mode continuous-variable CPTP [`CvChannel`] on `mode`.
+    pub fn apply_channel(
+        &mut self,
+        channel: CvChannel,
+        mode: usize,
+    ) -> Result<&mut Self, Error> {
+        self.check_m(mode)?;
+        channel.validate()?;
+        self.ops.push(HybridOp::ModeChannel { channel, mode });
+        Ok(self)
+    }
+
+    /// Apply a qubit CPTP Kraus [`Channel`] on `qubits`.
+    pub fn apply_qubit_channel(
+        &mut self,
+        channel: Channel,
+        qubits: Vec<usize>,
+    ) -> Result<&mut Self, Error> {
+        if qubits.len() != channel.n_qubits() {
+            return Err(Error::InvalidArgument(format!(
+                "channel acts on {} qubits, got {}",
+                channel.n_qubits(),
+                qubits.len()
+            )));
+        }
+        for (i, &q) in qubits.iter().enumerate() {
+            self.check_q(q)?;
+            if qubits[..i].contains(&q) {
+                return Err(Error::InvalidArgument(format!(
+                    "qubit {q} used more than once"
+                )));
+            }
+        }
+        self.ops.push(HybridOp::QubitChannel { channel, qubits });
+        Ok(self)
+    }
+
     // --- Measurements ---
 
-    /// Projective computational-basis measurement on `qubit`.
-    pub fn measure_qubit(&mut self, qubit: usize) -> Result<&mut Self, Error> {
+    /// Projective computational-basis measurement on `qubit`, returning its
+    /// [`Measured`] handle for feed-forward.
+    pub fn measure_qubit(&mut self, qubit: usize) -> Result<Measured, Error> {
         self.check_q(qubit)?;
         self.ops.push(HybridOp::MeasureQubit { qubit });
+        let slot = Measured(self.n_results);
         self.n_results += 1;
-        Ok(self)
+        Ok(slot)
     }
 
-    /// Destructive photon-number measurement on `mode`.
-    pub fn measure_photons(&mut self, mode: usize) -> Result<&mut Self, Error> {
+    /// Destructive photon-number measurement on `mode`, returning its
+    /// [`Measured`] handle for feed-forward.
+    pub fn measure_photons(&mut self, mode: usize) -> Result<Measured, Error> {
         self.check_m(mode)?;
         self.ops.push(HybridOp::MeasurePhotons { mode });
+        let slot = Measured(self.n_results);
         self.n_results += 1;
-        Ok(self)
+        Ok(slot)
     }
 
-    /// Destructive threshold measurement on `mode`.
-    pub fn measure_threshold(&mut self, mode: usize) -> Result<&mut Self, Error> {
+    /// Destructive threshold measurement on `mode`, returning its [`Measured`]
+    /// handle for feed-forward.
+    pub fn measure_threshold(&mut self, mode: usize) -> Result<Measured, Error> {
         self.check_m(mode)?;
         self.ops.push(HybridOp::MeasureThreshold { mode });
+        let slot = Measured(self.n_results);
         self.n_results += 1;
-        Ok(self)
+        Ok(slot)
     }
 
-    /// Destructive homodyne measurement of `x̂ cos φ + p̂ sin φ` on `mode`.
-    pub fn measure_homodyne(&mut self, phi: f64, mode: usize) -> Result<&mut Self, Error> {
+    /// Destructive homodyne measurement of `x̂ cos φ + p̂ sin φ` on `mode`,
+    /// returning its [`Measured`] handle for feed-forward.
+    pub fn measure_homodyne(
+        &mut self,
+        phi: impl Into<Arg>,
+        mode: usize,
+    ) -> Result<Measured, Error> {
         self.check_m(mode)?;
+        let phi = self.check_arg(phi.into())?;
         self.ops.push(HybridOp::MeasureHomodyne { phi, mode });
+        let slot = Measured(self.n_results);
         self.n_results += 1;
-        Ok(self)
+        Ok(slot)
     }
 }
 
@@ -884,34 +1254,44 @@ impl HybridState {
         })
     }
 
-    /// Execute a measurement-free [`HybridCircuit`].
+    /// Execute a bound, measurement-free, noise-free [`HybridCircuit`].
     pub fn from_circuit(circuit: &HybridCircuit, cutoff: usize) -> Result<Self, Error> {
+        if circuit.n_parameters > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
         if !circuit.is_unitary() {
             return Err(Error::InvalidArgument(
-                "circuit has measurements; use HybridState::run or HybridState::sample".into(),
+                "circuit has measurements or noise channels; use HybridState::run or HybridState::sample".into(),
             ));
         }
         let mut st = Self::from_inputs(circuit, cutoff)?;
         for op in &circuit.ops {
-            st.apply_unitary_op(op)?;
+            st.apply_unitary_op(op, &[])?;
         }
         Ok(st)
     }
 
-    /// Run one shot of a [`HybridCircuit`] (with measurements), returning
-    /// `(final_state, results)`.
+    /// Run one shot of a bound [`HybridCircuit`] (with measurements,
+    /// feed-forward, and noise channels), returning `(final_state, results)`.
     pub fn run<R: Rng + ?Sized>(
         circuit: &HybridCircuit,
         cutoff: usize,
         rng: &mut R,
     ) -> Result<(Self, Vec<f64>), Error> {
+        if circuit.n_parameters > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
         let mut st = Self::from_inputs(circuit, cutoff)?;
         let mut results = Vec::with_capacity(circuit.n_results);
         st.run_ops(&circuit.ops, &mut results, rng)?;
         Ok((st, results))
     }
 
-    /// Apply every operation in `circuit` to this hybrid state in place
+    /// Apply every operation in a bound `circuit` to this hybrid state in place
     /// (ignoring the circuit's initial `set_mode_input` states), returning any
     /// measurement results.
     pub fn apply_circuit<R: Rng + ?Sized>(
@@ -925,32 +1305,42 @@ impl HybridState {
                 circuit.n_qubits, circuit.n_modes, self.n_qubits, self.n_modes
             )));
         }
+        if circuit.n_parameters > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
         let mut results = Vec::with_capacity(circuit.n_results);
         self.run_ops(&circuit.ops, &mut results, rng)?;
         Ok(results)
     }
 
-    /// Sample `shots` independent measurement trajectories from `circuit`,
-    /// reusing the unitary prefix before the first measurement.
+    /// Sample `shots` independent measurement trajectories from a bound
+    /// `circuit`, reusing the unitary prefix before the first stochastic op.
     pub fn sample<R: Rng + ?Sized>(
         circuit: &HybridCircuit,
         cutoff: usize,
         shots: usize,
         rng: &mut R,
     ) -> Result<Vec<Vec<f64>>, Error> {
+        if circuit.n_parameters > 0 {
+            return Err(Error::InvalidArgument(
+                "circuit has unbound parameters; bind it first".into(),
+            ));
+        }
         if shots == 0 {
             return Ok(Vec::new());
         }
-        let first_meas = circuit
+        let first_stochastic = circuit
             .ops
             .iter()
-            .position(is_measure_op)
+            .position(is_stochastic_op)
             .unwrap_or(circuit.ops.len());
         let mut prefix = Self::from_inputs(circuit, cutoff)?;
-        for op in &circuit.ops[..first_meas] {
-            prefix.apply_unitary_op(op)?;
+        for op in &circuit.ops[..first_stochastic] {
+            prefix.apply_unitary_op(op, &[])?;
         }
-        let suffix = &circuit.ops[first_meas..];
+        let suffix = &circuit.ops[first_stochastic..];
         if suffix.is_empty() {
             return Ok(vec![Vec::new(); shots]);
         }
@@ -986,63 +1376,98 @@ impl HybridState {
         rng: &mut R,
     ) -> Result<(), Error> {
         for op in ops {
-            match *op {
+            match op {
                 HybridOp::MeasureQubit { qubit } => {
-                    let b = self.measure_qubit(qubit, rng)?;
+                    let b = self.measure_qubit(*qubit, rng)?;
                     results.push(if b { 1.0 } else { 0.0 });
                 }
                 HybridOp::MeasurePhotons { mode } => {
-                    let n = self.measure_photons(mode, rng)?;
+                    let n = self.measure_photons(*mode, rng)?;
                     results.push(n as f64);
                 }
                 HybridOp::MeasureThreshold { mode } => {
-                    let c = self.measure_threshold(mode, rng)?;
+                    let c = self.measure_threshold(*mode, rng)?;
                     results.push(if c { 1.0 } else { 0.0 });
                 }
                 HybridOp::MeasureHomodyne { phi, mode } => {
-                    let q = self.measure_homodyne(phi, mode, rng)?;
+                    let phi = phi.evaluate(results)?;
+                    let q = self.measure_homodyne(phi, *mode, rng)?;
                     results.push(q);
                 }
-                ref other => self.apply_unitary_op(other)?,
+                HybridOp::ModeChannel { channel, mode } => {
+                    self.apply_channel(channel, *mode, rng)?;
+                }
+                HybridOp::QubitChannel { channel, qubits } => {
+                    self.apply_qubit_channel(channel, qubits, rng)?;
+                }
+                other => self.apply_unitary_op(other, results)?,
             }
         }
         Ok(())
     }
 
-    fn apply_unitary_op(&mut self, op: &HybridOp) -> Result<(), Error> {
+    fn apply_unitary_op(&mut self, op: &HybridOp, results: &[f64]) -> Result<(), Error> {
         match op {
             HybridOp::Qubit1 { qubit, u } => self.apply_qubit_1(*qubit, *u),
+            HybridOp::QubitP { lam, qubit } => self.p(lam.evaluate(results)?, *qubit),
+            HybridOp::QubitRx { theta, qubit } => self.rx(theta.evaluate(results)?, *qubit),
+            HybridOp::QubitRy { theta, qubit } => self.ry(theta.evaluate(results)?, *qubit),
+            HybridOp::QubitRz { theta, qubit } => self.rz(theta.evaluate(results)?, *qubit),
             HybridOp::QubitCx { control, target } => self.cx_qubit(*control, *target),
             HybridOp::QubitCz { a, b } => self.cz_qubit(*a, *b),
             HybridOp::QubitSwap { a, b } => self.swap_qubit(*a, *b),
-            HybridOp::Rotation { phi, mode } => self.rotation(*phi, *mode),
-            HybridOp::Displacement { r, phi, mode } => self.displace(*r, *phi, *mode),
-            HybridOp::Squeezing { r, phi, mode } => self.squeeze(*r, *phi, *mode),
-            HybridOp::QuadraticPhase { s, mode } => self.quadratic_phase(*s, *mode),
-            HybridOp::CubicPhase { gamma, mode } => self.cubic_phase(*gamma, *mode),
-            HybridOp::Kerr { kappa, mode } => self.kerr(*kappa, *mode),
+            HybridOp::Rotation { phi, mode } => self.rotation(phi.evaluate(results)?, *mode),
+            HybridOp::Displacement { r, phi, mode } => {
+                self.displace(r.evaluate(results)?, phi.evaluate(results)?, *mode)
+            }
+            HybridOp::Squeezing { r, phi, mode } => {
+                self.squeeze(r.evaluate(results)?, phi.evaluate(results)?, *mode)
+            }
+            HybridOp::QuadraticPhase { s, mode } => {
+                self.quadratic_phase(s.evaluate(results)?, *mode)
+            }
+            HybridOp::CubicPhase { gamma, mode } => {
+                self.cubic_phase(gamma.evaluate(results)?, *mode)
+            }
+            HybridOp::Kerr { kappa, mode } => self.kerr(kappa.evaluate(results)?, *mode),
             HybridOp::Snap { phases, mode } => self.snap(phases, *mode),
-            HybridOp::BeamSplitter { theta, phi, a, b } => self.beam_splitter(*theta, *phi, *a, *b),
-            HybridOp::TwoModeSqueezing { r, phi, a, b } => self.two_mode_squeeze(*r, *phi, *a, *b),
-            HybridOp::ModeCx { s, a, b } => self.cx_mode(*s, *a, *b),
-            HybridOp::ModeCz { s, a, b } => self.cz_mode(*s, *a, *b),
-            HybridOp::CrossKerr { kappa, a, b } => self.cross_kerr(*kappa, *a, *b),
+            HybridOp::BeamSplitter { theta, phi, a, b } => {
+                self.beam_splitter(theta.evaluate(results)?, phi.evaluate(results)?, *a, *b)
+            }
+            HybridOp::TwoModeSqueezing { r, phi, a, b } => {
+                self.two_mode_squeeze(r.evaluate(results)?, phi.evaluate(results)?, *a, *b)
+            }
+            HybridOp::ModeCx { s, a, b } => self.cx_mode(s.evaluate(results)?, *a, *b),
+            HybridOp::ModeCz { s, a, b } => self.cz_mode(s.evaluate(results)?, *a, *b),
+            HybridOp::CrossKerr { kappa, a, b } => {
+                self.cross_kerr(kappa.evaluate(results)?, *a, *b)
+            }
             HybridOp::Passive { modes, matrix } => self.apply_passive(modes, matrix),
             HybridOp::ConditionalDisplacement {
                 r,
                 phi,
                 qubit,
                 mode,
-            } => self.conditional_displace(*r, *phi, *qubit, *mode),
+            } => self.conditional_displace(
+                r.evaluate(results)?,
+                phi.evaluate(results)?,
+                *qubit,
+                *mode,
+            ),
             HybridOp::ConditionalRotation { theta, qubit, mode } => {
-                self.conditional_rotation(*theta, *qubit, *mode)
+                self.conditional_rotation(theta.evaluate(results)?, *qubit, *mode)
             }
             HybridOp::ConditionalSqueezing {
                 r,
                 phi,
                 qubit,
                 mode,
-            } => self.conditional_squeeze(*r, *phi, *qubit, *mode),
+            } => self.conditional_squeeze(
+                r.evaluate(results)?,
+                phi.evaluate(results)?,
+                *qubit,
+                *mode,
+            ),
             HybridOp::ConditionalSnap {
                 phases,
                 qubit,
@@ -1054,26 +1479,298 @@ impl HybridState {
                 qubit,
                 a,
                 b,
-            } => self.conditional_beam_splitter(*theta, *phi, *qubit, *a, *b),
+            } => self.conditional_beam_splitter(
+                theta.evaluate(results)?,
+                phi.evaluate(results)?,
+                *qubit,
+                *a,
+                *b,
+            ),
             HybridOp::JaynesCummings {
                 theta,
                 phi,
                 qubit,
                 mode,
-            } => self.jaynes_cummings(*theta, *phi, *qubit, *mode),
+            } => self.jaynes_cummings(
+                theta.evaluate(results)?,
+                phi.evaluate(results)?,
+                *qubit,
+                *mode,
+            ),
             HybridOp::AntiJaynesCummings {
                 theta,
                 phi,
                 qubit,
                 mode,
-            } => self.anti_jaynes_cummings(*theta, *phi, *qubit, *mode),
-            HybridOp::MeasureQubit { .. }
+            } => self.anti_jaynes_cummings(
+                theta.evaluate(results)?,
+                phi.evaluate(results)?,
+                *qubit,
+                *mode,
+            ),
+            HybridOp::ModeChannel { .. }
+            | HybridOp::QubitChannel { .. }
+            | HybridOp::MeasureQubit { .. }
             | HybridOp::MeasurePhotons { .. }
             | HybridOp::MeasureThreshold { .. }
             | HybridOp::MeasureHomodyne { .. } => Err(Error::InvalidArgument(
-                "unexpected measurement in unitary execution".into(),
+                "unexpected non-unitary op in unitary execution".into(),
             )),
         }
+    }
+
+    /// Convert this hybrid state into a mixed-dimension [`QuditStatevector`]
+    /// with `dims = [2, …, 2, cutoff, …, cutoff]` (exact zero-permutation
+    /// amplitude layout match).
+    pub fn to_qudit_statevector(&self) -> Result<QuditStatevector, Error> {
+        let mut dims = Vec::with_capacity(self.n_qubits + self.n_modes);
+        dims.resize(self.n_qubits, 2);
+        dims.resize(self.n_qubits + self.n_modes, self.cutoff);
+        QuditStatevector::from_amplitudes(&dims, self.amps.clone())
+    }
+
+    /// Apply one stochastic trajectory step of a single-mode continuous-variable
+    /// [`CvChannel`] on `mode`.
+    pub fn apply_channel<R: Rng + ?Sized>(
+        &mut self,
+        channel: &CvChannel,
+        mode: usize,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        self.check_m(mode)?;
+        channel.validate()?;
+        match *channel {
+            CvChannel::Loss { eta } => self.apply_loss_trajectory(mode, eta, rng),
+            CvChannel::ThermalLoss { eta, mean_photons } => {
+                let g = 1.0 + (1.0 - eta) * mean_photons;
+                self.apply_loss_trajectory(mode, eta / g, rng);
+                if g > 1.0 + 1e-15 {
+                    self.apply_amp_trajectory(mode, g, rng);
+                }
+            }
+            CvChannel::Dephasing { sigma } => {
+                if sigma > 0.0 {
+                    let z: f64 = StandardNormal.sample(rng);
+                    self.rotation(sigma * z, mode)?;
+                }
+            }
+            CvChannel::AdditiveNoise { variance } => {
+                if variance > 0.0 {
+                    let sd = variance.sqrt();
+                    let zx: f64 = StandardNormal.sample(rng);
+                    let zp: f64 = StandardNormal.sample(rng);
+                    let alpha = C64::new(0.5 * sd * zx, 0.5 * sd * zp);
+                    self.displace(alpha.norm(), alpha.arg(), mode)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mode_photon_probs(&self, mode: usize) -> Vec<f64> {
+        let d = self.cutoff;
+        let stride = self.mode_stride(mode);
+        let block = stride * d;
+        let mut probs = vec![0.0f64; d];
+        for chunk in self.amps.chunks_exact(block) {
+            for (n, prob) in probs.iter_mut().enumerate() {
+                let slice = &chunk[n * stride..(n + 1) * stride];
+                *prob += slice.iter().map(|z| z.norm_sqr()).sum::<f64>();
+            }
+        }
+        probs
+    }
+
+    fn apply_loss_trajectory<R: Rng + ?Sized>(&mut self, mode: usize, eta: f64, rng: &mut R) {
+        let d = self.cutoff;
+        let stride = self.mode_stride(mode);
+        let block = stride * d;
+        let ops = loss_kraus_diags(d, eta);
+        let mode_probs = self.mode_photon_probs(mode);
+        let mut probs = vec![0.0f64; d];
+        for (l, diag) in ops.iter().enumerate() {
+            let mut p = 0.0;
+            for (n, &w) in diag.iter().enumerate() {
+                p += w * w * mode_probs[n + l];
+            }
+            probs[l] = p;
+        }
+        let chosen = sample_discrete(&probs, rng);
+        let inv = if probs[chosen] > 0.0 {
+            1.0 / probs[chosen].sqrt()
+        } else {
+            0.0
+        };
+        let diag = &ops[chosen];
+        let zero = C64::new(0.0, 0.0);
+        for chunk in self.amps.chunks_exact_mut(block) {
+            for (n, &w) in diag.iter().enumerate() {
+                let scale = w * inv;
+                let src = (n + chosen) * stride;
+                let dst = n * stride;
+                if src == dst {
+                    for s in 0..stride {
+                        chunk[dst + s] *= scale;
+                    }
+                } else {
+                    for s in 0..stride {
+                        chunk[dst + s] = chunk[src + s] * scale;
+                    }
+                }
+            }
+            for n in diag.len()..d {
+                let dst = n * stride;
+                chunk[dst..dst + stride].fill(zero);
+            }
+        }
+    }
+
+    fn apply_amp_trajectory<R: Rng + ?Sized>(&mut self, mode: usize, g: f64, rng: &mut R) {
+        let d = self.cutoff;
+        let stride = self.mode_stride(mode);
+        let block = stride * d;
+        let ops = amp_kraus_diags(d, g);
+        let mode_probs = self.mode_photon_probs(mode);
+        let mut probs = vec![0.0f64; d];
+        for (k, diag) in ops.iter().enumerate() {
+            let mut p = 0.0;
+            for (n, &w) in diag.iter().enumerate() {
+                p += w * w * mode_probs[n];
+            }
+            probs[k] = p;
+        }
+        let chosen = sample_discrete(&probs, rng);
+        let inv = if probs[chosen] > 0.0 {
+            1.0 / probs[chosen].sqrt()
+        } else {
+            0.0
+        };
+        let diag = &ops[chosen];
+        let zero = C64::new(0.0, 0.0);
+        for chunk in self.amps.chunks_exact_mut(block) {
+            for (n, &w) in diag.iter().enumerate().rev() {
+                let scale = w * inv;
+                let src = n * stride;
+                let dst = (n + chosen) * stride;
+                if src == dst {
+                    for s in 0..stride {
+                        chunk[dst + s] *= scale;
+                    }
+                } else {
+                    for s in 0..stride {
+                        chunk[dst + s] = chunk[src + s] * scale;
+                    }
+                }
+            }
+            for n in 0..chosen.min(d) {
+                let dst = n * stride;
+                chunk[dst..dst + stride].fill(zero);
+            }
+        }
+    }
+
+    /// Apply one stochastic trajectory step of a qubit Kraus [`Channel`] on
+    /// `qubits`, returning the chosen Kraus operator index.
+    pub fn apply_qubit_channel<R: Rng + ?Sized>(
+        &mut self,
+        channel: &Channel,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<usize, Error> {
+        let k_q = channel.n_qubits();
+        if qubits.len() != k_q {
+            return Err(Error::InvalidArgument(format!(
+                "channel acts on {k_q} qubits, got {}",
+                qubits.len()
+            )));
+        }
+        for (i, &q) in qubits.iter().enumerate() {
+            self.check_q(q)?;
+            if qubits[..i].contains(&q) {
+                return Err(Error::InvalidArgument(format!(
+                    "qubit {q} used more than once"
+                )));
+            }
+        }
+        let kraus = channel.kraus();
+        let sub_dim = 1usize << k_q;
+        let q_dim = self.q_dim;
+        let m_total = self.amps.len() / q_dim;
+
+        // Precompute masks and base offsets within a 2^{n_q} qubit slice.
+        let mut target_mask = 0usize;
+        for &q in qubits {
+            target_mask |= 1usize << q;
+        }
+        let mut base_states = Vec::with_capacity(q_dim / sub_dim);
+        for q_idx in 0..q_dim {
+            if (q_idx & target_mask) == 0 {
+                base_states.push(q_idx);
+            }
+        }
+        let mut sub_offsets = Vec::with_capacity(sub_dim);
+        for s in 0..sub_dim {
+            let mut off = 0usize;
+            for (bit, &q) in qubits.iter().enumerate() {
+                if (s >> bit) & 1 != 0 {
+                    off |= 1usize << q;
+                }
+            }
+            sub_offsets.push(off);
+        }
+
+        // Compute branch probabilities p_m = ||K_m |ψ⟩||².
+        let mut probs = vec![0.0f64; kraus.len()];
+        let mut col_buf = vec![C64::new(0.0, 0.0); sub_dim];
+        for (m_idx, k_mat) in kraus.iter().enumerate() {
+            let mut p = 0.0f64;
+            for m_flat in 0..m_total {
+                let slice = &self.amps[m_flat * q_dim..(m_flat + 1) * q_dim];
+                for &base in &base_states {
+                    for (s, &off) in sub_offsets.iter().enumerate() {
+                        col_buf[s] = slice[base | off];
+                    }
+                    for r in 0..sub_dim {
+                        let mut acc = C64::new(0.0, 0.0);
+                        let row = &k_mat[r * sub_dim..(r + 1) * sub_dim];
+                        for c in 0..sub_dim {
+                            acc += row[c] * col_buf[c];
+                        }
+                        p += acc.norm_sqr();
+                    }
+                }
+            }
+            probs[m_idx] = p;
+        }
+
+        let chosen = sample_discrete(&probs, rng);
+        let inv = if probs[chosen] > 0.0 {
+            1.0 / probs[chosen].sqrt()
+        } else {
+            0.0
+        };
+        let k_mat = &kraus[chosen];
+        let mut out_buf = vec![C64::new(0.0, 0.0); sub_dim];
+        for m_flat in 0..m_total {
+            let slice = &mut self.amps[m_flat * q_dim..(m_flat + 1) * q_dim];
+            for &base in &base_states {
+                for (s, &off) in sub_offsets.iter().enumerate() {
+                    col_buf[s] = slice[base | off];
+                }
+                for r in 0..sub_dim {
+                    let mut acc = C64::new(0.0, 0.0);
+                    let row = &k_mat[r * sub_dim..(r + 1) * sub_dim];
+                    for c in 0..sub_dim {
+                        acc += row[c] * col_buf[c];
+                    }
+                    out_buf[r] = acc * inv;
+                }
+                for (s, &off) in sub_offsets.iter().enumerate() {
+                    slice[base | off] = out_buf[s];
+                }
+            }
+        }
+        Ok(chosen)
     }
 
     // -----------------------------------------------------------------------
@@ -2792,10 +3489,27 @@ impl HybridState {
     }
 }
 
-fn is_measure_op(op: &HybridOp) -> bool {
+fn sample_discrete<R: Rng + ?Sized>(probs: &[f64], rng: &mut R) -> usize {
+    let total: f64 = probs.iter().sum();
+    if total <= 0.0 {
+        return 0;
+    }
+    let mut r = rng.random::<f64>() * total;
+    for (i, &p) in probs.iter().enumerate() {
+        r -= p;
+        if r <= 0.0 {
+            return i;
+        }
+    }
+    probs.len() - 1
+}
+
+fn is_stochastic_op(op: &HybridOp) -> bool {
     matches!(
         op,
-        HybridOp::MeasureQubit { .. }
+        HybridOp::ModeChannel { .. }
+            | HybridOp::QubitChannel { .. }
+            | HybridOp::MeasureQubit { .. }
             | HybridOp::MeasurePhotons { .. }
             | HybridOp::MeasureThreshold { .. }
             | HybridOp::MeasureHomodyne { .. }
@@ -2969,7 +3683,8 @@ mod tests {
         close(st.probability(0b11, &[0, 1]).unwrap(), 0.25, 1e-12);
 
         // Sampling test
-        c.measure_qubit(0).unwrap().measure_photons(0).unwrap();
+        c.measure_qubit(0).unwrap();
+        c.measure_photons(0).unwrap();
         let mut rng = StdRng::seed_from_u64(99);
         let rows = HybridState::sample(&c, 6, 400, &mut rng).unwrap();
         assert_eq!(rows.len(), 400);

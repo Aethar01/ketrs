@@ -438,7 +438,8 @@ def test_hybrid_qubit_qumode_circuits():
     assert sth.probability(0b00, [1, 0]) == pytest.approx(0.25, abs=1e-12)
     assert sth.probability(0b11, [0, 1]) == pytest.approx(0.25, abs=1e-12)
 
-    ch.measure_qubit(0).measure_photons(0)
+    ch.measure_qubit(0)
+    ch.measure_photons(0)
     samples = ketrs.HybridState.sample_circuit(ch, cutoff=6, shots=300, seed=11)
     assert samples.shape == (300, 2)
     assert abs(samples[:, 0].mean() - 0.5) < 0.09
@@ -599,4 +600,134 @@ def test_tbi_builders_pseudo_pnr_and_banded_gbs():
         ketrs.pseudo_pnr(np.array([[True, False]]), n_detectors=4)
     with pytest.raises(ValueError):
         ketrs.time_bin_interferometer(2, [1], [0.5], input_state=[True, False])
+
+
+def test_cv_unified_api_auto_cutoff_and_run_cv():
+    # Instance run() returns None on measurement-free circuits and ndarray on measured ones
+    c_u = ketrs.ModeCircuit(2).displace(0.5, 0.0, 0).beam_splitter(math.pi / 4, 0.0, 0, 1)
+    g = ketrs.GaussianState(2)
+    assert g.run(c_u) is None
+    assert g.mean_photons(0) == pytest.approx(0.125, abs=1e-12)
+
+    f = ketrs.FockState(2, cutoff=10)
+    assert f.run(c_u) is None
+    assert f.mean_photons(0) == pytest.approx(0.125, abs=1e-8)
+
+    bm = ketrs.BosonicMps(2, cutoff=10)
+    assert bm.run(c_u) is None
+    assert bm.bond_dimensions == bm.bond_dims
+
+    fdm = ketrs.FockDensityMatrix(2, cutoff=10)
+    assert fdm.run(c_u) is None
+    np.testing.assert_allclose(fdm.to_matrix(), fdm.matrix(), atol=1e-15)
+
+    gm = ketrs.GaussianMixture(2)
+    assert gm.run(c_u) is None
+    assert gm.mean_photons(0) == pytest.approx(0.125, abs=1e-10)
+
+    c_m = ketrs.ModeCircuit(2).displace(0.5, 0.0, 0)
+    c_m.measure_x(0)
+    g2 = ketrs.GaussianState(2, seed=7)
+    res = g2.run(c_m)
+    assert res is not None and res.shape == (1,)
+
+    # Optional auto-estimated cutoff across FockState, BosonicMps, FockDensityMatrix
+    c_kerr = ketrs.ModeCircuit(2).displace(0.8, 0.0, 0).kerr(0.2, 0).beam_splitter(0.4, 0.0, 0, 1)
+    f_auto = ketrs.FockState.from_circuit(c_kerr)
+    bm_auto = ketrs.BosonicMps.from_circuit(c_kerr)
+    dm_auto = ketrs.FockDensityMatrix.from_circuit(c_kerr)
+    assert f_auto.mean_photons(0) == pytest.approx(bm_auto.mean_photons(0), abs=1e-8)
+    assert f_auto.mean_photons(0) == pytest.approx(dm_auto.mean_photons(0), abs=1e-8)
+
+    # Executable CvPlan + zero-config run_cv / sample_cv
+    st_g = ketrs.run_cv(c_u)
+    assert isinstance(st_g, ketrs.GaussianState)
+    st_f = ketrs.run_cv(c_kerr)
+    assert isinstance(st_f, ketrs.FockState)
+    plan = ketrs.plan_circuit(c_kerr, prefer_backend="bosonic_mps")
+    st_bm = plan.run(c_kerr)
+    assert isinstance(st_bm, ketrs.BosonicMps)
+    assert st_bm.mean_photons(0) == pytest.approx(st_f.mean_photons(0), abs=1e-8)
+
+    # sample_cv works end-to-end including GBS & BosonSampler & unified (circuit, shots) order
+    c_gbs = ketrs.ModeCircuit(2).squeeze(0.4, 0.0, 0).beam_splitter(math.pi / 4, 0.0, 0, 1)
+    c_gbs.measure_photons(0)
+    c_gbs.measure_photons(1)
+    s_gbs = ketrs.sample_cv(c_gbs, 200, seed=19)
+    assert s_gbs.shape == (200, 2)
+
+    c_hom = (
+        ketrs.ModeCircuit(2)
+        .set_input(0, ketrs.ModeState.fock(1))
+        .set_input(1, ketrs.ModeState.fock(1))
+        .beam_splitter(math.pi / 4, 0.0, 0, 1)
+    )
+    c_hom.measure_photons(0)
+    c_hom.measure_photons(1)
+    s_hom = ketrs.sample_cv(c_hom, 100, prefer_backend="boson_sampler", seed=23)
+    assert s_hom.shape == (100, 2)
+    # Hong-Ou-Mandel: no (1, 1) coincidences
+    assert np.all((s_hom[:, 0] != 1) | (s_hom[:, 1] != 1))
+
+    # Unified positional (circuit, shots) on FockState / WindowSampler
+    s_fock = ketrs.FockState.sample_circuit(c_hom, 50, seed=5)
+    assert s_fock.shape == (50, 2)
+    s_win = ketrs.WindowSampler.sample(c_hom, 50, seed=5)
+    assert s_win.shape == (50, 2)
+
+
+def test_hybrid_parameters_feedforward_noise_and_bridges():
+    # Parametric HybridCircuit + bind + auto-cutoff
+    hc = ketrs.HybridCircuit(1, 1)
+    theta = hc.parameter()
+    hc.x(0).jaynes_cummings(theta, 0.0, 0, 0)
+    assert hc.n_parameters == 1
+    bound = hc.bind([0.6])
+    st = ketrs.HybridState.from_circuit(bound)
+    assert st.probability(0, [1]) == pytest.approx(math.sin(0.6) ** 2, abs=1e-12)
+
+    # Instance run() on HybridState
+    st2 = ketrs.HybridState(1, 1, cutoff=8)
+    assert st2.run(bound) is None
+    assert st2.probability(0, [1]) == pytest.approx(math.sin(0.6) ** 2, abs=1e-12)
+
+    # Feed-forward from qubit measurement into qumode displacement
+    ff = ketrs.HybridCircuit(1, 1)
+    ff.x(0)
+    m_q = ff.measure_qubit(0)
+    ff.displace(1.0 * m_q, 0.0, 0)
+    ff.measure_photons(0)
+    _, res = ketrs.HybridState.run_trajectory(ff, seed=42)
+    assert res[0] == 1.0
+    samples = ketrs.HybridState.sample_circuit(ff, 400, seed=42)
+    assert samples.shape == (400, 2)
+    assert np.all(samples[:, 0] == 1.0)
+    assert abs(samples[:, 1].mean() - 1.0) < 0.2
+
+    # Noise channels on HybridCircuit (100% loss + 100% qubit bit-flip)
+    noisy = ketrs.HybridCircuit(1, 1)
+    noisy.set_mode_input(0, ketrs.ModeState.fock(1))
+    noisy.apply_channel(ketrs.CvChannel.loss(0.0), 0)
+    noisy.apply_qubit_channel(ketrs.Channel.bit_flip(1.0), [0])
+    noisy.measure_qubit(0)
+    noisy.measure_photons(0)
+    assert not noisy.is_unitary
+    ns = ketrs.HybridState.sample_circuit(noisy, 20, seed=7)
+    assert np.all(ns[:, 0] == 1.0)
+    assert np.all(ns[:, 1] == 0.0)
+
+    # Bridge: HybridState -> unified mixed-dimension Statevector
+    sv = st.to_statevector()
+    assert sv.dims == [2, st.cutoff]
+    np.testing.assert_allclose(sv.amplitudes(), st.amplitudes(), atol=1e-15)
+
+    # Bridge: BosonicMps <-> unified MPS
+    mc = ketrs.ModeCircuit(3).displace(0.5, 0.0, 0).beam_splitter(0.4, 0.0, 0, 1).kerr(0.2, 1)
+    bm = ketrs.BosonicMps.from_circuit(mc, cutoff=8)
+    mps = bm.to_mps()
+    assert mps.dims == [8, 8, 8]
+    assert mps.amplitude([1, 0, 0]) == pytest.approx(bm.amplitude([1, 0, 0]), abs=1e-12)
+    bm_back = ketrs.BosonicMps.from_mps(mps)
+    assert bm_back.amplitude([1, 0, 0]) == pytest.approx(bm.amplitude([1, 0, 0]), abs=1e-12)
+
 

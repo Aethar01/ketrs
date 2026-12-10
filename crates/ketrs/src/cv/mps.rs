@@ -21,6 +21,7 @@ use super::fock_ops::{
 use super::gate::{ModeGate, TwoModeGate};
 use crate::error::Error;
 use crate::mps::linalg::{thin_qr, thin_svd};
+use crate::mps::{QuditMps, QuditMpsSite};
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
@@ -257,6 +258,75 @@ impl BosonicMps {
         let mut results = Vec::with_capacity(circuit.n_results());
         self.run_ops(circuit.ops(), &mut results, rng)?;
         Ok(results)
+    }
+
+    /// Convert this bosonic MPS into a mixed-dimension [`QuditMps`] with
+    /// uniform physical dimension `cutoff` on all `n_modes` sites.
+    ///
+    /// This bridges CV gate evolution directly into `QuditMps` DMRG, TDVP,
+    /// sparse MPO expectations, zip-up `apply_mpo`, and parallel sampling.
+    pub fn to_qudit_mps(&self) -> Result<QuditMps, Error> {
+        let d = self.cutoff;
+        let tensors: Vec<QuditMpsSite> = self
+            .sites
+            .iter()
+            .map(|s| QuditMpsSite {
+                left: s.left,
+                phys: d,
+                right: s.right,
+                data: s.data.clone(),
+            })
+            .collect();
+        let mut q = QuditMps::from_tensors(tensors)?;
+        q.set_truncation(self.options.max_bond, self.options.cutoff_tol)?;
+        Ok(q)
+    }
+
+    /// Construct a [`BosonicMps`] from a uniform-dimension [`QuditMps`] (all
+    /// sites sharing the same physical dimension `cutoff`).
+    pub fn from_qudit_mps(mps: &QuditMps, options: BosonicMpsOptions) -> Result<Self, Error> {
+        if options.max_bond == 0 {
+            return Err(Error::InvalidArgument("max_bond must be >= 1".into()));
+        }
+        let dims = mps.dims();
+        if dims.is_empty() {
+            return Err(Error::InvalidArgument(
+                "BosonicMps requires at least one mode".into(),
+            ));
+        }
+        let cutoff = dims[0];
+        if dims.iter().any(|&d| d != cutoff) {
+            return Err(Error::InvalidArgument(format!(
+                "BosonicMps requires uniform site dimensions, got {dims:?}"
+            )));
+        }
+        let sites: Vec<Site> = mps
+            .to_tensors()
+            .into_iter()
+            .map(|t| Site {
+                left: t.left,
+                right: t.right,
+                data: t.data,
+            })
+            .collect();
+        let n_modes = sites.len();
+        let mut out = BosonicMps {
+            n_modes,
+            cutoff,
+            sites,
+            center: 0,
+            options,
+            input_truncation_error: 0.0,
+            svd_truncation_error: 0.0,
+        };
+        // Establish mixed-canonical form with center at site 0.
+        if n_modes > 1 {
+            out.center = n_modes - 1;
+            while out.center > 0 {
+                out.shift_center_left();
+            }
+        }
+        Ok(out)
     }
 
     /// Sample `shots` independent measurement trajectories from a bound

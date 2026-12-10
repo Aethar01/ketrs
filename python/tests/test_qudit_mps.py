@@ -577,3 +577,56 @@ def test_validation_errors():
     # max_bond property round-trips truncation cap consistently for mixed dims.
     psi.max_bond = 48
     assert psi.max_bond == 48
+
+
+def test_unified_discrete_api_and_lowest_eigenstates():
+    bell = ketrs.Circuit(2).h(0).cx(0, 1)
+    noise = ketrs.NoiseModel(one_qubit=ketrs.Channel.depolarizing(0.05))
+
+    # DensityMatrix.from_circuit + unified run(circuit, noise=...) + sample()
+    dm1 = ketrs.DensityMatrix.from_circuit(bell, noise=noise, seed=7)
+    dm2 = ketrs.DensityMatrix(2, seed=7)
+    dm2.run(bell, noise=noise)
+    np.testing.assert_allclose(dm1.to_matrix(), dm2.to_matrix(), atol=1e-15)
+    assert dm1.sample(20).shape == (20,)
+
+    # Explicit encoding opt-in lowering on DensityMatrix & PeriodicMPS
+    qc_mixed = ketrs.Circuit([2, 3]).h(0).shift(1, 1)
+    dm_q = ketrs.DensityMatrix.from_circuit(qc_mixed, encoding="binary")
+    assert dm_q.n_qubits == 3
+    pmps_q = ketrs.PeriodicMPS.from_circuit(qc_mixed, encoding="binary")
+    assert pmps_q.n_qubits == 3
+    assert pmps_q.bond_dims == pmps_q.bond_dimensions
+
+    # SectorStatevector.from_circuit + apply_operator
+    basis = ketrs.SectorBasis(2, [([0, 1], 1)])
+    c_sec = ketrs.Circuit(2).rzz(0.4, 0, 1)
+    sec = ketrs.SectorStatevector.from_circuit(c_sec, basis, 0b01)
+    applied = sec.apply_operator("ZZ")
+    assert sec.inner(applied) == pytest.approx(-1.0, abs=1e-12)
+
+    # MPS.apply_operator + MPO.dims / bond_dimensions aliases
+    mps = ketrs.MPS.from_circuit(bell, gpu=False)
+    mps_z = mps.apply_operator("ZZ")
+    assert mps.inner(mps_z) == pytest.approx(1.0, abs=1e-12)
+    mpo = ketrs.MPO.from_local_terms([2, 3], one_site_ops={0: spin_z(2), 1: spin_z(3)})
+    assert mpo.dims == [2, 3]
+    assert mpo.bond_dimensions == mpo.bond_dims
+
+    # lowest_eigenstates: inferred n_qubits, SparseOperator, and mixed-dim Operator
+    es_pauli = ketrs.lowest_eigenstates(ketrs.PauliSum([("ZZ", 1.0)]), k=2)
+    assert len(es_pauli) == 2
+    assert es_pauli[0].energy == pytest.approx(-1.0, abs=1e-9)
+
+    op_mixed = ketrs.Operator.from_terms([2, 3], one_site_ops={0: spin_z(2), 1: spin_z(3)})
+    es_mixed = ketrs.lowest_eigenstates(op_mixed, k=2)
+    assert len(es_mixed) == 2
+    assert es_mixed[0].energy == pytest.approx(-1.5, abs=1e-9)
+    assert es_mixed[0].state.dims == [2, 3]
+    assert es_mixed[1].energy == pytest.approx(-0.5, abs=1e-9)
+
+    sp = ketrs.SparseOperator.from_scipy(np.diag([1.0, -2.0, 0.5, 3.0]).astype(np.complex128))
+    es_sp = ketrs.lowest_eigenstates(sp, k=2)
+    assert es_sp[0].energy == pytest.approx(-2.0, abs=1e-9)
+    assert es_sp[1].energy == pytest.approx(0.5, abs=1e-9)
+

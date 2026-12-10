@@ -16,7 +16,7 @@ use std::borrow::Cow;
 /// a `DensityMatrix` (or after gates, through a `NoiseModel`).
 #[pyclass(name = "Channel", module = "ketrs", frozen)]
 pub(crate) struct PyChannel {
-    inner: Channel,
+    pub(crate) inner: Channel,
 }
 
 #[pymethods]

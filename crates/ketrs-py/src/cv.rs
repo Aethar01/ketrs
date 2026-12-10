@@ -1,7 +1,9 @@
 //! Python bindings for continuous-variable (qumode) circuits, Gaussian states,
 //! and hafnian / torontonian kernels.
 
-use super::{PyParameter, is_writeable, rng_from_seed, to_py_err};
+use super::density::PyChannel;
+use super::mps::PyMps;
+use super::{PyParameter, PyStatevector, is_writeable, rng_from_seed, to_py_err};
 use ketrs::Complex64 as C64;
 use ketrs::cv::{
     Arg, BosonSampleOptions, BosonSampler, BosonicMps, BosonicMpsOptions, CvBackend, CvChannel,
@@ -3312,6 +3314,37 @@ impl PyBosonicMps {
             .map_err(to_py_err)
     }
 
+    /// Convert this bosonic MPS into a unified `MPS` (`dims = [cutoff] * n_modes`)
+    /// for DMRG, TDVP, sparse MPO expectations, zip-up `apply_mpo`, and sampling.
+    fn to_mps(&self, py: Python<'_>) -> PyResult<PyMps> {
+        let q = py.detach(|| self.inner.to_qudit_mps()).map_err(to_py_err)?;
+        Ok(PyMps::wrap_qudit(q, self.rng.clone()))
+    }
+
+    /// Construct a `BosonicMps` from a uniform-dimension `MPS`.
+    #[staticmethod]
+    #[pyo3(signature = (mps, max_bond=64, cutoff_tol=1e-10, seed=None))]
+    fn from_mps(
+        py: Python<'_>,
+        mps: PyRef<'_, PyMps>,
+        max_bond: usize,
+        cutoff_tol: f64,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
+        let q = mps.as_qudit_clone()?;
+        let opts = BosonicMpsOptions {
+            max_bond,
+            cutoff_tol,
+        };
+        let inner = py
+            .detach(|| BosonicMps::from_qudit_mps(&q, opts))
+            .map_err(to_py_err)?;
+        Ok(PyBosonicMps {
+            inner,
+            rng: rng_from_seed(seed),
+        })
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "BosonicMps(n_modes={}, cutoff={}, max_bond_dim={}, trunc={:.2e})",
@@ -3833,6 +3866,11 @@ impl PyHybridCircuit {
     }
 
     #[getter]
+    fn n_parameters(&self) -> usize {
+        self.inner.n_parameters()
+    }
+
+    #[getter]
     fn n_results(&self) -> usize {
         self.inner.n_results()
     }
@@ -3840,6 +3878,35 @@ impl PyHybridCircuit {
     #[getter]
     fn is_unitary(&self) -> bool {
         self.inner.is_unitary()
+    }
+
+    /// Allocate a free circuit `Parameter`.
+    fn parameter(&mut self) -> PyParameter {
+        PyParameter {
+            parameter: self.inner.parameter(),
+            scale: 1.0,
+            offset: 0.0,
+        }
+    }
+
+    /// Allocate `n` free circuit `Parameter`s.
+    fn parameters(&mut self, n: usize) -> Vec<PyParameter> {
+        self.inner
+            .parameters(n)
+            .into_iter()
+            .map(|parameter| PyParameter {
+                parameter,
+                scale: 1.0,
+                offset: 0.0,
+            })
+            .collect()
+    }
+
+    /// Return a bound copy of this circuit with all parameters replaced by `values`.
+    fn bind(&self, values: Vec<f64>) -> PyResult<Self> {
+        Ok(PyHybridCircuit {
+            inner: self.inner.bind(&values).map_err(to_py_err)?,
+        })
     }
 
     fn set_mode_input<'py>(
@@ -3893,23 +3960,23 @@ impl PyHybridCircuit {
         Ok(slf)
     }
 
-    fn p(mut slf: PyRefMut<'_, Self>, lam: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.p(lam, qubit).map_err(to_py_err)?;
+    fn p(mut slf: PyRefMut<'_, Self>, lam: CvArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.p(lam.to_arg(), qubit).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn rx(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rx(theta, qubit).map_err(to_py_err)?;
+    fn rx(mut slf: PyRefMut<'_, Self>, theta: CvArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.rx(theta.to_arg(), qubit).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn ry(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.ry(theta, qubit).map_err(to_py_err)?;
+    fn ry(mut slf: PyRefMut<'_, Self>, theta: CvArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.ry(theta.to_arg(), qubit).map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn rz(mut slf: PyRefMut<'_, Self>, theta: f64, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rz(theta, qubit).map_err(to_py_err)?;
+    fn rz(mut slf: PyRefMut<'_, Self>, theta: CvArg, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.rz(theta.to_arg(), qubit).map_err(to_py_err)?;
         Ok(slf)
     }
 
@@ -3934,53 +4001,65 @@ impl PyHybridCircuit {
 
     fn rotation(
         mut slf: PyRefMut<'_, Self>,
-        phi: f64,
+        phi: CvArg,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.rotation(phi, mode).map_err(to_py_err)?;
+        slf.inner.rotation(phi.to_arg(), mode).map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn displace(
         mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
+        r: CvArg,
+        phi: CvArg,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.displace(r, phi, mode).map_err(to_py_err)?;
+        slf.inner
+            .displace(r.to_arg(), phi.to_arg(), mode)
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn squeeze(
         mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
+        r: CvArg,
+        phi: CvArg,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.squeeze(r, phi, mode).map_err(to_py_err)?;
+        slf.inner
+            .squeeze(r.to_arg(), phi.to_arg(), mode)
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn quadratic_phase(
         mut slf: PyRefMut<'_, Self>,
-        s: f64,
+        s: CvArg,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.quadratic_phase(s, mode).map_err(to_py_err)?;
+        slf.inner
+            .quadratic_phase(s.to_arg(), mode)
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn cubic_phase(
         mut slf: PyRefMut<'_, Self>,
-        gamma: f64,
+        gamma: CvArg,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cubic_phase(gamma, mode).map_err(to_py_err)?;
+        slf.inner
+            .cubic_phase(gamma.to_arg(), mode)
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn kerr(mut slf: PyRefMut<'_, Self>, kappa: f64, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.kerr(kappa, mode).map_err(to_py_err)?;
+    fn kerr(
+        mut slf: PyRefMut<'_, Self>,
+        kappa: CvArg,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.kerr(kappa.to_arg(), mode).map_err(to_py_err)?;
         Ok(slf)
     }
 
@@ -3995,57 +4074,59 @@ impl PyHybridCircuit {
 
     fn beam_splitter(
         mut slf: PyRefMut<'_, Self>,
-        theta: f64,
-        phi: f64,
+        theta: CvArg,
+        phi: CvArg,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .beam_splitter(theta, phi, a, b)
+            .beam_splitter(theta.to_arg(), phi.to_arg(), a, b)
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn two_mode_squeeze(
         mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
+        r: CvArg,
+        phi: CvArg,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .two_mode_squeeze(r, phi, a, b)
+            .two_mode_squeeze(r.to_arg(), phi.to_arg(), a, b)
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn cx_mode(
         mut slf: PyRefMut<'_, Self>,
-        s: f64,
+        s: CvArg,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cx_mode(s, a, b).map_err(to_py_err)?;
+        slf.inner.cx_mode(s.to_arg(), a, b).map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn cz_mode(
         mut slf: PyRefMut<'_, Self>,
-        s: f64,
+        s: CvArg,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cz_mode(s, a, b).map_err(to_py_err)?;
+        slf.inner.cz_mode(s.to_arg(), a, b).map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn cross_kerr(
         mut slf: PyRefMut<'_, Self>,
-        kappa: f64,
+        kappa: CvArg,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.cross_kerr(kappa, a, b).map_err(to_py_err)?;
+        slf.inner
+            .cross_kerr(kappa.to_arg(), a, b)
+            .map_err(to_py_err)?;
         Ok(slf)
     }
 
@@ -4067,38 +4148,38 @@ impl PyHybridCircuit {
 
     fn conditional_displace(
         mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
+        r: CvArg,
+        phi: CvArg,
         qubit: usize,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .conditional_displace(r, phi, qubit, mode)
+            .conditional_displace(r.to_arg(), phi.to_arg(), qubit, mode)
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn conditional_rotation(
         mut slf: PyRefMut<'_, Self>,
-        theta: f64,
+        theta: CvArg,
         qubit: usize,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .conditional_rotation(theta, qubit, mode)
+            .conditional_rotation(theta.to_arg(), qubit, mode)
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
     fn conditional_squeeze(
         mut slf: PyRefMut<'_, Self>,
-        r: f64,
-        phi: f64,
+        r: CvArg,
+        phi: CvArg,
         qubit: usize,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .conditional_squeeze(r, phi, qubit, mode)
+            .conditional_squeeze(r.to_arg(), phi.to_arg(), qubit, mode)
             .map_err(to_py_err)?;
         Ok(slf)
     }
@@ -4117,14 +4198,14 @@ impl PyHybridCircuit {
 
     fn conditional_beam_splitter(
         mut slf: PyRefMut<'_, Self>,
-        theta: f64,
-        phi: f64,
+        theta: CvArg,
+        phi: CvArg,
         qubit: usize,
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .conditional_beam_splitter(theta, phi, qubit, a, b)
+            .conditional_beam_splitter(theta.to_arg(), phi.to_arg(), qubit, a, b)
             .map_err(to_py_err)?;
         Ok(slf)
     }
@@ -4132,13 +4213,13 @@ impl PyHybridCircuit {
     #[pyo3(signature = (theta, phi, qubit, mode))]
     fn jaynes_cummings(
         mut slf: PyRefMut<'_, Self>,
-        theta: f64,
-        phi: f64,
+        theta: CvArg,
+        phi: CvArg,
         qubit: usize,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .jaynes_cummings(theta, phi, qubit, mode)
+            .jaynes_cummings(theta.to_arg(), phi.to_arg(), qubit, mode)
             .map_err(to_py_err)?;
         Ok(slf)
     }
@@ -4146,39 +4227,62 @@ impl PyHybridCircuit {
     #[pyo3(signature = (theta, phi, qubit, mode))]
     fn anti_jaynes_cummings(
         mut slf: PyRefMut<'_, Self>,
-        theta: f64,
-        phi: f64,
+        theta: CvArg,
+        phi: CvArg,
         qubit: usize,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.inner
-            .anti_jaynes_cummings(theta, phi, qubit, mode)
+            .anti_jaynes_cummings(theta.to_arg(), phi.to_arg(), qubit, mode)
             .map_err(to_py_err)?;
         Ok(slf)
     }
 
-    fn measure_qubit(mut slf: PyRefMut<'_, Self>, qubit: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.measure_qubit(qubit).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    fn measure_photons(mut slf: PyRefMut<'_, Self>, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.measure_photons(mode).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    fn measure_threshold(mut slf: PyRefMut<'_, Self>, mode: usize) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.measure_threshold(mode).map_err(to_py_err)?;
-        Ok(slf)
-    }
-
-    fn measure_homodyne(
+    /// Apply a single-mode continuous-variable `CvChannel` on `mode`.
+    fn apply_channel(
         mut slf: PyRefMut<'_, Self>,
-        phi: f64,
+        channel: PyCvChannel,
         mode: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.inner.measure_homodyne(phi, mode).map_err(to_py_err)?;
+        slf.inner
+            .apply_channel(channel.inner, mode)
+            .map_err(to_py_err)?;
         Ok(slf)
+    }
+
+    /// Apply a qubit Kraus `Channel` on `qubits`.
+    fn apply_qubit_channel<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        channel: PyRef<'py, PyChannel>,
+        qubits: Vec<usize>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner
+            .apply_qubit_channel(channel.inner.clone(), qubits)
+            .map_err(to_py_err)?;
+        Ok(slf)
+    }
+
+    fn measure_qubit(&mut self, qubit: usize) -> PyResult<PyMeasured> {
+        let m = self.inner.measure_qubit(qubit).map_err(to_py_err)?;
+        Ok(PyMeasured::from_slot(m))
+    }
+
+    fn measure_photons(&mut self, mode: usize) -> PyResult<PyMeasured> {
+        let m = self.inner.measure_photons(mode).map_err(to_py_err)?;
+        Ok(PyMeasured::from_slot(m))
+    }
+
+    fn measure_threshold(&mut self, mode: usize) -> PyResult<PyMeasured> {
+        let m = self.inner.measure_threshold(mode).map_err(to_py_err)?;
+        Ok(PyMeasured::from_slot(m))
+    }
+
+    fn measure_homodyne(&mut self, phi: CvArg, mode: usize) -> PyResult<PyMeasured> {
+        let m = self
+            .inner
+            .measure_homodyne(phi.to_arg(), mode)
+            .map_err(to_py_err)?;
+        Ok(PyMeasured::from_slot(m))
     }
 
     fn __repr__(&self) -> String {
@@ -4823,6 +4927,42 @@ impl PyHybridState {
         let Self { inner, rng } = self;
         py.detach(|| inner.measure_homodyne(phi, mode, rng))
             .map_err(to_py_err)
+    }
+
+    /// Apply one stochastic jump of a single-mode `CvChannel` on `mode`.
+    fn apply_channel<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        channel: PyCvChannel,
+        mode: usize,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let PyHybridState { inner, rng } = &mut *slf;
+        py.detach(|| inner.apply_channel(&channel.inner, mode, rng))
+            .map_err(to_py_err)?;
+        Ok(slf)
+    }
+
+    /// Apply one stochastic jump of a qubit Kraus `Channel` on `qubits`,
+    /// returning the sampled Kraus operator index.
+    fn apply_qubit_channel(
+        &mut self,
+        py: Python<'_>,
+        channel: PyRef<'_, PyChannel>,
+        qubits: Vec<usize>,
+    ) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        let ch = &channel.inner;
+        py.detach(|| inner.apply_qubit_channel(ch, &qubits, rng))
+            .map_err(to_py_err)
+    }
+
+    /// Convert to a unified mixed-dimension `Statevector` with
+    /// `dims = [2, …, 2, cutoff, …, cutoff]`.
+    fn to_statevector(&self, py: Python<'_>) -> PyResult<PyStatevector> {
+        let sv = py
+            .detach(|| self.inner.to_qudit_statevector())
+            .map_err(to_py_err)?;
+        Ok(PyStatevector::wrap_qudit(sv, self.rng.clone()))
     }
 
     fn __repr__(&self) -> String {
