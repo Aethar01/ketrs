@@ -713,7 +713,7 @@ fn try_combine(a: &Node, b: &Node, tol: f64) -> CombineResult {
                 qubits: qa,
             },
             Operation::Unitary2 {
-                matrix: mb,
+                matrix: _,
                 qubits: qb,
             },
         ) if (qa[0] == qb[0] && qa[1] == qb[1]) || (qa[0] == qb[1] && qa[1] == qb[0]) => {

@@ -13,16 +13,12 @@ use super::PeriodicMps;
 use crate::error::Error;
 use crate::mps::charges::{Charge, Charges, Groups, Label, Sectors};
 use crate::mps::linalg::{hermitian_evd, matmul};
-use crate::mps::symmetric::{BlockSvd, Keep, MAX_CHARGE_LEAK, block_qr_left, block_qr_right};
+use crate::mps::symmetric::{BlockSvd, Keep, block_qr_left, block_qr_right};
 use crate::mps::{Absorb, MpsOptions, Tensor, ZERO};
 use faer::{Mat, MatRef};
 use num_complex::Complex64 as C64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// Singular values below this times the norm are rounding error during
-/// `with_charges` conversion.
-const ZERO_SINGULAR: f64 = 1e-13;
 
 /// Conserved charges and bond sector tables of a symmetric [`PeriodicMps`].
 #[derive(Clone, Debug)]
@@ -449,7 +445,7 @@ impl PeriodicMps {
     /// dimension `χ₀ > 1` are unfolded across the seam into an exact sector
     /// decomposition and re-compressed.
     ///
-    /// Errors if more than [`MAX_CHARGE_LEAK`] of the norm squared lies outside
+    /// Errors if more than `1e-8` of the norm squared lies outside
     /// the dominant total-charge sector, if a charge has the wrong qubit count,
     /// or if the state is zero.
     pub fn with_charges(&self, charges: &[Charge]) -> Result<PeriodicMps, Error> {
@@ -691,10 +687,6 @@ impl PeriodicMps {
         worst
     }
 }
-
-/// Suppress unused-import warning when `MAX_CHARGE_LEAK` or `ZERO_SINGULAR`
-/// are referenced for doc/consistency.
-const _: (f64, f64) = (MAX_CHARGE_LEAK, ZERO_SINGULAR);
 
 /// Compute the strictly invertible block-diagonal eigendecomposition
 /// preconditioner `G = U Λ_c^{-1/2}` and `G^{-1} = Λ_c^{1/2} U†` of a Hermitian
