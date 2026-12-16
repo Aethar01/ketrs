@@ -133,20 +133,38 @@ impl From<Parameter> for Arg {
     }
 }
 
+impl Arg {
+    /// Fallible conversion from a discrete [`Angle`], returning an error for
+    /// multi-parameter linear sums that CV gate arguments do not represent.
+    pub fn try_from_angle(angle: &Angle) -> Result<Self, Error> {
+        match angle {
+            Angle::Value(v) => Ok(Arg::Value(*v)),
+            &Angle::Linear {
+                parameter,
+                scale,
+                offset,
+            } => Ok(Arg::Parameter {
+                parameter,
+                scale,
+                offset,
+            }),
+            Angle::LinearSum { .. } => Err(Error::InvalidArgument(
+                "CV gate arguments support at most one parameter per expression".into(),
+            )),
+        }
+    }
+}
+
+/// Converts a fixed or single-parameter [`Angle`] into a CV [`Arg`].
+///
+/// # Panics
+/// Panics if `angle` is an [`Angle::LinearSum`] involving two or more
+/// parameters; use [`Arg::try_from_angle`] when the expression may combine
+/// multiple parameters.
 impl From<Angle> for Arg {
     fn from(angle: Angle) -> Self {
-        match angle {
-            Angle::Value(v) => Arg::Value(v),
-            Angle::Linear {
-                parameter,
-                scale,
-                offset,
-            } => Arg::Parameter {
-                parameter,
-                scale,
-                offset,
-            },
-        }
+        Arg::try_from_angle(&angle)
+            .expect("CV gate arguments support at most one parameter per expression")
     }
 }
 

@@ -15,12 +15,95 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-/// Parameter binding attached directly to a node (without an op index).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Parameter binding attached directly to a node (without an op index):
+/// `Σ scaleᵢ·pᵢ + offset`.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParamBinding {
-    pub parameter: usize,
-    pub scale: f64,
+    /// Sorted `(parameter, scale)` pairs with nonzero scales.
+    pub terms: Vec<(usize, f64)>,
     pub offset: f64,
+}
+
+impl ParamBinding {
+    pub(crate) fn from_terms(
+        terms: impl IntoIterator<Item = (usize, f64)>,
+        offset: f64,
+        tol: f64,
+    ) -> Option<Self> {
+        let mut combined: Vec<(usize, f64)> = terms.into_iter().collect();
+        combined.sort_by_key(|&(p, _)| p);
+        let mut merged: Vec<(usize, f64)> = Vec::with_capacity(combined.len());
+        let mut i = 0;
+        while i < combined.len() {
+            let p = combined[i].0;
+            let mut sum = combined[i].1;
+            let mut max_abs = sum.abs();
+            let mut count = 1usize;
+            i += 1;
+            while i < combined.len() && combined[i].0 == p {
+                sum += combined[i].1;
+                max_abs = max_abs.max(combined[i].1.abs());
+                count += 1;
+                i += 1;
+            }
+            // Only drop tiny residuals caused by cancellation of multiple terms
+            // (or exact zeros), so legitimately small scales are preserved.
+            let cancelled = (count > 1 && sum.abs() <= tol * max_abs.max(1.0)) || sum == 0.0;
+            if !cancelled {
+                merged.push((p, sum));
+            }
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            Some(ParamBinding {
+                terms: merged,
+                offset,
+            })
+        }
+    }
+
+    pub(crate) fn scaled(&self, factor: f64) -> Self {
+        ParamBinding {
+            terms: self.terms.iter().map(|&(p, s)| (p, factor * s)).collect(),
+            offset: factor * self.offset,
+        }
+    }
+
+    pub(crate) fn with_added_offset(&self, delta: f64) -> Self {
+        ParamBinding {
+            terms: self.terms.clone(),
+            offset: self.offset + delta,
+        }
+    }
+
+    pub(crate) fn add(&self, other: &Self, tol: f64) -> Option<Self> {
+        Self::from_terms(
+            self.terms
+                .iter()
+                .copied()
+                .chain(other.terms.iter().copied()),
+            self.offset + other.offset,
+            tol,
+        )
+    }
+
+    pub(crate) fn is_zero(&self, tol: f64) -> bool {
+        self.terms.iter().all(|&(_, s)| s.abs() <= tol)
+    }
+
+    pub(crate) fn to_bindings(&self) -> Vec<Binding> {
+        self.terms
+            .iter()
+            .enumerate()
+            .map(|(i, &(parameter, scale))| Binding {
+                op: 0,
+                parameter,
+                scale,
+                offset: if i == 0 { self.offset } else { 0.0 },
+            })
+            .collect()
+    }
 }
 
 /// One operation in a unitary segment, with optional parameter binding.
@@ -42,20 +125,30 @@ pub(crate) struct Segment {
 
 impl Segment {
     pub(crate) fn from_circuit(circuit: &Circuit) -> Self {
-        let mut binding_of = vec![None; circuit.len()];
+        let mut terms_of: Vec<Vec<(usize, f64)>> = vec![Vec::new(); circuit.len()];
+        let mut offset_of: Vec<f64> = vec![0.0; circuit.len()];
         for b in circuit.bindings() {
-            binding_of[b.op] = Some(ParamBinding {
-                parameter: b.parameter,
-                scale: b.scale,
-                offset: b.offset,
-            });
+            terms_of[b.op].push((b.parameter, b.scale));
+            offset_of[b.op] += b.offset;
         }
+        let binding_of = terms_of.into_iter().zip(offset_of).map(|(terms, offset)| {
+            if terms.is_empty() {
+                None
+            } else {
+                ParamBinding::from_terms(terms, offset, 0.0)
+            }
+        });
         let nodes = circuit
             .ops()
             .iter()
             .cloned()
             .zip(binding_of)
-            .map(|(op, binding)| Node { op, binding })
+            .map(|(mut op, binding)| {
+                if let Some(ref b) = binding {
+                    set_op_angle(&mut op, b.offset);
+                }
+                Node { op, binding }
+            })
             .collect();
         Segment {
             n_qubits: circuit.n_qubits(),
@@ -73,13 +166,12 @@ impl Segment {
             out.parameter();
         }
         for node in self.nodes {
-            let binding = node.binding.map(|b| Binding {
-                op: 0,
-                parameter: b.parameter,
-                scale: b.scale,
-                offset: b.offset,
-            });
-            out.push_with_binding(node.op, binding);
+            let bindings = node
+                .binding
+                .as_ref()
+                .map(ParamBinding::to_bindings)
+                .unwrap_or_default();
+            out.push_with_bindings(node.op, bindings);
         }
         out
     }
@@ -195,8 +287,8 @@ pub(crate) fn canonicalize_and_remove_identities(seg: &mut Segment, tol: f64) ->
 
     for mut node in std::mem::take(&mut seg.nodes) {
         // Zero-scale parameter binding is actually a constant angle.
-        if let Some(b) = node.binding
-            && b.scale.abs() <= tol
+        if let Some(ref b) = node.binding
+            && b.is_zero(tol)
         {
             set_op_angle(&mut node.op, b.offset);
             node.binding = None;
@@ -914,34 +1006,11 @@ fn try_combine_rotations(a: &Node, b: &Node, tol: f64) -> Option<CombineResult> 
     }
 
     let extra_phase = pa + pb;
-    let combined_binding = match (a.binding, b.binding) {
+    let combined_binding = match (&a.binding, &b.binding) {
         (None, None) => None,
-        (Some(ba), None) => Some(ParamBinding {
-            parameter: ba.parameter,
-            scale: ba.scale,
-            offset: ba.offset + vb,
-        }),
-        (None, Some(bb)) => Some(ParamBinding {
-            parameter: bb.parameter,
-            scale: bb.scale,
-            offset: bb.offset + va,
-        }),
-        (Some(ba), Some(bb)) => {
-            if ba.parameter != bb.parameter {
-                return None;
-            }
-            let scale = ba.scale + bb.scale;
-            let offset = ba.offset + bb.offset;
-            if scale.abs() <= tol {
-                None // Parametric parts cancelled! Only constant `offset` remains.
-            } else {
-                Some(ParamBinding {
-                    parameter: ba.parameter,
-                    scale,
-                    offset,
-                })
-            }
-        }
+        (Some(ba), None) => Some(ba.with_added_offset(vb)),
+        (None, Some(bb)) => Some(bb.with_added_offset(va)),
+        (Some(ba), Some(bb)) => ba.add(bb, tol),
     };
 
     if let Some(binding) = combined_binding {
@@ -957,7 +1026,7 @@ fn try_combine_rotations(a: &Node, b: &Node, tol: f64) -> Option<CombineResult> 
     }
 
     // Both fixed (or parametric parts cancelled out).
-    let total = match (a.binding, b.binding) {
+    let total = match (&a.binding, &b.binding) {
         (Some(ba), Some(bb)) => ba.offset + bb.offset,
         _ => va + vb,
     };
@@ -1876,14 +1945,14 @@ fn apply_local_templates(seg: &mut Segment, basis: Basis, keep_real: bool, tol: 
             )
         {
             // Check if `mid` is Rz / Phase / Z / S / Sdg / T / Tdg on `t`.
-            let rz_info = match (&mid.op, mid.binding) {
+            let rz_info = match (&mid.op, &mid.binding) {
                 (
                     Operation::Gate {
                         gate: Gate::Rz(v),
                         target,
                     },
                     b,
-                ) if *target == t => Some((*v, 0.0, b)),
+                ) if *target == t => Some((*v, 0.0, b.clone())),
                 (
                     Operation::Gate {
                         gate: Gate::Phase(v),
@@ -2060,8 +2129,7 @@ fn conjugate_pauli_rotations(seg: &mut Segment, keep_real: bool) -> bool {
             if sign < 0.0 {
                 cur_theta = -cur_theta;
                 if let Some(b) = &mut cur_binding {
-                    b.scale = -b.scale;
-                    b.offset = -b.offset;
+                    *b = b.scaled(-1.0);
                 }
             }
             nodes[prev_idx] = None;

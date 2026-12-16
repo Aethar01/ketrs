@@ -47,7 +47,7 @@ pub(crate) fn lower_pauli_rotations(seg: &mut Segment, smart: bool, tol: f64) ->
                 Operation::PauliRotation { pauli, theta } => Some(PauliTerm {
                     pauli: pauli.clone(),
                     theta: *theta,
-                    binding: n.binding,
+                    binding: n.binding.clone(),
                 }),
                 Operation::Gate { gate, target } => {
                     let (p, theta) = match *gate {
@@ -60,7 +60,7 @@ pub(crate) fn lower_pauli_rotations(seg: &mut Segment, smart: bool, tol: f64) ->
                     Some(PauliTerm {
                         pauli,
                         theta,
-                        binding: n.binding,
+                        binding: n.binding.clone(),
                     })
                 }
                 _ => None,
@@ -220,40 +220,32 @@ fn partition_commuting_clusters(items: Vec<PauliTerm>, tol: f64) -> Vec<Vec<Paul
 fn merge_cluster_duplicates(cluster: Vec<PauliTerm>, tol: f64) -> Vec<PauliTerm> {
     let mut out: Vec<PauliTerm> = Vec::with_capacity(cluster.len());
     for term in cluster {
-        if let Some(existing) = out.iter_mut().find(|e| {
-            e.pauli == term.pauli
-                && match (e.binding, term.binding) {
-                    (None, None) | (Some(_), None) | (None, Some(_)) => true,
-                    (Some(a), Some(b)) => a.parameter == b.parameter,
-                }
-        }) {
-            match (existing.binding, term.binding) {
+        if let Some(existing) = out.iter_mut().find(|e| e.pauli == term.pauli) {
+            match (existing.binding.take(), term.binding) {
                 (None, None) => {
                     existing.theta = wrap_2pi(existing.theta + term.theta);
                 }
-                (Some(mut a), None) => {
-                    a.offset += term.theta;
-                    existing.theta = a.offset;
-                    existing.binding = Some(a);
+                (Some(a), None) => {
+                    let merged = a.with_added_offset(term.theta);
+                    existing.theta = merged.offset;
+                    existing.binding = Some(merged);
                 }
-                (None, Some(mut b)) => {
-                    b.offset += existing.theta;
-                    existing.theta = b.offset;
-                    existing.binding = Some(b);
+                (None, Some(b)) => {
+                    let merged = b.with_added_offset(existing.theta);
+                    existing.theta = merged.offset;
+                    existing.binding = Some(merged);
                 }
                 (Some(a), Some(b)) => {
-                    let scale = a.scale + b.scale;
                     let offset = a.offset + b.offset;
-                    if scale.abs() <= tol {
-                        existing.binding = None;
-                        existing.theta = wrap_2pi(offset);
-                    } else {
-                        existing.binding = Some(ParamBinding {
-                            parameter: a.parameter,
-                            scale,
-                            offset,
-                        });
-                        existing.theta = offset;
+                    match a.add(&b, tol) {
+                        None => {
+                            existing.binding = None;
+                            existing.theta = wrap_2pi(offset);
+                        }
+                        Some(merged) => {
+                            existing.theta = merged.offset;
+                            existing.binding = Some(merged);
+                        }
                     }
                 }
             }
@@ -276,7 +268,7 @@ fn emit_plain_ladder(node: &Node, out: &mut Vec<Node>) {
         return;
     }
     let order: Vec<(usize, Pauli)> = ops.to_vec();
-    emit_ordered_ladder(&order, *theta, node.binding, out);
+    emit_ordered_ladder(&order, *theta, node.binding.clone(), out);
 }
 
 /// Emit a single `PauliRotation` with qubits ordered to maximize outer edge
@@ -301,7 +293,7 @@ fn emit_aligned_ladder(
         };
         out.push(Node {
             op: Operation::Gate { gate, target: q },
-            binding: term.binding,
+            binding: term.binding.clone(),
         });
         return;
     }
@@ -337,7 +329,7 @@ fn emit_aligned_ladder(
     // adjacent ladders agree on their shared prefix order!
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let ordered: Vec<(usize, Pauli)> = scored.into_iter().map(|(_, q, p)| (q, p)).collect();
-    emit_ordered_ladder(&ordered, term.theta, term.binding, out);
+    emit_ordered_ladder(&ordered, term.theta, term.binding.clone(), out);
 }
 
 /// Emit basis changes + CNOT chain `q[0]->q[1]->...->q[w-1]` + `Rz(q[w-1])`
@@ -740,11 +732,7 @@ fn synth_cluster_clifford_graysynth(cluster: &[PauliTerm], tol: f64) -> Option<V
             continue;
         }
         let theta = s * cluster[j].theta;
-        let binding = cluster[j].binding.map(|b| ParamBinding {
-            parameter: b.parameter,
-            scale: s * b.scale,
-            offset: s * b.offset,
-        });
+        let binding = cluster[j].binding.as_ref().map(|b| b.scaled(s));
         if binding.is_none() && wrap_2pi(theta).abs() <= tol {
             continue;
         }
@@ -815,7 +803,7 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
                 row,
                 sign: 1.0,
                 theta: t.theta,
-                binding: t.binding,
+                binding: t.binding.clone(),
                 done: false,
             }
         })
@@ -913,56 +901,43 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
                     if terms[ib].done || terms[ia].row != terms[ib].row {
                         continue;
                     }
-                    let same_param = match (terms[ia].binding, terms[ib].binding) {
-                        (None, None) | (Some(_), None) | (None, Some(_)) => true,
-                        (Some(ba), Some(bb)) => ba.parameter == bb.parameter,
-                    };
-                    if !same_param {
-                        continue;
-                    }
                     let eff_a = terms[ia].sign * terms[ia].theta;
                     let eff_b = terms[ib].sign * terms[ib].theta;
-                    match (terms[ia].binding, terms[ib].binding) {
+                    let sign_a = terms[ia].sign;
+                    let sign_b = terms[ib].sign;
+                    let ba = terms[ia].binding.take();
+                    let bb = terms[ib].binding.take();
+                    match (ba, bb) {
                         (None, None) => {
                             terms[ia].sign = 1.0;
                             terms[ia].theta = wrap_2pi(eff_a + eff_b);
                         }
                         (Some(ba), None) => {
-                            let scale = terms[ia].sign * ba.scale;
-                            let offset = terms[ia].sign * ba.offset + eff_b;
+                            let merged = ba.scaled(sign_a).with_added_offset(eff_b);
                             terms[ia].sign = 1.0;
-                            terms[ia].theta = offset;
-                            terms[ia].binding = Some(ParamBinding {
-                                parameter: ba.parameter,
-                                scale,
-                                offset,
-                            });
+                            terms[ia].theta = merged.offset;
+                            terms[ia].binding = Some(merged);
                         }
                         (None, Some(bb)) => {
-                            let scale = terms[ib].sign * bb.scale;
-                            let offset = terms[ib].sign * bb.offset + eff_a;
+                            let merged = bb.scaled(sign_b).with_added_offset(eff_a);
                             terms[ia].sign = 1.0;
-                            terms[ia].theta = offset;
-                            terms[ia].binding = Some(ParamBinding {
-                                parameter: bb.parameter,
-                                scale,
-                                offset,
-                            });
+                            terms[ia].theta = merged.offset;
+                            terms[ia].binding = Some(merged);
                         }
                         (Some(ba), Some(bb)) => {
-                            let scale = terms[ia].sign * ba.scale + terms[ib].sign * bb.scale;
-                            let offset = terms[ia].sign * ba.offset + terms[ib].sign * bb.offset;
+                            let sa = ba.scaled(sign_a);
+                            let sb = bb.scaled(sign_b);
+                            let offset = sa.offset + sb.offset;
                             terms[ia].sign = 1.0;
-                            if scale.abs() <= tol {
-                                terms[ia].binding = None;
-                                terms[ia].theta = wrap_2pi(offset);
-                            } else {
-                                terms[ia].theta = offset;
-                                terms[ia].binding = Some(ParamBinding {
-                                    parameter: ba.parameter,
-                                    scale,
-                                    offset,
-                                });
+                            match sa.add(&sb, tol) {
+                                None => {
+                                    terms[ia].binding = None;
+                                    terms[ia].theta = wrap_2pi(offset);
+                                }
+                                Some(merged) => {
+                                    terms[ia].theta = merged.offset;
+                                    terms[ia].binding = Some(merged);
+                                }
                             }
                         }
                     }
@@ -990,11 +965,7 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
                         .unwrap();
                     let s = terms[j].sign;
                     let theta = s * terms[j].theta;
-                    let binding = terms[j].binding.map(|b| ParamBinding {
-                        parameter: b.parameter,
-                        scale: s * b.scale,
-                        offset: s * b.offset,
-                    });
+                    let binding = terms[j].binding.as_ref().map(|b| b.scaled(s));
                     terms[j].done = true;
                     if binding.is_some() || wrap_2pi(theta).abs() > tol {
                         let gate = match p {
@@ -1381,7 +1352,7 @@ fn graysynth(terms: &mut [ZTerm], qubits: &[usize], tol: f64) -> Vec<Node> {
                             gate: Gate::Rz(t.theta),
                             target: qubits[q],
                         },
-                        binding: t.binding,
+                        binding: t.binding.take(),
                     });
                 }
             }

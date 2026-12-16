@@ -1361,17 +1361,17 @@ impl Lowering {
         self.register(&self.cregs, operand, scope, line, "bit register")
     }
 
-    /// An angle: a number, or linear in one input parameter.
+    /// An angle: a number, or an affine combination of input parameters.
     fn angle(&self, e: &Ex, scope: &Scope, line: usize) -> Result<Angle, Error> {
         let constant = |a: Angle| match a {
             Angle::Value(v) => Ok(v),
-            _ => Err(error(line, "angle is not linear in one parameter")),
+            _ => Err(error(line, "angle is not linear in parameters")),
         };
         Ok(match e {
             Ex::Num(v) => Angle::Value(*v),
             Ex::Bool(b) => Angle::Value(*b as u8 as f64),
             Ex::Ident(name) => match name.as_str() {
-                _ if scope.values.contains_key(name) => scope.values[name],
+                _ if scope.values.contains_key(name) => scope.values[name].clone(),
                 _ if self.inputs.contains_key(name) => Angle::from(self.inputs[name]),
                 "pi" | "π" => Angle::Value(PI),
                 "tau" | "τ" => Angle::Value(TAU),
@@ -1382,32 +1382,11 @@ impl Lowering {
             Ex::Bin(op, a, b) => {
                 let (a, b) = (self.angle(a, scope, line)?, self.angle(b, scope, line)?);
                 match op {
-                    Op::Add | Op::Sub => {
-                        let b = if *op == Op::Sub { -b } else { b };
-                        match (a, b) {
-                            (x, Angle::Value(v)) | (Angle::Value(v), x) => x + v,
-                            (
-                                Angle::Linear {
-                                    parameter: p,
-                                    scale: s,
-                                    offset: o,
-                                },
-                                Angle::Linear {
-                                    parameter: q,
-                                    scale: t,
-                                    offset: u,
-                                },
-                            ) if p == q => Angle::Linear {
-                                parameter: p,
-                                scale: s + t,
-                                offset: o + u,
-                            },
-                            _ => return Err(error(line, "angle is not linear in one parameter")),
-                        }
-                    }
+                    Op::Add => a + b,
+                    Op::Sub => a - b,
                     Op::Mul => match (a, b) {
                         (x, Angle::Value(v)) | (Angle::Value(v), x) => x * v,
-                        _ => return Err(error(line, "angle is not linear in one parameter")),
+                        _ => return Err(error(line, "angle is not linear in parameters")),
                     },
                     Op::Div => a * (1.0 / constant(b)?),
                     Op::Pow => Angle::Value(constant(a)?.powf(constant(b)?)),
@@ -1635,30 +1614,35 @@ impl Lowering {
             }
             "rx" => {
                 arity(1, 1)?;
-                circ.rx(args[0], q[0]);
+                circ.rx(args[0].clone(), q[0]);
             }
             "ry" => {
                 arity(1, 1)?;
-                circ.ry(args[0], q[0]);
+                circ.ry(args[0].clone(), q[0]);
             }
             "rz" => {
                 arity(1, 1)?;
-                circ.rz(args[0], q[0]);
+                circ.rz(args[0].clone(), q[0]);
             }
             "p" | "phase" | "u1" => {
                 arity(1, 1)?;
-                circ.p(args[0], q[0]);
+                circ.p(args[0].clone(), q[0]);
             }
             "u2" => {
                 arity(2, 1)?;
-                circ.u(PI / 2.0, constant(args[0])?, constant(args[1])?, q[0]);
+                circ.u(
+                    PI / 2.0,
+                    constant(args[0].clone())?,
+                    constant(args[1].clone())?,
+                    q[0],
+                );
             }
             "u" | "U" | "u3" => {
                 arity(3, 1)?;
                 circ.u(
-                    constant(args[0])?,
-                    constant(args[1])?,
-                    constant(args[2])?,
+                    constant(args[0].clone())?,
+                    constant(args[1].clone())?,
+                    constant(args[2].clone())?,
                     q[0],
                 );
             }
@@ -1680,25 +1664,29 @@ impl Lowering {
             }
             "cp" | "cphase" | "cu1" => {
                 arity(1, 2)?;
-                circ.cp(args[0], q[0], q[1]);
+                circ.cp(args[0].clone(), q[0], q[1]);
             }
             "crx" => {
                 arity(1, 2)?;
-                circ.crx(args[0], q[0], q[1]);
+                circ.crx(args[0].clone(), q[0], q[1]);
             }
             "cry" => {
                 arity(1, 2)?;
-                circ.cry(args[0], q[0], q[1]);
+                circ.cry(args[0].clone(), q[0], q[1]);
             }
             "crz" => {
                 arity(1, 2)?;
-                circ.crz(args[0], q[0], q[1]);
+                circ.crz(args[0].clone(), q[0], q[1]);
             }
             "cu" => {
                 arity(4, 2)?;
                 let u = Gate::Unitary(
-                    u_matrix(constant(args[0])?, constant(args[1])?, constant(args[2])?)
-                        .map(|row| row.map(|x| x * C64::cis(constant(args[3]).unwrap_or(0.0)))),
+                    u_matrix(
+                        constant(args[0].clone())?,
+                        constant(args[1].clone())?,
+                        constant(args[2].clone())?,
+                    )
+                    .map(|row| row.map(|x| x * C64::cis(constant(args[3].clone()).unwrap_or(0.0)))),
                 );
                 circ.controlled(u, q[0], q[1]);
             }
@@ -1709,7 +1697,11 @@ impl Lowering {
             }
             "cu3" => {
                 arity(3, 2)?;
-                let u = u_matrix(constant(args[0])?, constant(args[1])?, constant(args[2])?);
+                let u = u_matrix(
+                    constant(args[0].clone())?,
+                    constant(args[1].clone())?,
+                    constant(args[2].clone())?,
+                );
                 circ.controlled(Gate::Unitary(u), q[0], q[1]);
             }
             "swap" => {
@@ -1718,19 +1710,19 @@ impl Lowering {
             }
             "rxx" => {
                 arity(1, 2)?;
-                circ.rxx(args[0], q[0], q[1]);
+                circ.rxx(args[0].clone(), q[0], q[1]);
             }
             "ryy" => {
                 arity(1, 2)?;
-                circ.ryy(args[0], q[0], q[1]);
+                circ.ryy(args[0].clone(), q[0], q[1]);
             }
             "rzz" => {
                 arity(1, 2)?;
-                circ.rzz(args[0], q[0], q[1]);
+                circ.rzz(args[0].clone(), q[0], q[1]);
             }
             "rzx" => {
                 arity(1, 2)?;
-                circ.rzx(args[0], q[0], q[1]);
+                circ.rzx(args[0].clone(), q[0], q[1]);
             }
             "ccx" | "toffoli" => {
                 arity(0, 3)?;
@@ -1798,7 +1790,7 @@ impl Lowering {
                         .params
                         .iter()
                         .cloned()
-                        .zip(args.iter().copied())
+                        .zip(args.iter().cloned())
                         .collect(),
                     qubits: def
                         .qubits

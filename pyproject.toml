@@ -28,6 +28,9 @@ Changelog = "https://github.com/Aethar01/ketrs/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 qiskit = ["qiskit>=1.0"]
 aer = ["qiskit>=1.0", "qiskit-aer"]
+jax = ["jax>=0.4.30"]
+torch = ["torch>=2.0"]
+pennylane = ["pennylane>=0.38"]
 
 [dependency-groups]
 dev = ["maturin>=1.9,<2", "pytest", "qiskit>=1.0", "qiskit-aer", "qiskit-qasm3-import", "scipy"]

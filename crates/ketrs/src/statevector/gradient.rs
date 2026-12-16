@@ -19,6 +19,7 @@ use crate::gate::Gate;
 use crate::observable::{Pauli, PauliMasks, PauliString, PauliSum};
 use crate::scalar::Scalar;
 use num_complex::Complex64 as C64;
+use rayon::prelude::*;
 use std::ops::Range;
 
 /// `G = coeff · Π_c |1⟩⟨1|_c ⊗ P`: a Pauli string restricted to basis states
@@ -282,6 +283,10 @@ fn backward_steps<T: Scalar>(circuit: &Circuit, bound: &Circuit) -> Result<Vec<S
     let n = bound.n_qubits();
     let mut steps = Vec::new();
     let mut segment = Circuit::new(n);
+    debug_assert!(
+        circuit.bindings().is_sorted_by_key(|b| b.op),
+        "Circuit bindings must be sorted by operation index"
+    );
     let mut bindings = circuit.bindings().iter().rev().peekable();
     for (k, op) in bound.ops().iter().enumerate().rev() {
         let mut terms = Vec::new();
@@ -456,5 +461,103 @@ impl<T: Scalar> DenseState<T> {
             &mut h_psi,
         )?;
         Ok((value, gradient))
+    }
+
+    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian row `∂⟨Hᵢ⟩/∂θ` for every observable
+    /// `Hᵢ` in `observables`, running the forward pass once and sharing the
+    /// backward uncomputation of `|ψ⟩` across all observables.
+    pub fn expectations_gradient(
+        &self,
+        circuit: &Circuit,
+        parameters: &[f64],
+        observables: &[&PauliSum],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        let bound = circuit.bind(parameters)?;
+        if bound.n_qubits() != self.n_qubits {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits,
+                found: bound.n_qubits(),
+            });
+        }
+        bound.check_unitary()?;
+        if observables.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if observables.len() == 1 {
+            let (v, g) = self.expectation_gradient(circuit, parameters, observables[0])?;
+            return Ok((vec![v], vec![g]));
+        }
+        let mut final_state = self.clone();
+        final_state.run(&bound)?;
+
+        let mut values = Vec::with_capacity(observables.len());
+        let mut lambdas: Vec<Vec<T>> = Vec::with_capacity(observables.len());
+        for &observable in observables {
+            let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
+            let mut h_psi = vec![T::ZERO; self.amps.len()];
+            op.apply(&final_state.amps, &mut h_psi);
+            values.push(dot(&final_state.amps, &h_psi).to_complex().re);
+            lambdas.push(h_psi);
+        }
+
+        let steps = backward_steps::<T>(circuit, &bound)?;
+        let mut gradients = vec![vec![0.0; parameters.len()]; observables.len()];
+        for step in &steps {
+            match step {
+                Step::Overlap(g, terms) => {
+                    for (lambda, grad) in lambdas.iter().zip(&mut gradients) {
+                        let ov = g.overlap(lambda, &final_state.amps);
+                        for &(parameter, scale) in terms {
+                            grad[parameter] += scale * ov.im;
+                        }
+                    }
+                }
+                Step::Apply(op) => {
+                    op.apply(&mut final_state.amps);
+                    for lambda in &mut lambdas {
+                        op.apply(lambda);
+                    }
+                }
+            }
+        }
+        Ok((values, gradients))
+    }
+
+    /// Evaluate [`expectation_gradient`](Self::expectation_gradient) over a
+    /// batch of parameter vectors in parallel, compiling `observable` once.
+    pub fn expectation_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        observable: &PauliSum,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
+        let results: Result<Vec<(f64, Vec<f64>)>, Error> = parameters_batch
+            .par_iter()
+            .map(|&parameters| {
+                let bound = circuit.bind(parameters)?;
+                let mut final_state = self.clone();
+                final_state.run(&bound)?;
+                let mut h_psi = vec![T::ZERO; self.amps.len()];
+                op.apply(&final_state.amps, &mut h_psi);
+                let value = dot(&final_state.amps, &h_psi).to_complex().re;
+                let gradient = adjoint_gradient_in_place(
+                    circuit,
+                    &bound,
+                    parameters.len(),
+                    &mut final_state.amps,
+                    &mut h_psi,
+                )?;
+                Ok((value, gradient))
+            })
+            .collect();
+        let results = results?;
+        let mut values = Vec::with_capacity(results.len());
+        let mut grads = Vec::with_capacity(results.len());
+        for (v, g) in results {
+            values.push(v);
+            grads.push(g);
+        }
+        Ok((values, grads))
     }
 }

@@ -20,8 +20,8 @@ struct Block {
     len: usize,
     /// Left as it is: nothing may join it.
     frozen: bool,
-    /// The parameter binding of a frozen parametric operation.
-    binding: Option<Binding>,
+    /// The parameter bindings of a frozen parametric operation.
+    bindings: Vec<Binding>,
 }
 
 enum BlockKind {
@@ -54,7 +54,7 @@ impl Block {
             first: op.clone(),
             len: 1,
             frozen,
-            binding: None,
+            bindings: Vec::new(),
         }
     }
 
@@ -140,35 +140,36 @@ impl Circuit {
             i.filter(|&i| blocks[i].as_ref().is_some_and(|b| !b.frozen))
         };
 
-        let mut binding_of = vec![None; self.len()];
-        for b in self.bindings() {
-            binding_of[b.op] = Some(*b);
+        let mut bindings_of: Vec<Vec<Binding>> = vec![Vec::new(); self.len()];
+        for &b in self.bindings() {
+            bindings_of[b.op].push(b);
         }
         let dims = self.dims();
         for (i, op) in self.ops().iter().enumerate() {
-            let binding = binding_of[i];
-            let new_block = |frozen| {
+            let op_bindings = std::mem::take(&mut bindings_of[i]);
+            let is_parametric = !op_bindings.is_empty();
+            let make_block = |frozen| {
                 let mut block = Block::new(op, frozen);
-                block.binding = binding;
+                block.bindings = op_bindings.clone();
                 block
             };
             let span = small_qubits(op, dims);
             // Larger operations, ops touching d != 2 sites, identity rotations
             // acting on no qubit, and parametric operations are kept as they are.
-            let fuse = !matches!(span, QubitSpan::Other) && binding.is_none() && eligible(op);
+            let fuse = !matches!(span, QubitSpan::Other) && !is_parametric && eligible(op);
             match span {
                 QubitSpan::Other => {
                     for q in op.qubits() {
                         last[q] = Some(blocks.len());
                     }
-                    blocks.push(Some(new_block(true)));
+                    blocks.push(Some(make_block(true)));
                 }
                 QubitSpan::One(q) => {
                     if fuse && let Some(i) = open(&blocks, last[q]) {
                         blocks[i].as_mut().expect("live block").push(op);
                     } else {
                         last[q] = Some(blocks.len());
-                        blocks.push(Some(new_block(!fuse)));
+                        blocks.push(Some(make_block(!fuse)));
                     }
                 }
                 QubitSpan::Two(a, b) => {
@@ -179,7 +180,7 @@ impl Circuit {
                         blocks[i].as_mut().expect("live block").push(op);
                         continue;
                     }
-                    let mut block = new_block(!fuse);
+                    let mut block = make_block(!fuse);
                     for q in [a, b] {
                         if fuse
                             && let Some(i) = open(&blocks, last[q])
@@ -200,8 +201,8 @@ impl Circuit {
 
         let mut fused = self.empty_like();
         for block in blocks.into_iter().flatten() {
-            let binding = block.binding;
-            fused.push_with_binding(block.into_operation(), binding);
+            let op_bindings = block.bindings.clone();
+            fused.push_with_bindings(block.into_operation(), op_bindings);
         }
         fused
     }

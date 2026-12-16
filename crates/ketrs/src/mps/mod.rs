@@ -25,6 +25,7 @@ mod envs;
 mod expand;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod gradient;
 mod layers;
 pub(crate) mod linalg;
 mod measure;

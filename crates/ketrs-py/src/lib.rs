@@ -98,8 +98,10 @@ use ketrs::{
     PauliString, PauliSum, QuditMpo, QuditStatevector, RealStatevector, RealStatevector32, Scalar,
     SparseOperator, Statevector, Statevector32,
 };
-use numpy::{PyArray1, PyReadonlyArray1, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyValueError, PyZeroDivisionError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
 use rand::rngs::StdRng;
@@ -129,80 +131,197 @@ pub(crate) fn is_writeable<T: numpy::Element, D: numpy::ndarray::Dimension>(
     }
 }
 
-/// A circuit parameter, or a linear form `scale·θ + offset` of one, as made
-/// by `Circuit.parameter()` and arithmetic such as `2 * theta + 0.5`.
+/// Return type for batched and multi-observable gradient queries: `(values, grads)`.
+pub(crate) type ValuesAndGrads<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
+
+/// Flatten a `rows × n_params` gradient matrix into a 2-D NumPy array.
+pub(crate) fn grads_to_array2<'py>(
+    py: Python<'py>,
+    grads: Vec<Vec<f64>>,
+    n_params: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let rows = grads.len();
+    let mut flat = Vec::with_capacity(rows * n_params);
+    for row in grads {
+        flat.extend(row);
+    }
+    PyArray1::from_vec(py, flat).reshape([rows, n_params])
+}
+
+/// Extract a 2-D batch of parameter vectors from a NumPy array or nested
+/// sequence of floats, validating that the trailing dimension matches
+/// `expected_cols` even for empty `(0, cols)` batches.
+pub(crate) fn extract_params_batch(
+    obj: &Bound<'_, PyAny>,
+    expected_cols: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let shape = arr.shape();
+        let rows = shape[0];
+        let cols = shape[1];
+        if cols != expected_cols {
+            return Err(PyValueError::new_err(format!(
+                "circuit has {expected_cols} parameters, got batch with {cols} columns"
+            )));
+        }
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for c in 0..cols {
+                row.push(view[(r, c)]);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    let rows = obj.extract::<Vec<Vec<f64>>>()?;
+    for row in &rows {
+        if row.len() != expected_cols {
+            return Err(PyValueError::new_err(format!(
+                "circuit has {expected_cols} parameters, got {} values",
+                row.len()
+            )));
+        }
+    }
+    Ok(rows)
+}
+
+/// A circuit parameter, or an affine combination `Σ scaleᵢ·θᵢ + offset`, as
+/// made by `Circuit.parameter()` and arithmetic such as `2 * a - 0.5 * b + 0.1`.
 #[pyclass(name = "Parameter", module = "ketrs", frozen, from_py_object)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct PyParameter {
-    pub(crate) parameter: Parameter,
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
+    pub(crate) expr: Angle,
+}
+
+/// Operand accepted by `Parameter` addition/subtraction: a float or another
+/// `Parameter`.
+#[derive(FromPyObject)]
+enum ParamOrFloat {
+    Float(f64),
+    Param(PyParameter),
+}
+
+impl ParamOrFloat {
+    fn into_angle(self) -> Angle {
+        match self {
+            ParamOrFloat::Float(v) => Angle::Value(v),
+            ParamOrFloat::Param(p) => p.expr,
+        }
+    }
 }
 
 impl PyParameter {
-    pub(crate) fn angle(&self) -> Angle {
-        Angle::Linear {
-            parameter: self.parameter,
-            scale: self.scale,
-            offset: self.offset,
+    pub(crate) fn from_param(parameter: Parameter) -> Self {
+        PyParameter {
+            expr: Angle::from(parameter),
         }
     }
 
-    fn with(&self, scale: f64, offset: f64) -> Self {
-        PyParameter {
-            parameter: self.parameter,
-            scale,
-            offset,
-        }
+    pub(crate) fn angle(&self) -> Angle {
+        self.expr.clone()
     }
 }
 
 #[pymethods]
 impl PyParameter {
-    /// Position of this parameter's value in `Circuit.bind`.
+    /// Position of this parameter's value in `Circuit.bind` (single-parameter
+    /// expressions only).
     #[getter]
-    fn index(&self) -> usize {
-        self.parameter.index()
+    fn index(&self) -> PyResult<usize> {
+        match &self.expr {
+            Angle::Linear { parameter, .. } => Ok(parameter.index()),
+            Angle::Value(_) => Err(PyValueError::new_err(
+                "constant parameter expression has no single index; inspect `.terms`",
+            )),
+            Angle::LinearSum { .. } => Err(PyValueError::new_err(
+                "multi-parameter expression has no single index; inspect `.terms`",
+            )),
+        }
     }
+    /// Multiplier on the parameter (single-parameter expressions only).
     #[getter]
-    fn scale(&self) -> f64 {
-        self.scale
+    fn scale(&self) -> PyResult<f64> {
+        match &self.expr {
+            Angle::Linear { scale, .. } => Ok(*scale),
+            Angle::Value(_) => Ok(0.0),
+            Angle::LinearSum { .. } => Err(PyValueError::new_err(
+                "multi-parameter expression has no single scale; inspect `.terms`",
+            )),
+        }
     }
+    /// Constant offset added to the linear expression.
     #[getter]
     fn offset(&self) -> f64 {
-        self.offset
+        self.expr.offset()
+    }
+    /// All `(parameter_index, scale)` terms sorted by parameter index.
+    #[getter]
+    fn terms(&self) -> Vec<(usize, f64)> {
+        self.expr
+            .terms()
+            .into_iter()
+            .map(|(p, s)| (p.index(), s))
+            .collect()
     }
     fn __mul__(&self, k: f64) -> Self {
-        self.with(self.scale * k, self.offset * k)
+        PyParameter {
+            expr: self.expr.clone() * k,
+        }
     }
     fn __rmul__(&self, k: f64) -> Self {
         self.__mul__(k)
     }
-    fn __truediv__(&self, k: f64) -> Self {
-        self.__mul__(1.0 / k)
+    fn __truediv__(&self, k: f64) -> PyResult<Self> {
+        if k == 0.0 {
+            return Err(PyZeroDivisionError::new_err("division by zero"));
+        }
+        Ok(PyParameter {
+            expr: self.expr.clone() / k,
+        })
     }
-    fn __add__(&self, k: f64) -> Self {
-        self.with(self.scale, self.offset + k)
+    fn __add__(&self, other: ParamOrFloat) -> Self {
+        PyParameter {
+            expr: self.expr.clone() + other.into_angle(),
+        }
     }
-    fn __radd__(&self, k: f64) -> Self {
-        self.__add__(k)
+    fn __radd__(&self, other: ParamOrFloat) -> Self {
+        PyParameter {
+            expr: other.into_angle() + self.expr.clone(),
+        }
     }
-    fn __sub__(&self, k: f64) -> Self {
-        self.__add__(-k)
+    fn __sub__(&self, other: ParamOrFloat) -> Self {
+        PyParameter {
+            expr: self.expr.clone() - other.into_angle(),
+        }
     }
-    fn __rsub__(&self, k: f64) -> Self {
-        self.with(-self.scale, k - self.offset)
+    fn __rsub__(&self, other: ParamOrFloat) -> Self {
+        PyParameter {
+            expr: other.into_angle() - self.expr.clone(),
+        }
     }
     fn __neg__(&self) -> Self {
-        self.__mul__(-1.0)
+        PyParameter {
+            expr: -self.expr.clone(),
+        }
     }
     fn __repr__(&self) -> String {
-        format!(
-            "{}·θ{} + {}",
-            self.scale,
-            self.parameter.index(),
-            self.offset
-        )
+        match &self.expr {
+            Angle::Value(v) => format!("{v}"),
+            Angle::Linear {
+                parameter,
+                scale,
+                offset,
+            } => format!("{scale}·θ{} + {offset}", parameter.index()),
+            Angle::LinearSum { terms, offset } => {
+                let parts: Vec<String> = terms
+                    .iter()
+                    .map(|(p, s)| format!("{s}·θ{}", p.index()))
+                    .collect();
+                format!("{} + {offset}", parts.join(" + "))
+            }
+        }
     }
 }
 
@@ -354,16 +473,19 @@ impl PyCircuit {
             }
         }
         let angle = angle.angle();
-        if let Angle::Linear { parameter, .. } = angle {
+        let terms = angle.terms();
+        if !terms.is_empty() {
             if !all_qubit && !allow_qudit {
                 return Err(PyValueError::new_err(
                     "parametric angles are not supported for this operation on qudit sites",
                 ));
             }
-            if parameter.index() >= slf.inner.n_parameters() {
-                return Err(PyValueError::new_err(
-                    "parameter does not belong to this circuit",
-                ));
+            for (parameter, _) in &terms {
+                if parameter.index() >= slf.inner.n_parameters() {
+                    return Err(PyValueError::new_err(
+                        "parameter does not belong to this circuit",
+                    ));
+                }
             }
         } else if let Angle::Value(v) = angle
             && !all_qubit
@@ -658,13 +780,9 @@ impl PyCircuit {
     }
 
     /// Create a new parameter, usable as any rotation angle (also as
-    /// `2 * theta + 0.5` and similar).
+    /// `2 * a - 0.5 * b + 0.1` and similar).
     fn parameter(&mut self) -> PyParameter {
-        PyParameter {
-            parameter: self.inner.parameter(),
-            scale: 1.0,
-            offset: 0.0,
-        }
+        PyParameter::from_param(self.inner.parameter())
     }
 
     /// Create `n` new parameters.
@@ -2371,6 +2489,108 @@ impl PyStatevector {
         let (value, gradient) = dispatch!(State, state, s => py.detach(|| s.expectation_gradient(circ, &parameters, &sum)))
             .map_err(to_py_err)?;
         Ok((value, PyArray1::from_vec(py, gradient)))
+    }
+
+    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian `(m, p)` for every observable in
+    /// `observables`, running the forward pass once and sharing the backward
+    /// uncomputation of `|ψ⟩`.
+    fn expectations_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters: Vec<f64>,
+        observables: Vec<Observable>,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let circ = &circuit.inner;
+        let use_qudit = matches!(self.state, SvInner::Qudit(_))
+            || !circ.is_qubit_only()
+            || observables.iter().any(|o| {
+                matches!(o, Observable::Mpo(_))
+                    || matches!(o, Observable::Op(op) if op.inner.as_pauli_sum().is_none())
+            });
+        let n_params = parameters.len();
+        if use_qudit {
+            let dims = self.state.dims();
+            let mpos: Vec<QuditMpo> = observables
+                .into_iter()
+                .map(|o| o.into_mpo(py, &dims))
+                .collect::<PyResult<_>>()?;
+            let mpo_refs: Vec<&QuditMpo> = mpos.iter().collect();
+            let (values, grads) = py
+                .detach(|| {
+                    self.state
+                        .to_qudit()
+                        .expectations_gradient(circ, &parameters, &mpo_refs)
+                })
+                .map_err(to_py_err)?;
+            return Ok((
+                PyArray1::from_vec(py, values),
+                grads_to_array2(py, grads, n_params)?,
+            ));
+        }
+        let SvInner::Qubit(ref state) = self.state else {
+            unreachable!()
+        };
+        let sums: Vec<PauliSum> = observables
+            .into_iter()
+            .map(Observable::into_sum)
+            .collect::<PyResult<_>>()?;
+        let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+        let (values, grads) = dispatch!(State, state, s => {
+            py.detach(|| s.expectations_gradient(circ, &parameters, &sum_refs))
+        })
+        .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
+    }
+
+    /// Evaluate `expectation_gradient` over a 2-D batch `(b, p)` of parameter
+    /// vectors in parallel, returning `(values, grads)` with shapes `(b,)` and
+    /// `(b, p)`.
+    fn expectation_gradient_batch<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters_batch: &Bound<'_, PyAny>,
+        observable: Observable,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let circ = &circuit.inner;
+        let n_params = circ.n_parameters();
+        let batch = extract_params_batch(parameters_batch, n_params)?;
+        let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+        let use_qudit = matches!(self.state, SvInner::Qudit(_))
+            || !circ.is_qubit_only()
+            || matches!(observable, Observable::Mpo(_))
+            || matches!(&observable, Observable::Op(o) if o.inner.as_pauli_sum().is_none());
+        if use_qudit {
+            let dims = self.state.dims();
+            let mpo = observable.into_mpo(py, &dims)?;
+            let (values, grads) = py
+                .detach(|| {
+                    self.state
+                        .to_qudit()
+                        .expectation_gradient_batch(circ, &batch_refs, &mpo)
+                })
+                .map_err(to_py_err)?;
+            return Ok((
+                PyArray1::from_vec(py, values),
+                grads_to_array2(py, grads, n_params)?,
+            ));
+        }
+        let SvInner::Qubit(ref state) = self.state else {
+            unreachable!()
+        };
+        let sum = observable.into_sum()?;
+        let (values, grads) = dispatch!(State, state, s => {
+            py.detach(|| s.expectation_gradient_batch(circ, &batch_refs, &sum))
+        })
+        .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
     }
 
     /// Gradient of a real loss L of the output of `circuit`:

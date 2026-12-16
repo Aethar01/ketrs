@@ -385,22 +385,24 @@ def _append_pauli_evolution(circ: Circuit, op: Instruction, qubits: list[int]) -
 
 
 def _angle(value, parameters: dict) -> float | Parameter:
-    """A number, or a ketrs parameter form for an expression linear in one
-    Qiskit parameter."""
+    """A number, or a ketrs parameter form for an expression affine in
+    circuit parameters."""
     try:
         return float(value)
     except TypeError:
         pass
     free = list(value.parameters)
-    if len(free) != 1 or free[0] not in parameters:
-        raise ValueError(f"angle {value} must depend on exactly one circuit parameter")
-    (p,) = free
+    if not free or any(p not in parameters for p in free):
+        raise ValueError(f"angle {value} depends on unknown parameters")
     try:
-        scale = float(value.gradient(p))
-        offset = float(value.assign(p, 0.0))
-    except TypeError:
-        raise ValueError(f"angle {value} is not linear in {p}") from None
-    return scale * parameters[p] + offset
+        scales = [float(value.gradient(p)) for p in free]
+        offset = float(value.bind({p: 0.0 for p in free}))
+    except (TypeError, ZeroDivisionError):
+        raise ValueError(f"angle {value} is not linear in circuit parameters") from None
+    expr: float | Parameter = offset
+    for p, scale in zip(free, scales):
+        expr = expr + scale * parameters[p]
+    return expr
 
 
 def _float(value) -> float:

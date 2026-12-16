@@ -73,6 +73,66 @@ impl GpuStatevector {
         sweep(circuit, parameters, psi, lambda)
     }
 
+    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its gradient for every observable `Hᵢ` in
+    /// `observables`, running the forward pass once on the GPU.
+    pub fn expectations_gradient(
+        &self,
+        circuit: &Circuit,
+        parameters: &[f64],
+        observables: &[&PauliSum],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        let bound = circuit.bind(parameters)?;
+        if bound.n_qubits() != self.n_qubits {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits,
+                found: bound.n_qubits(),
+            });
+        }
+        bound.check_unitary()?;
+        if observables.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut final_psi = self.try_clone()?;
+        final_psi.run(&bound)?;
+        let mut final_psi = Some(final_psi);
+        let mut values = Vec::with_capacity(observables.len());
+        let mut grads = Vec::with_capacity(observables.len());
+        let last = observables.len() - 1;
+        for (i, &observable) in observables.iter().enumerate() {
+            let lambda = final_psi
+                .as_mut()
+                .expect("live final_psi")
+                .apply_pauli_sum(observable)?;
+            let psi_i = if i == last {
+                final_psi.take().expect("live final_psi")
+            } else {
+                final_psi.as_ref().expect("live final_psi").try_clone()?
+            };
+            let (v, g) = sweep(circuit, parameters, psi_i, lambda)?;
+            values.push(v);
+            grads.push(g);
+        }
+        Ok((values, grads))
+    }
+
+    /// Evaluate [`expectation_gradient`](Self::expectation_gradient) over a
+    /// batch of parameter vectors on the GPU.
+    pub fn expectation_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        observable: &PauliSum,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        let mut values = Vec::with_capacity(parameters_batch.len());
+        let mut grads = Vec::with_capacity(parameters_batch.len());
+        for &parameters in parameters_batch {
+            let (v, g) = self.expectation_gradient(circuit, parameters, observable)?;
+            values.push(v);
+            grads.push(g);
+        }
+        Ok((values, grads))
+    }
+
     /// Gradient of a real loss `L` of the output of `circuit`, by adjoint
     /// differentiation on the GPU: `final_state` is `circuit` bound to
     /// `parameters` applied to some initial state, and `cotangent` is
@@ -304,6 +364,10 @@ fn sweep(
         }
     };
 
+    debug_assert!(
+        circuit.bindings().is_sorted_by_key(|b| b.op),
+        "Circuit bindings must be sorted by operation index"
+    );
     let mut bindings = circuit.bindings().iter().rev().peekable();
     for (k, op) in bound.ops().iter().enumerate().rev() {
         let mut terms = Vec::new();

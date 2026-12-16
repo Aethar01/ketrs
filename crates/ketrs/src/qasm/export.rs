@@ -57,15 +57,17 @@ impl Writer {
         if circuit.global_phase() != 0.0 {
             self.line(depth, &format!("gphase({});", num(circuit.global_phase())));
         }
-        let bindings: HashMap<usize, Binding> =
-            circuit.bindings().iter().map(|b| (b.op, *b)).collect();
+        let mut bindings: HashMap<usize, Vec<Binding>> = HashMap::new();
+        for &b in circuit.bindings() {
+            bindings.entry(b.op).or_default().push(b);
+        }
         let mut instructions = circuit.instructions().iter().peekable();
         for (k, op) in circuit.ops().iter().enumerate() {
             while let Some((_, instruction)) = instructions.next_if(|(at, _)| *at <= k) {
                 self.instruction(instruction, depth)?;
             }
             let angle = |value: f64| match bindings.get(&k) {
-                Some(b) => linear(b),
+                Some(bs) => linear(bs),
                 None => num(value),
             };
             self.operation(op, &angle, depth);
@@ -380,18 +382,27 @@ fn num(v: f64) -> String {
     format!("{v:?}")
 }
 
-/// `scale·p + offset`.
-fn linear(b: &Binding) -> String {
-    let p = format!("p{}", b.parameter);
-    let term = if b.scale == 1.0 {
-        p
+/// `Σ scaleᵢ·pᵢ + offset`.
+fn linear(bs: &[Binding]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(bs.len() + 1);
+    let mut offset = 0.0;
+    for b in bs {
+        offset += b.offset;
+        let p = format!("p{}", b.parameter);
+        let term = if b.scale == 1.0 {
+            p
+        } else {
+            format!("{} * {p}", num(b.scale))
+        };
+        parts.push(term);
+    }
+    if offset != 0.0 {
+        parts.push(num(offset));
+    }
+    if parts.is_empty() {
+        num(0.0)
     } else {
-        format!("{} * {p}", num(b.scale))
-    };
-    if b.offset == 0.0 {
-        term
-    } else {
-        format!("{term} + {}", num(b.offset))
+        parts.join(" + ")
     }
 }
 

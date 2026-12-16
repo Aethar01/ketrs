@@ -1,12 +1,13 @@
 //! Python bindings for matrix product states.
 
 use super::{
-    CircuitSpec, Observable, PyCircuit, PyStatevector, State, clbit_counts, maybe_lower_circuit,
-    qudit, rng_from_seed, to_py_err,
+    CircuitSpec, Observable, PyCircuit, PyStatevector, State, ValuesAndGrads, clbit_counts,
+    extract_params_batch, grads_to_array2, maybe_lower_circuit, qudit, rng_from_seed, to_py_err,
 };
 use ketrs::{
-    Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PeriodicMps, QuditDmrgOptions,
-    QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions, Statevector,
+    Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PauliSum, PeriodicMps,
+    QuditDmrgOptions, QuditMps, QuditStatevector, QuditTdvpOptions, QuditTdvpStepOptions,
+    Statevector,
 };
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
@@ -1079,6 +1080,87 @@ impl PyMps {
         let q = py.detach(|| self.inner.as_qudit_clone())?;
         let mpo = observable.into_mpo(py, &q.dims())?;
         py.detach(|| q.expectation_complex(&mpo)).map_err(to_py_err)
+    }
+
+    /// `⟨ψ(θ)|H|ψ(θ)⟩` and its exact parameter-shift gradient, where `ψ(θ)` is
+    /// `circuit` bound to `parameters` applied to this MPS (which is unchanged).
+    fn expectation_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters: Vec<f64>,
+        observable: Observable,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let MpsInner::Qubit(ref mps) = self.inner else {
+            return Err(PyValueError::new_err(
+                "expectation_gradient on MPS currently requires a qubit (d = 2) MPS",
+            ));
+        };
+        let sum = observable.into_sum()?;
+        let circ = &circuit.inner;
+        let (value, gradient) = py
+            .detach(|| mps.expectation_gradient(circ, &parameters, &sum))
+            .map_err(to_py_err)?;
+        Ok((value, PyArray1::from_vec(py, gradient)))
+    }
+
+    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian `(m, p)` for every observable in
+    /// `observables`, reusing every shifted MPS across all observables.
+    fn expectations_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters: Vec<f64>,
+        observables: Vec<Observable>,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let MpsInner::Qubit(ref mps) = self.inner else {
+            return Err(PyValueError::new_err(
+                "expectations_gradient on MPS currently requires a qubit (d = 2) MPS",
+            ));
+        };
+        let sums: Vec<PauliSum> = observables
+            .into_iter()
+            .map(Observable::into_sum)
+            .collect::<PyResult<_>>()?;
+        let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+        let n_params = parameters.len();
+        let circ = &circuit.inner;
+        let (values, grads) = py
+            .detach(|| mps.expectations_gradient(circ, &parameters, &sum_refs))
+            .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
+    }
+
+    /// Evaluate `expectation_gradient` over a 2-D batch `(b, p)` of parameter
+    /// vectors in parallel, returning `(values, grads)` with shapes `(b,)` and
+    /// `(b, p)`.
+    fn expectation_gradient_batch<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters_batch: &Bound<'_, PyAny>,
+        observable: Observable,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let MpsInner::Qubit(ref mps) = self.inner else {
+            return Err(PyValueError::new_err(
+                "expectation_gradient_batch on MPS currently requires a qubit (d = 2) MPS",
+            ));
+        };
+        let circ = &circuit.inner;
+        let n_params = circ.n_parameters();
+        let batch = extract_params_batch(parameters_batch, n_params)?;
+        let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+        let sum = observable.into_sum()?;
+        let (values, grads) = py
+            .detach(|| mps.expectation_gradient_batch(circ, &batch_refs, &sum))
+            .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
     }
 
     /// Exact single-site diagonal probabilities `p_i(s)` at every site.

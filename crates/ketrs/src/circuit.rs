@@ -460,8 +460,31 @@ impl Operation {
         Ok(())
     }
 
+    /// Return the rotation angle of a parametrisable operation, if any.
+    pub(crate) fn angle(&self) -> Option<f64> {
+        match self {
+            Operation::Gate { gate, .. }
+            | Operation::Controlled { gate, .. }
+            | Operation::MultiControlled { gate, .. } => match *gate {
+                Gate::Rx(v) | Gate::Ry(v) | Gate::Rz(v) | Gate::Phase(v) => Some(v),
+                _ => None,
+            },
+            Operation::PauliRotation { theta, .. } | Operation::QuditRotation { theta, .. } => {
+                Some(*theta)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return a copy of this operation with its rotation angle replaced by `value`.
+    pub(crate) fn with_angle(&self, value: f64) -> Operation {
+        let mut op = self.clone();
+        op.set_angle(value);
+        op
+    }
+
     /// Replace the rotation angle of a parametrisable operation.
-    fn set_angle(&mut self, value: f64) {
+    pub(crate) fn set_angle(&mut self, value: f64) {
         match self {
             Operation::Gate { gate, .. }
             | Operation::Controlled { gate, .. }
@@ -958,15 +981,17 @@ impl Circuit {
         }
     }
 
-    /// Append a valid operation, keeping its parameter binding if any.
-    pub(crate) fn push_with_binding(&mut self, op: Operation, binding: Option<Binding>) {
+    /// Append a valid operation, keeping all its parameter bindings if any.
+    pub(crate) fn push_with_bindings(
+        &mut self,
+        op: Operation,
+        bindings: impl IntoIterator<Item = Binding>,
+    ) {
         op.validate_dims(&self.dims)
             .expect("operation uses the circuit's sites");
-        if let Some(b) = binding {
-            self.bindings.push(Binding {
-                op: self.ops.len(),
-                ..b
-            });
+        let idx = self.ops.len();
+        for b in bindings {
+            self.bindings.push(Binding { op: idx, ..b });
         }
         self.ops.push(op);
     }
@@ -980,9 +1005,21 @@ impl Circuit {
                 values.len()
             )));
         }
+        debug_assert!(
+            self.bindings.is_sorted_by_key(|b| b.op),
+            "Circuit bindings must be sorted by operation index"
+        );
         let mut ops = self.ops.clone();
-        for b in &self.bindings {
-            ops[b.op].set_angle(b.scale * values[b.parameter] + b.offset);
+        let mut i = 0;
+        while i < self.bindings.len() {
+            let op_idx = self.bindings[i].op;
+            let mut angle = 0.0;
+            while i < self.bindings.len() && self.bindings[i].op == op_idx {
+                let b = &self.bindings[i];
+                angle += b.scale * values[b.parameter] + b.offset;
+                i += 1;
+            }
+            ops[op_idx].set_angle(angle);
         }
         // Branches share the parameters, by index.
         let instructions = self
@@ -1302,6 +1339,26 @@ impl Circuit {
                 });
                 self
             }
+            Angle::LinearSum { terms, offset } => {
+                for &(parameter, _) in &terms {
+                    assert!(
+                        parameter.0 < self.n_parameters,
+                        "parameter {} does not belong to this circuit",
+                        parameter.0
+                    );
+                }
+                self.add(make(offset));
+                let op_idx = self.ops.len() - 1;
+                for (i, (parameter, scale)) in terms.into_iter().enumerate() {
+                    self.bindings.push(Binding {
+                        op: op_idx,
+                        parameter: parameter.0,
+                        scale,
+                        offset: if i == 0 { offset } else { 0.0 },
+                    });
+                }
+                self
+            }
         }
     }
 
@@ -1556,7 +1613,7 @@ impl Circuit {
     /// there.
     pub fn pauli_rotation(&mut self, theta: impl Into<Angle>, pauli: PauliString) -> &mut Self {
         let theta = theta.into();
-        if let (Angle::Value(v), 0) = (theta, pauli.weight()) {
+        if let (Angle::Value(v), 0) = (&theta, pauli.weight()) {
             self.global_phase -= v / 2.0;
             return self;
         }

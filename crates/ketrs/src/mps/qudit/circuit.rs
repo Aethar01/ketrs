@@ -533,13 +533,14 @@ impl Circuit {
             .collect();
 
         // Map bindings by op index so parameterised qubit gates carry over.
-        let mut bindings_by_op: Vec<Option<crate::circuit::Binding>> = vec![None; self.ops().len()];
+        let mut bindings_by_op: Vec<Vec<crate::circuit::Binding>> =
+            vec![Vec::new(); self.ops().len()];
         for &b in self.bindings() {
-            bindings_by_op[b.op] = Some(b);
+            bindings_by_op[b.op].push(b);
         }
 
         for (op_idx, op) in self.ops().iter().enumerate() {
-            let binding = bindings_by_op[op_idx];
+            let op_bindings = std::mem::take(&mut bindings_by_op[op_idx]);
             match op {
                 Operation::Gate { .. }
                 | Operation::Controlled { .. }
@@ -547,7 +548,7 @@ impl Circuit {
                 | Operation::ControlledSwap { .. }
                 | Operation::Unitary2 { .. }
                 | Operation::PauliRotation { .. } => {
-                    out.push_with_binding(op.remapped(&single_map), binding);
+                    out.push_with_bindings(op.remapped(&single_map), op_bindings);
                 }
                 Operation::Swap(a, b) => {
                     let qa = &layout[*a];
@@ -590,7 +591,7 @@ impl Circuit {
                     }
                 }
                 Operation::QuditRotation { kind, sites, theta } => {
-                    if binding.is_some() {
+                    if !op_bindings.is_empty() {
                         return Err(Error::InvalidArgument(
                             "to_qubit_circuit requires bound parameters on qudit rotations; call \
                              bind() first"

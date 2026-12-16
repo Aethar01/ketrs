@@ -1,10 +1,11 @@
 //! Python bindings for GPU statevectors.
 
 use super::{
-    Observable, PyCircuit, PyStatevector, State, clbit_counts, is_writeable, maybe_lower_circuit,
-    rng_from_seed, to_py_err,
+    Observable, PyCircuit, PyStatevector, State, ValuesAndGrads, clbit_counts,
+    extract_params_batch, grads_to_array2, is_writeable, maybe_lower_circuit, rng_from_seed,
+    to_py_err,
 };
-use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector};
+use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector, PauliSum};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -254,6 +255,22 @@ impl PyGpuStatevector {
         })
     }
 
+    /// Return a copy of this state on the same GPU.
+    #[pyo3(signature = (seed=None))]
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> PyResult<Self> {
+        let state = &self.inner;
+        let cloned = py.detach(|| state.try_clone()).map_err(to_py_err)?;
+        let rng = match seed {
+            Some(s) => rng_from_seed(Some(s)),
+            None => self.rng.clone(),
+        };
+        Ok(PyGpuStatevector { inner: cloned, rng })
+    }
+
+    fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
+        self.copy(py, None)
+    }
+
     /// `⟨ψ(θ)|H|ψ(θ)⟩` and its gradient by adjoint differentiation on the
     /// GPU, where `ψ(θ)` is `circuit` bound to `parameters` applied to this
     /// state (which is unchanged). Returns `(value, gradient)`.
@@ -270,6 +287,55 @@ impl PyGpuStatevector {
             .detach(|| state.expectation_gradient(circ, &parameters, &sum))
             .map_err(to_py_err)?;
         Ok((value, PyArray1::from_vec(py, gradient)))
+    }
+
+    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian `(m, p)` for every observable in
+    /// `observables`, running the forward pass once on the GPU.
+    fn expectations_gradient<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters: Vec<f64>,
+        observables: Vec<Observable>,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let sums: Vec<PauliSum> = observables
+            .into_iter()
+            .map(Observable::into_sum)
+            .collect::<PyResult<_>>()?;
+        let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+        let n_params = parameters.len();
+        let (state, circ) = (&self.inner, &circuit.inner);
+        let (values, grads) = py
+            .detach(|| state.expectations_gradient(circ, &parameters, &sum_refs))
+            .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
+    }
+
+    /// Evaluate `expectation_gradient` over a 2-D batch `(b, p)` of parameter
+    /// vectors on the GPU, returning `(values, grads)` with shapes `(b,)` and
+    /// `(b, p)`.
+    fn expectation_gradient_batch<'py>(
+        &self,
+        py: Python<'py>,
+        circuit: PyRef<'_, PyCircuit>,
+        parameters_batch: &Bound<'_, PyAny>,
+        observable: Observable,
+    ) -> PyResult<ValuesAndGrads<'py>> {
+        let (state, circ) = (&self.inner, &circuit.inner);
+        let n_params = circ.n_parameters();
+        let batch = extract_params_batch(parameters_batch, n_params)?;
+        let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+        let sum = observable.into_sum()?;
+        let (values, grads) = py
+            .detach(|| state.expectation_gradient_batch(circ, &batch_refs, &sum))
+            .map_err(to_py_err)?;
+        Ok((
+            PyArray1::from_vec(py, values),
+            grads_to_array2(py, grads, n_params)?,
+        ))
     }
 
     /// Gradient of a real loss of the output of `circuit` on the GPU; see

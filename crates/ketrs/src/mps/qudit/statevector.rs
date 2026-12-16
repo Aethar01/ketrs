@@ -598,25 +598,121 @@ impl QuditStatevector {
         let mut lam = psi.apply_mpo(mpo)?;
         let energy = psi.inner(&lam)?.re;
 
-        let mut bindings_by_op: Vec<Option<Binding>> = vec![None; bound.ops().len()];
+        let mut bindings_by_op: Vec<Vec<Binding>> = vec![Vec::new(); bound.ops().len()];
         for &b in circuit.bindings() {
-            bindings_by_op[b.op] = Some(b);
+            bindings_by_op[b.op].push(b);
         }
 
         let dims = self.dims.clone();
         let mut grad = vec![0.0f64; circuit.n_parameters()];
         for (k, op) in bound.ops().iter().enumerate().rev() {
-            if let Some(b) = bindings_by_op[k] {
+            if !bindings_by_op[k].is_empty() {
                 let mut dpsi = psi.clone();
                 apply_deriv_generator(&mut dpsi, op, &dims)?;
                 let de = 2.0 * lam.inner(&dpsi)?.re;
-                grad[b.parameter] += b.scale * de;
+                for b in &bindings_by_op[k] {
+                    grad[b.parameter] += b.scale * de;
+                }
             }
             let inv = op.inverse();
             dispatch_operation(&inv, &dims, &mut psi)?;
             dispatch_operation(&inv, &dims, &mut lam)?;
         }
         Ok((energy, grad))
+    }
+
+    /// Exact expectation values and Jacobian rows for multiple MPO observables
+    /// in one forward pass and one shared backward uncomputation of `|ψ⟩`.
+    pub fn expectations_gradient(
+        &self,
+        circuit: &Circuit,
+        values: &[f64],
+        mpos: &[&QuditMpo],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        if !circuit.is_unitary() {
+            return Err(Error::InvalidArgument(
+                "expectations_gradient requires a unitary circuit".into(),
+            ));
+        }
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match state dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        for op in circuit.ops() {
+            if matches!(op, Operation::Evolve { .. }) {
+                return Err(Error::InvalidArgument(
+                    "expectations_gradient does not differentiate opaque MPO evolve() blocks; \
+                     use explicit rotations or Trotterised circuits"
+                        .into(),
+                ));
+            }
+        }
+        let bound = circuit.bind(values)?;
+        if mpos.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut psi = self.clone();
+        psi.run(&bound)?;
+
+        let mut energies = Vec::with_capacity(mpos.len());
+        let mut lambdas = Vec::with_capacity(mpos.len());
+        for &mpo in mpos {
+            let lam = psi.apply_mpo(mpo)?;
+            energies.push(psi.inner(&lam)?.re);
+            lambdas.push(lam);
+        }
+
+        let mut bindings_by_op: Vec<Vec<Binding>> = vec![Vec::new(); bound.ops().len()];
+        for &b in circuit.bindings() {
+            bindings_by_op[b.op].push(b);
+        }
+
+        let dims = self.dims.clone();
+        let mut grads = vec![vec![0.0f64; circuit.n_parameters()]; mpos.len()];
+        for (k, op) in bound.ops().iter().enumerate().rev() {
+            if !bindings_by_op[k].is_empty() {
+                let mut dpsi = psi.clone();
+                apply_deriv_generator(&mut dpsi, op, &dims)?;
+                for (lam, grad) in lambdas.iter().zip(&mut grads) {
+                    let de = 2.0 * lam.inner(&dpsi)?.re;
+                    for b in &bindings_by_op[k] {
+                        grad[b.parameter] += b.scale * de;
+                    }
+                }
+            }
+            let inv = op.inverse();
+            dispatch_operation(&inv, &dims, &mut psi)?;
+            for lam in &mut lambdas {
+                dispatch_operation(&inv, &dims, lam)?;
+            }
+        }
+        Ok((energies, grads))
+    }
+
+    /// Evaluate [`expectation_gradient`](Self::expectation_gradient) over a
+    /// batch of parameter vectors in parallel.
+    pub fn expectation_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        values_batch: &[&[f64]],
+        mpo: &QuditMpo,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        use rayon::prelude::*;
+        let results: Result<Vec<(f64, Vec<f64>)>, Error> = values_batch
+            .par_iter()
+            .map(|&vals| self.expectation_gradient(circuit, vals, mpo))
+            .collect();
+        let results = results?;
+        let mut energies = Vec::with_capacity(results.len());
+        let mut grads = Vec::with_capacity(results.len());
+        for (e, g) in results {
+            energies.push(e);
+            grads.push(g);
+        }
+        Ok((energies, grads))
     }
 
     /// Projectively measure `site` in the computational basis `0..d_site`,

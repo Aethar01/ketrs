@@ -164,19 +164,52 @@ impl PyMeasured {
     }
 }
 
-/// A real CV gate argument: a float, a `Parameter`, or a `Measured` slot.
-#[derive(FromPyObject)]
+/// A real CV gate argument: a float, a single-parameter `Parameter`, or a
+/// `Measured` slot.
 enum CvArg {
     Value(f64),
-    Parameter(PyParameter),
+    Parameter(Arg),
     Measured(PyMeasured),
+}
+
+impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for CvArg {
+    type Error = PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(v) = obj.extract::<f64>() {
+            return Ok(CvArg::Value(v));
+        }
+        if let Ok(p) = obj.extract::<PyParameter>() {
+            return match p.angle() {
+                ketrs::Angle::Value(v) => Ok(CvArg::Value(v)),
+                ketrs::Angle::Linear {
+                    parameter,
+                    scale,
+                    offset,
+                } => Ok(CvArg::Parameter(Arg::from(ketrs::Angle::Linear {
+                    parameter,
+                    scale,
+                    offset,
+                }))),
+                ketrs::Angle::LinearSum { .. } => Err(PyValueError::new_err(
+                    "CV gate arguments support at most one parameter per expression",
+                )),
+            };
+        }
+        if let Ok(m) = obj.extract::<PyMeasured>() {
+            return Ok(CvArg::Measured(m));
+        }
+        Err(PyValueError::new_err(
+            "expected a float, Parameter, or Measured argument",
+        ))
+    }
 }
 
 impl CvArg {
     fn to_arg(&self) -> Arg {
         match self {
             CvArg::Value(v) => Arg::Value(*v),
-            CvArg::Parameter(p) => Arg::from(p.angle()),
+            CvArg::Parameter(a) => *a,
             CvArg::Measured(m) => m.arg(),
         }
     }
@@ -520,11 +553,7 @@ impl PyModeCircuit {
 
     /// Create a new circuit parameter.
     fn parameter(&mut self) -> PyParameter {
-        PyParameter {
-            parameter: self.inner.parameter(),
-            scale: 1.0,
-            offset: 0.0,
-        }
+        PyParameter::from_param(self.inner.parameter())
     }
 
     /// Create `n` new circuit parameters.
@@ -532,11 +561,7 @@ impl PyModeCircuit {
         self.inner
             .parameters(n)
             .into_iter()
-            .map(|parameter| PyParameter {
-                parameter,
-                scale: 1.0,
-                offset: 0.0,
-            })
+            .map(PyParameter::from_param)
             .collect()
     }
 
@@ -3950,11 +3975,7 @@ impl PyHybridCircuit {
 
     /// Allocate a free circuit `Parameter`.
     fn parameter(&mut self) -> PyParameter {
-        PyParameter {
-            parameter: self.inner.parameter(),
-            scale: 1.0,
-            offset: 0.0,
-        }
+        PyParameter::from_param(self.inner.parameter())
     }
 
     /// Allocate `n` free circuit `Parameter`s.
@@ -3962,11 +3983,7 @@ impl PyHybridCircuit {
         self.inner
             .parameters(n)
             .into_iter()
-            .map(|parameter| PyParameter {
-                parameter,
-                scale: 1.0,
-                offset: 0.0,
-            })
+            .map(PyParameter::from_param)
             .collect()
     }
 

@@ -24,34 +24,39 @@ BasisState = str | int | Sequence[int]
 BondSectors = list[tuple[list[int], int]]
 
 class Parameter:
-    """A circuit parameter, or a linear form `scale * theta + offset` of one.
+    """A circuit parameter, or an affine combination `Σ scale_i * theta_i + offset`.
 
     Created via `Circuit.parameter()` or `Circuit.parameters()` and usable as any
-    rotation angle, including affine expressions such as `2 * theta + 0.5`.
+    rotation angle, including multi-parameter expressions such as `2 * a - 0.5 * b + 0.1`.
     """
 
     @property
     def index(self) -> int:
-        """Position of this parameter's value in `Circuit.bind`."""
+        """Position of this parameter's value in `Circuit.bind` (single-parameter expressions only)."""
         ...
 
     @property
     def scale(self) -> float:
-        """Linear scale factor multiplying the underlying parameter."""
+        """Linear scale factor multiplying the underlying parameter (single-parameter expressions only)."""
         ...
 
     @property
     def offset(self) -> float:
-        """Constant angular offset added to the scaled parameter."""
+        """Constant angular offset added to the linear expression."""
+        ...
+
+    @property
+    def terms(self) -> list[tuple[int, float]]:
+        """All `(parameter_index, scale)` terms sorted by parameter index."""
         ...
 
     def __mul__(self, k: float) -> Parameter: ...
     def __rmul__(self, k: float) -> Parameter: ...
     def __truediv__(self, k: float) -> Parameter: ...
-    def __add__(self, k: float) -> Parameter: ...
-    def __radd__(self, k: float) -> Parameter: ...
-    def __sub__(self, k: float) -> Parameter: ...
-    def __rsub__(self, k: float) -> Parameter: ...
+    def __add__(self, other: float | Parameter) -> Parameter: ...
+    def __radd__(self, other: float | Parameter) -> Parameter: ...
+    def __sub__(self, other: float | Parameter) -> Parameter: ...
+    def __rsub__(self, other: float | Parameter) -> Parameter: ...
     def __neg__(self) -> Parameter: ...
     def __repr__(self) -> str: ...
 
@@ -692,6 +697,24 @@ class Statevector:
         """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its exact gradient by single-pass adjoint differentiation."""
         ...
 
+    def expectations_gradient(
+        self,
+        circuit: Circuit,
+        parameters: Sequence[float],
+        observables: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` in one forward pass and shared backward sweep."""
+        ...
+
+    def expectation_gradient_batch(
+        self,
+        circuit: Circuit,
+        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
+        observable: Observable,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` in parallel."""
+        ...
+
     @staticmethod
     def adjoint_gradient(
         circuit: Circuit,
@@ -1317,6 +1340,33 @@ class MPS:
         """Evaluate many expectation values at once."""
         ...
 
+    def expectation_gradient(
+        self,
+        circuit: Circuit,
+        parameters: Sequence[float],
+        observable: Observable,
+    ) -> tuple[float, NDArray[np.float64]]:
+        """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its parameter-shift gradient on this MPS."""
+        ...
+
+    def expectations_gradient(
+        self,
+        circuit: Circuit,
+        parameters: Sequence[float],
+        observables: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` reusing shifted MPS states across observables."""
+        ...
+
+    def expectation_gradient_batch(
+        self,
+        circuit: Circuit,
+        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
+        observable: Observable,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` in parallel."""
+        ...
+
     def local_probabilities(self) -> list[NDArray[np.float64]]:
         """Exact single-site diagonal probabilities `p_i(s)` at every site."""
         ...
@@ -1726,6 +1776,12 @@ class GpuStatevector:
         """Apply a linear operator on the GPU, returning `H|ψ⟩` as a new `GpuStatevector`."""
         ...
 
+    def copy(self, seed: int | None = None) -> GpuStatevector:
+        """Return a copy of this state on the same GPU."""
+        ...
+
+    def __copy__(self) -> GpuStatevector: ...
+
     def expectation_gradient(
         self,
         circuit: Circuit,
@@ -1733,6 +1789,24 @@ class GpuStatevector:
         observable: Observable,
     ) -> tuple[float, NDArray[np.float64]]:
         """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its gradient by adjoint differentiation on the GPU."""
+        ...
+
+    def expectations_gradient(
+        self,
+        circuit: Circuit,
+        parameters: Sequence[float],
+        observables: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` on the GPU."""
+        ...
+
+    def expectation_gradient_batch(
+        self,
+        circuit: Circuit,
+        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
+        observable: Observable,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` on the GPU."""
         ...
 
     @staticmethod
