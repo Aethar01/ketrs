@@ -1,77 +1,77 @@
-# Qumodes & Hybrids (CV)
+# Qumodes & Hybrids (`ketrs.cv`)
 
 ## Circuits, States & Noise
 
-::: ketrs.ModeCircuit
+::: ketrs.cv.ModeCircuit
 
-::: ketrs.ModeState
+::: ketrs.cv.ModeState
 
-::: ketrs.Measured
+::: ketrs.cv.Measured
 
-::: ketrs.CvChannel
+::: ketrs.cv.CvChannel
 
-::: ketrs.time_bin_interferometer
+::: ketrs.cv.time_bin_interferometer
 
-::: ketrs.time_bin_unitary
+::: ketrs.cv.time_bin_unitary
 
 ## Backend Planner & Auto-Runner
 
-::: ketrs.CvPlan
+::: ketrs.cv.CvPlan
 
-::: ketrs.plan_circuit
+::: ketrs.cv.plan_circuit
 
-::: ketrs.run_cv
+::: ketrs.cv.run_cv
 
-::: ketrs.sample_cv
+::: ketrs.cv.sample_cv
 
 ## Simulation Engines
 
-::: ketrs.GaussianState
+::: ketrs.cv.GaussianState
 
-::: ketrs.GaussianMixture
+::: ketrs.cv.GaussianMixture
 
-::: ketrs.FixedNFockState
+::: ketrs.cv.FixedNFockState
 
-::: ketrs.FockState
+::: ketrs.cv.FockState
 
-::: ketrs.FockDensityMatrix
+::: ketrs.cv.FockDensityMatrix
 
-::: ketrs.BosonicMps
+::: ketrs.cv.BosonicMps
 
-::: ketrs.WindowSampler
+::: ketrs.cv.WindowSampler
 
 ## Qubit–Qumode Hybrids
 
-::: ketrs.HybridCircuit
+::: ketrs.cv.HybridCircuit
 
-::: ketrs.HybridState
+::: ketrs.cv.HybridState
 
 ## Exact Samplers & Matrix Functions
 
-::: ketrs.BosonSampler
+::: ketrs.cv.BosonSampler
 
-::: ketrs.boson_sample
+::: ketrs.cv.boson_sample
 
-::: ketrs.sample_gbs_pnr
+::: ketrs.cv.sample_gbs_pnr
 
-::: ketrs.sample_gbs_threshold
+::: ketrs.cv.sample_gbs_threshold
 
-::: ketrs.pseudo_pnr
+::: ketrs.cv.pseudo_pnr
 
-::: ketrs.hafnian
+::: ketrs.cv.hafnian
 
-::: ketrs.loop_hafnian
+::: ketrs.cv.loop_hafnian
 
-::: ketrs.hafnian_repeated
+::: ketrs.cv.hafnian_repeated
 
-::: ketrs.loop_hafnian_batch
+::: ketrs.cv.loop_hafnian_batch
 
-::: ketrs.torontonian
+::: ketrs.cv.torontonian
 
-::: ketrs.permanent
+::: ketrs.cv.permanent
 
 ## GPU Kernels
 
-::: ketrs.GpuFockState
+::: ketrs.cv.GpuFockState
 
-::: ketrs.permanent_gpu
+::: ketrs.cv.permanent_gpu

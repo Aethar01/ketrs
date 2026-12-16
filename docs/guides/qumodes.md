@@ -24,14 +24,14 @@ import math
 import ketrs
 
 # Hong–Ou–Mandel interference with a variational beam splitter
-c = ketrs.ModeCircuit(2)
+c = ketrs.cv.ModeCircuit(2)
 theta = c.parameter()
-c.set_input(0, ketrs.ModeState.fock(1))
-c.set_input(1, ketrs.ModeState.fock(1))
+c.set_input(0, ketrs.cv.ModeState.fock(1))
+c.set_input(1, ketrs.cv.ModeState.fock(1))
 c.beam_splitter(theta, 0.0, 0, 1)
 
 bound = c.bind([math.pi / 4.0])
-state = ketrs.FixedNFockState.from_circuit(bound)
+state = ketrs.cv.FixedNFockState.from_circuit(bound)
 print(state.probability([1, 1]))  # 0.0 (destructive interference)
 print(state.probability([2, 0]))  # 0.5
 ```
@@ -45,8 +45,8 @@ import math
 import ketrs
 
 # Continuous-variable quantum teleportation
-c = ketrs.ModeCircuit(3)
-c.set_input(0, ketrs.ModeState.coherent(1.2, 0.4))
+c = ketrs.cv.ModeCircuit(3)
+c.set_input(0, ketrs.cv.ModeState.coherent(1.2, 0.4))
 c.two_mode_squeeze(1.5, 0.0, 1, 2)
 c.beam_splitter(math.pi / 4.0, 0.0, 0, 1)
 
@@ -55,7 +55,7 @@ m_p = c.measure_p(1)
 c.displace(m_x / math.sqrt(2.0), 0.0, 2)
 c.displace(m_p / math.sqrt(2.0), math.pi / 2.0, 2)
 
-final_state, results = ketrs.GaussianState.run_trajectory(c, seed=42)
+final_state, results = ketrs.cv.GaussianState.run_trajectory(c, seed=42)
 ```
 
 ---
@@ -66,14 +66,14 @@ Use `run_cv` for measurement-free `ModeCircuit`s and `sample_cv` for measured ci
 
 ```python
 # Zero-config execution: picks the fastest exact or controlled-accuracy engine
-state = ketrs.run_cv(bound)
+state = ketrs.cv.run_cv(bound)
 
 # Inspect or override the plan explicitly
-plan = ketrs.plan_circuit(bound)
+plan = ketrs.cv.plan_circuit(bound)
 print(plan.backend, "-", plan.reason)
 # fixed_n - photon-number-conserving Fock circuit (N=2, dim=3)
 
-custom = ketrs.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
+custom = ketrs.cv.plan_circuit(bound, prefer_backend="bosonic_mps", max_bond=32)
 mps_state = custom.run(bound)
 ```
 
@@ -99,18 +99,18 @@ Cutoff-based engines (`FockState`, `GpuFockState`, `FockDensityMatrix`, `Bosonic
 ```python
 import ketrs
 
-c = ketrs.ModeCircuit(4)
+c = ketrs.cv.ModeCircuit(4)
 for m in range(4):
     c.squeeze(0.6, 0.0, m)
 c.beam_splitter(0.7, 0.2, 0, 1).beam_splitter(0.5, -0.3, 2, 3)
 c.beam_splitter(0.6, 0.1, 1, 2)
 
-st = ketrs.GaussianState.from_circuit(c, seed=7)
+st = ketrs.cv.GaussianState.from_circuit(c, seed=7)
 print("P(1,1,0,0) =", st.fock_probability([1, 1, 0, 0]))
 print("P(clicks)  =", st.threshold_probability([True, True, False, False]))
 
-pnr_shots = ketrs.sample_gbs_pnr(st, shots=1000, seed=7)
-thresh_shots = ketrs.sample_gbs_threshold(st, shots=1000, seed=7)
+pnr_shots = ketrs.cv.sample_gbs_pnr(st, shots=1000, seed=7)
+thresh_shots = ketrs.cv.sample_gbs_threshold(st, shots=1000, seed=7)
 ```
 
 Direct combinatorial matrix functions are also exported: `hafnian`, `loop_hafnian`, `hafnian_repeated`, `loop_hafnian_batch`, `torontonian`, `permanent`, and (with GPU support) `permanent_gpu`.
@@ -126,13 +126,13 @@ import math
 import ketrs
 
 c = (
-    ketrs.ModeCircuit(2)
-    .set_input(0, ketrs.ModeState.gkp(epsilon=0.08, theta=0.0, phi=0.0))
-    .set_input(1, ketrs.ModeState.gkp(epsilon=0.08, theta=math.pi / 2, phi=0.0))
+    ketrs.cv.ModeCircuit(2)
+    .set_input(0, ketrs.cv.ModeState.gkp(epsilon=0.08, theta=0.0, phi=0.0))
+    .set_input(1, ketrs.cv.ModeState.gkp(epsilon=0.08, theta=math.pi / 2, phi=0.0))
     .cx(1.0, 0, 1)
 )
-mix = ketrs.GaussianMixture.from_circuit(c, seed=1)
-mix.apply_channel(ketrs.CvChannel.additive_noise(0.15), 0)
+mix = ketrs.cv.GaussianMixture.from_circuit(c, seed=1)
+mix.apply_channel(ketrs.cv.CvChannel.additive_noise(0.15), 0)
 syndrome = mix.measure_homodyne(0.0, 1)
 ```
 
@@ -147,14 +147,14 @@ For circuits with non-Gaussian gates (`kerr`, `cross_kerr`, `cubic_phase`), choo
 ```python
 import ketrs
 
-c = ketrs.ModeCircuit(16)
+c = ketrs.cv.ModeCircuit(16)
 for i in range(16):
     c.squeeze(0.2, 0.1 * i, i).kerr(0.3, i)
 for i in range(15):
     c.beam_splitter(0.35, 0.2, i, i + 1)
 
 # 16 modes at cutoff 8 (8^16 ≈ 2.8e14 dense amplitudes) runs in < 1 ms as an MPS
-mps = ketrs.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
+mps = ketrs.cv.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
 print("max bond:", mps.max_bond_dim, "truncation error:", mps.truncation_error())
 
 # Bridge directly to unified MPS for DMRG, TDVP, or MPO expectations
@@ -180,12 +180,12 @@ import ketrs
 
 # Synthesise an even cat state via conditional displacement + qubit postselection
 c = (
-    ketrs.HybridCircuit(1, 1)
+    ketrs.cv.HybridCircuit(1, 1)
     .h(0)
     .conditional_displace(1.6, 0.0, qubit=0, mode=0)
     .h(0)
 )
-st = ketrs.HybridState.from_circuit(c, cutoff=32)
+st = ketrs.cv.HybridState.from_circuit(c, cutoff=32)
 p_even = st.postselect_qubit(0, False)
 
 # Verify even photon parity with a dispersive conditional rotation CR(π/2)

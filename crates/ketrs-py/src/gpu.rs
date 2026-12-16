@@ -91,14 +91,14 @@ impl PyGpuStatevector {
     /// Pass `encoding="binary"` or `"gray"` to lower a mixed-dimension circuit
     /// to pure qubits automatically.
     #[staticmethod]
-    #[pyo3(signature = (circuit, seed=None, dtype=None, encoding=None, noise=None))]
+    #[pyo3(signature = (circuit, seed=None, dtype=None, noise=None, encoding=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         seed: Option<u64>,
         dtype: Option<&str>,
-        encoding: Option<&str>,
         noise: Option<PyRef<'_, PyNoiseModel>>,
+        encoding: Option<&str>,
     ) -> PyResult<Self> {
         let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
         let ctx = py.detach(context)?;
@@ -508,6 +508,32 @@ impl PyGpuStatevector {
     fn norm_sqr(&mut self, py: Python<'_>) -> PyResult<f64> {
         let state = &mut self.inner;
         py.detach(|| state.norm_sqr()).map_err(to_py_err)
+    }
+
+    /// Probability that measuring `qubit` gives 1, computed on the GPU.
+    fn probability_one(&mut self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        let state = &mut self.inner;
+        py.detach(|| state.probability_one(qubit))
+            .map_err(to_py_err)
+    }
+
+    /// Measure `qubit`, collapsing the state on the GPU. Returns `0` or `1`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let (state, rng) = (&mut self.inner, &mut self.rng);
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let one = py.detach(|| state.measure(qubit, r)).map_err(to_py_err)?;
+        Ok(usize::from(one))
+    }
+
+    /// Measure `qubit` and reset it to `|0⟩` on the GPU.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+        let (state, rng) = (&mut self.inner, &mut self.rng);
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        py.detach(|| state.reset(qubit, r)).map_err(to_py_err)
     }
 
     /// Draw `shots` basis-state indices on the GPU, without changing the

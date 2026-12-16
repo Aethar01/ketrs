@@ -2,7 +2,7 @@
 
 Gottesman–Kitaev–Preskill (GKP) codes encode a logical qubit in the quadrature grid of a single bosonic mode. Simulating finite-energy GKP error correction at realistic squeezing (10–15 dB) is notoriously expensive in cutoff Fock space because multi-mode entangling gates such as $\mathrm{CX}(1)$ spread photon support past $d > 100$ per mode.
 
-[`examples/gkp_qec.py`](https://github.com/Aethar01/ketrs/blob/main/examples/gkp_qec.py) simulates Steane-style GKP error correction with `ketrs.GaussianMixture` (Bourassa et al. 2021) at $\varepsilon = 0.06$ ($12.2\text{ dB}$ squeezing), where Gaussian gates update a single shared covariance matrix in $O(m)$ and noise channels automatically damp and prune extinguished interference fringes.
+[`examples/gkp_qec.py`](https://github.com/Aethar01/ketrs/blob/main/examples/gkp_qec.py) simulates Steane-style GKP error correction with `ketrs.cv.GaussianMixture` (Bourassa et al. 2021) at $\varepsilon = 0.06$ ($12.2\text{ dB}$ squeezing), where Gaussian gates update a single shared covariance matrix in $O(m)$ and noise channels automatically damp and prune extinguished interference fringes.
 
 ## The Encoding ($\hbar = 2$)
 

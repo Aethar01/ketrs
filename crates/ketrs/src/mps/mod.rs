@@ -834,6 +834,17 @@ impl Mps {
         Ok(outcome)
     }
 
+    /// Measure `qubit` and reset it to `|0⟩`.
+    pub fn reset(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<(), Error> {
+        if self.measure(qubit, rng)? {
+            self.apply(&Operation::Gate {
+                gate: Gate::X,
+                target: qubit,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Project `qubit` onto `outcome` (apply `|b⟩⟨b|`) and renormalise,
     /// returning the probability that outcome had: a measurement whose
     /// result is chosen rather than drawn, for post-selection. The state

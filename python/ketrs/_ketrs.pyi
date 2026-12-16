@@ -375,14 +375,10 @@ class Circuit:
         """Arbitrary single-qubit unitary on `target` controlled on all `controls` being `|1⟩`."""
         ...
 
-    def cswap(self, control: int, a: int, b: int) -> Circuit:
-        """Fredkin (controlled-SWAP) gate."""
-        ...
-
-    def controlled_swap(
-        self, controls: Sequence[int], a: int, b: int
+    def cswap(
+        self, control: int | Sequence[int], a: int, b: int
     ) -> Circuit:
-        """Swap `a` and `b` when every qubit in `controls` is `|1⟩`."""
+        """Controlled-SWAP (Fredkin): swap `a` and `b` when `control` (one or more qubits) is `|1⟩`."""
         ...
 
     def pauli_rotation(
@@ -440,10 +436,6 @@ class Circuit:
 
     def dft(self, site: int) -> Circuit:
         """Single-site discrete Fourier transform (reduces to Hadamard for `d = 2`)."""
-        ...
-
-    def phase(self, lam: Angle, site: int) -> Circuit:
-        """Alias for `p(lam, site)`."""
         ...
 
     def cshift(self, control: int, target: int, k: int = 1) -> Circuit:
@@ -795,15 +787,15 @@ class Statevector:
         """Sample `shots` outcomes without modifying the state."""
         ...
 
-    def measure(self, qubit: int) -> int:
+    def measure(self, qubit: int, seed: int | None = None) -> int:
         """Projectively measure `qubit`/site, collapsing the state. Returns `0..d-1`."""
         ...
 
-    def measure_all(self) -> int:
+    def measure_all(self, seed: int | None = None) -> int:
         """Measure every site, collapsing to a basis state. Returns its little-endian index."""
         ...
 
-    def reset(self, qubit: int) -> None:
+    def reset(self, qubit: int, seed: int | None = None) -> None:
         """Measure `qubit`/site and reset it to `|0⟩`."""
         ...
 
@@ -840,7 +832,7 @@ class StabilizerState:
         circuit: Circuit,
         noise: NoiseModel | None = None,
     ) -> list[int] | None: ...
-    def measure(self, qubit: int, seed: int | None = None) -> bool: ...
+    def measure(self, qubit: int, seed: int | None = None) -> int: ...
     def reset(self, qubit: int, seed: int | None = None) -> None: ...
     def probability_one(self, qubit: int) -> float: ...
     @overload
@@ -975,6 +967,17 @@ class SectorStatevector:
         ...
 
     def __repr__(self) -> str: ...
+    def copy(self, seed: int | None = None) -> SectorStatevector:
+        """Return an independent copy of this sector statevector."""
+        ...
+
+    def __copy__(self) -> SectorStatevector: ...
+    def __deepcopy__(self, memo: object) -> SectorStatevector: ...
+
+    def norm_sqr(self) -> float:
+        """Return `⟨ψ|ψ⟩`."""
+        ...
+
     def run(self, circuit: Circuit) -> None:
         """Apply a sector-conserving `circuit` in place."""
         ...
@@ -1093,8 +1096,8 @@ class DensityMatrix:
     @staticmethod
     def from_circuit(
         circuit: Circuit,
-        noise: NoiseModel | None = None,
         seed: int | None = None,
+        noise: NoiseModel | None = None,
         encoding: Encoding | None = None,
     ) -> DensityMatrix:
         """Run `circuit` on `|0…0⟩⟨0…0|`, optionally applying `noise` after every gate."""
@@ -1170,6 +1173,18 @@ class DensityMatrix:
 
     def fidelity(self, state: Statevector) -> float:
         """Return `⟨ψ|ρ|ψ⟩` against a pure `complex128` `Statevector`."""
+        ...
+
+    def probability_one(self, qubit: int) -> float:
+        """Probability that measuring `qubit` yields `1`."""
+        ...
+
+    def measure(self, qubit: int, seed: int | None = None) -> int:
+        """Measure `qubit` in the computational basis, collapsing `ρ`. Returns `0` or `1`."""
+        ...
+
+    def reset(self, qubit: int, seed: int | None = None) -> None:
+        """Measure `qubit` and reset it to `|0⟩⟨0|`."""
         ...
 
     def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:
@@ -1577,6 +1592,18 @@ class MPS:
         """Draw `shots` samples (1-D indices for qubit MPS, 2-D `(shots, n_sites)` for qudits)."""
         ...
 
+    def probability_one(self, qubit: int) -> float:
+        """Probability that measuring `qubit`/site yields `1`."""
+        ...
+
+    def measure(self, qubit: int, seed: int | None = None) -> int:
+        """Measure `qubit`/site in the computational basis, collapsing the MPS. Returns `0..d-1`."""
+        ...
+
+    def reset(self, qubit: int, seed: int | None = None) -> None:
+        """Measure `qubit`/site and reset it to `|0⟩`."""
+        ...
+
     def sample_counts(self, shots: int, seed: int | None = None) -> dict[Any, int]:
         """Sample `shots` outcomes without modifying the state (arbitrary chain length)."""
         ...
@@ -1705,8 +1732,8 @@ class PeriodicMPS:
         """Exact periodic trace squared norm `⟨ψ|ψ⟩`."""
         ...
 
-    def normalise(self) -> None:
-        """Normalise the periodic MPS in place."""
+    def normalize(self) -> None:
+        """Normalize the periodic MPS in place."""
         ...
 
     def inner(self, other: PeriodicMPS) -> complex:
@@ -1790,6 +1817,18 @@ class PeriodicMPS:
         """Draw `shots` basis-state indices (up to 64 qubits)."""
         ...
 
+    def probability_one(self, qubit: int) -> float:
+        """Probability that measuring `qubit` yields `1`."""
+        ...
+
+    def measure(self, qubit: int, seed: int | None = None) -> int:
+        """Measure `qubit` in the computational basis, collapsing the ring MPS. Returns `0` or `1`."""
+        ...
+
+    def reset(self, qubit: int, seed: int | None = None) -> None:
+        """Measure `qubit` and reset it to `|0⟩`."""
+        ...
+
     def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]:
         """Sample `shots` bitstrings (qubit 0 rightmost; arbitrary ring length)."""
         ...
@@ -1826,8 +1865,8 @@ class GpuStatevector:
         circuit: Circuit,
         seed: int | None = None,
         dtype: GpuDType | None = None,
-        encoding: Encoding | None = None,
         noise: NoiseModel | None = None,
+        encoding: Encoding | None = None,
     ) -> GpuStatevector:
         """Run `circuit` from `|0…0⟩` on the GPU, optionally following a noisy trajectory."""
         ...
@@ -1944,6 +1983,18 @@ class GpuStatevector:
 
     def norm_sqr(self) -> float:
         """Compute `⟨ψ|ψ⟩` on the GPU."""
+        ...
+
+    def probability_one(self, qubit: int) -> float:
+        """Probability that measuring `qubit` yields `1`, computed on the GPU."""
+        ...
+
+    def measure(self, qubit: int, seed: int | None = None) -> int:
+        """Measure `qubit`, collapsing the state on the GPU. Returns `0` or `1`."""
+        ...
+
+    def reset(self, qubit: int, seed: int | None = None) -> None:
+        """Measure `qubit` and reset it to `|0⟩` on the GPU."""
         ...
 
     def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uintp]:

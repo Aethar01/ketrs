@@ -811,6 +811,17 @@ impl GpuStatevector {
         Ok(outcome)
     }
 
+    /// Measure `qubit` and reset it to `|0⟩` on the GPU.
+    pub fn reset(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<(), Error> {
+        if self.measure(qubit, rng)? {
+            self.run_ops(&[GpuOp::new(&Operation::Gate {
+                gate: crate::gate::Gate::X,
+                target: qubit,
+            })])?;
+        }
+        Ok(())
+    }
+
     /// Project `qubit` onto `outcome`, given its weights `(one, total)`.
     fn project(&mut self, qubit: usize, outcome: bool, one: f64, total: f64) -> Result<(), Error> {
         let weight = if outcome { one } else { total - one };

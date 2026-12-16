@@ -268,6 +268,30 @@ impl PySectorStatevector {
         )
     }
 
+    /// Independent copy of this sector statevector.
+    #[pyo3(signature = (seed=None))]
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
+        let state = convert!(Kind => Kind, &self.state, s => py.detach(|| s.clone()));
+        let rng = match seed {
+            Some(s) => rng_from_seed(Some(s)),
+            None => self.rng.clone(),
+        };
+        PySectorStatevector { state, rng }
+    }
+
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
+    }
+
+    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
+        self.copy(py, None)
+    }
+
+    /// `⟨ψ|ψ⟩`.
+    fn norm_sqr(&self, py: Python<'_>) -> f64 {
+        dispatch!(Kind, &self.state, s => py.detach(|| s.norm_sqr()))
+    }
+
     /// Apply `circuit`, which must conserve the sector.
     fn run(&mut self, py: Python<'_>, circuit: PyRef<'_, PyCircuit>) -> PyResult<()> {
         let circ = &circuit.inner;

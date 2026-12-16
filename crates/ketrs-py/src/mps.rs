@@ -1458,6 +1458,50 @@ impl PyMps {
         }
     }
 
+    /// Probability that measuring `qubit`/site gives 1.
+    fn probability_one(&mut self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        match &mut self.inner {
+            MpsInner::Qubit(m) => py.detach(|| m.probability_one(qubit)).map_err(to_py_err),
+            MpsInner::Qudit(q) => {
+                let probs = py.detach(|| q.local_probabilities());
+                let p_site = probs
+                    .get(qubit)
+                    .ok_or_else(|| PyValueError::new_err(format!("site {qubit} out of range")))?;
+                Ok(*p_site.get(1).unwrap_or(&0.0))
+            }
+        }
+    }
+
+    /// Measure `qubit`/site in the computational basis, collapsing the MPS. Returns `0..d-1`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        match inner {
+            MpsInner::Qubit(m) => {
+                let one = py.detach(|| m.measure(qubit, r)).map_err(to_py_err)?;
+                Ok(usize::from(one))
+            }
+            MpsInner::Qudit(q) => py.detach(|| q.measure_site(qubit, r)).map_err(to_py_err),
+        }
+    }
+
+    /// Measure `qubit`/site and reset it to `|0⟩`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        match inner {
+            MpsInner::Qubit(m) => py.detach(|| m.reset(qubit, r)).map_err(to_py_err),
+            MpsInner::Qudit(q) => py
+                .detach(|| q.reset_site(qubit, r))
+                .map(|_| ())
+                .map_err(to_py_err),
+        }
+    }
+
     /// Counts keyed by bitstring (for qubit MPS, arbitrary length) or outcome
     /// tuple (for mixed-dimension MPS).
     #[pyo3(signature = (shots, seed=None))]
@@ -1812,8 +1856,8 @@ impl PyPeriodicMps {
         py.detach(|| self.inner.norm_sqr())
     }
 
-    fn normalise(&mut self, py: Python<'_>) {
-        py.detach(|| self.inner.normalise());
+    fn normalize(&mut self, py: Python<'_>) {
+        py.detach(|| self.inner.normalize());
     }
 
     /// Exact periodic trace inner product `⟨self|other⟩`.
@@ -1955,6 +1999,31 @@ impl PyPeriodicMps {
         };
         let samples = py.detach(|| inner.sample(shots, r));
         Ok(PyArray1::from_vec(py, samples))
+    }
+
+    /// Probability that measuring `qubit` gives 1.
+    fn probability_one(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.probability_one(qubit))
+            .map_err(to_py_err)
+    }
+
+    /// Measure `qubit` in the computational basis, collapsing the ring MPS. Returns `0` or `1`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let one = py.detach(|| inner.measure(qubit, r)).map_err(to_py_err)?;
+        Ok(usize::from(one))
+    }
+
+    /// Measure `qubit` and reset it to `|0⟩`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        py.detach(|| inner.reset(qubit, r)).map_err(to_py_err)
     }
 
     #[pyo3(signature = (shots, seed=None))]

@@ -78,7 +78,7 @@ impl PeriodicMps {
             .map(|(w, o)| split_hamiltonian_on_window(hamiltonian, w, o, n, charges.as_deref()))
             .collect::<Result<Vec<_>, _>>()?;
 
-        self.normalise();
+        self.normalize();
 
         let mut sweep_energies = Vec::new();
         let mut prev_bonds: Vec<usize> = Vec::new();
@@ -211,7 +211,7 @@ impl PeriodicMps {
             }
 
             // Re-normalise once per full ring sweep to prevent drift.
-            self.normalise();
+            self.normalize();
 
             let change = sweep_energies
                 .last()

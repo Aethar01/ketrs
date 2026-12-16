@@ -1,4 +1,4 @@
-"""Steane-style GKP bosonic quantum error correction with ketrs.GaussianMixture.
+"""Steane-style GKP bosonic quantum error correction with ketrs.cv.GaussianMixture.
 
 Simulates finite-energy square GKP qubits (ħ = 2, grid spacing d = √(2π))
 undergoing Gaussian random-displacement (additive quadrature) noise, comparing
@@ -36,9 +36,9 @@ def run_trial_uncorrected(
     epsilon: float, noise_var: float, rounds: int, seed: int
 ) -> bool:
     """Return True if a logical X error occurred after `rounds` noise steps."""
-    c = ketrs.ModeCircuit(1).set_input(0, ketrs.ModeState.gkp(epsilon, 0.0, 0.0))
-    st = ketrs.GaussianMixture.from_circuit(c, seed=seed)
-    st.apply_channel(ketrs.CvChannel.additive_noise(rounds * noise_var), 0)
+    c = ketrs.cv.ModeCircuit(1).set_input(0, ketrs.cv.ModeState.gkp(epsilon, 0.0, 0.0))
+    st = ketrs.cv.GaussianMixture.from_circuit(c, seed=seed)
+    st.apply_channel(ketrs.cv.CvChannel.additive_noise(rounds * noise_var), 0)
     q = st.measure_homodyne(0.0, 0)
     return not is_logical_zero(q)
 
@@ -53,14 +53,14 @@ def run_trial_steane_qec(
     if rounds != 2:
         raise ValueError("this example runs 2 noise rounds with 1 Steane QEC step")
     c = (
-        ketrs.ModeCircuit(2)
-        .set_input(0, ketrs.ModeState.gkp(epsilon, 0.0, 0.0))
-        .set_input(1, ketrs.ModeState.gkp(epsilon, 0.5 * math.pi, 0.0))
+        ketrs.cv.ModeCircuit(2)
+        .set_input(0, ketrs.cv.ModeState.gkp(epsilon, 0.0, 0.0))
+        .set_input(1, ketrs.cv.ModeState.gkp(epsilon, 0.5 * math.pi, 0.0))
     )
-    st = ketrs.GaussianMixture.from_circuit(c, seed=seed)
+    st = ketrs.cv.GaussianMixture.from_circuit(c, seed=seed)
 
     # Round 1 noise on data mode 0
-    st.apply_channel(ketrs.CvChannel.additive_noise(noise_var), 0)
+    st.apply_channel(ketrs.cv.CvChannel.additive_noise(noise_var), 0)
 
     # Steane x-syndrome extraction: CX(1, data=0, ancilla=1) maps x_1 -> x_1 + x_0.
     # Since ancilla |+_GKP⟩ has x_1 ≡ 0 (mod √(2π)), measuring x_1 gives e_x mod √(2π).
@@ -70,7 +70,7 @@ def run_trial_steane_qec(
     st.displace(0.5 * corr_x, 0.0, 0)
 
     # Round 2 noise + logical Z readout
-    st.apply_channel(ketrs.CvChannel.additive_noise(noise_var), 0)
+    st.apply_channel(ketrs.cv.CvChannel.additive_noise(noise_var), 0)
     q_final = st.measure_homodyne(0.0, 0)
     return not is_logical_zero(q_final)
 

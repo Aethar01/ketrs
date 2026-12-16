@@ -1239,10 +1239,6 @@ impl PyCircuit {
             c.p(a, qubit);
         })
     }
-    /// Alias for `p(lam, site)`.
-    fn phase(slf: PyRefMut<'_, Self>, lam: AngleArg, site: usize) -> PyResult<PyRefMut<'_, Self>> {
-        Self::p(slf, lam, site)
-    }
     fn u(
         slf: PyRefMut<'_, Self>,
         theta: f64,
@@ -1421,22 +1417,19 @@ impl PyCircuit {
             },
         )
     }
-    /// Fredkin: swap `a` and `b` when `control` is `|1⟩`.
-    fn cswap(
-        slf: PyRefMut<'_, Self>,
-        control: usize,
+    /// Controlled-SWAP (Fredkin): swap `a` and `b` when `control` (an `int`
+    /// or sequence of control qubits) is all `|1⟩`.
+    fn cswap<'py>(
+        slf: PyRefMut<'py, Self>,
+        control: &Bound<'py, PyAny>,
         a: usize,
         b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::controlled_swap(slf, vec![control], a, b)
-    }
-    /// Swap `a` and `b` when every one of `controls` is `|1⟩`.
-    fn controlled_swap(
-        slf: PyRefMut<'_, Self>,
-        controls: Vec<usize>,
-        a: usize,
-        b: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let controls: Vec<usize> = if let Ok(c) = control.extract::<usize>() {
+            vec![c]
+        } else {
+            control.extract::<Vec<usize>>()?
+        };
         Self::push(slf, Operation::ControlledSwap { controls, a, b })
     }
     /// `exp(-iθ/2 · P)` for the Pauli string `label` (rightmost character on
@@ -3158,30 +3151,36 @@ impl PyStatevector {
     }
 
     /// Measure `site`, collapsing the state. Returns `0..d_site - 1`.
-    fn measure(&mut self, py: Python<'_>, qubit: usize) -> PyResult<usize> {
+    #[pyo3(signature = (qubit, seed=None))]
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
         let Self { state, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         match state {
             SvInner::Qubit(s) => {
-                let one = dispatch!(State, s, x => py.detach(|| x.measure(qubit, rng)))
+                let one = dispatch!(State, s, x => py.detach(|| x.measure(qubit, r)))
                     .map_err(to_py_err)?;
                 Ok(usize::from(one))
             }
-            SvInner::Qudit(q) => py.detach(|| q.measure_site(qubit, rng)).map_err(to_py_err),
+            SvInner::Qudit(q) => py.detach(|| q.measure_site(qubit, r)).map_err(to_py_err),
         }
     }
 
     /// Measure every site, collapsing to a basis state. Returns its flat index.
-    fn measure_all(&mut self, py: Python<'_>) -> PyResult<usize> {
+    #[pyo3(signature = (seed=None))]
+    fn measure_all(&mut self, py: Python<'_>, seed: Option<u64>) -> PyResult<usize> {
         let Self { state, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         match state {
-            SvInner::Qubit(s) => Ok(dispatch!(State, s, x => py.detach(|| x.measure_all(rng)))),
+            SvInner::Qubit(s) => Ok(dispatch!(State, s, x => py.detach(|| x.measure_all(r)))),
             SvInner::Qudit(q) => py
                 .detach(|| {
                     let dims = q.dims().to_vec();
                     let mut idx = 0usize;
                     let mut stride = 1usize;
                     for (site, &d) in dims.iter().enumerate() {
-                        let outcome = q.measure_site(site, rng)?;
+                        let outcome = q.measure_site(site, r)?;
                         idx += outcome * stride;
                         stride *= d;
                     }
@@ -3192,14 +3191,17 @@ impl PyStatevector {
     }
 
     /// Measure `site` and reset it to `|0⟩`.
-    fn reset(&mut self, py: Python<'_>, qubit: usize) -> PyResult<()> {
+    #[pyo3(signature = (qubit, seed=None))]
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
         let Self { state, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         match state {
             SvInner::Qubit(s) => {
-                dispatch!(State, s, x => py.detach(|| x.reset(qubit, rng))).map_err(to_py_err)
+                dispatch!(State, s, x => py.detach(|| x.reset(qubit, r))).map_err(to_py_err)
             }
             SvInner::Qudit(q) => py
-                .detach(|| q.reset_site(qubit, rng))
+                .detach(|| q.reset_site(qubit, r))
                 .map(|_| ())
                 .map_err(to_py_err),
         }

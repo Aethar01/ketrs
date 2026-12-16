@@ -41,7 +41,7 @@ def test_qft_matches_qiskit_library():
     np.testing.assert_allclose(run(qc), QiskitStatevector(qc).data, atol=1e-10)
 
     state = ketrs.Statevector.from_amplitudes(QiskitStatevector.from_label("00101").data)
-    state.run(ketrs.qft(5))
+    state.run(ketrs.library.qft(5))
     np.testing.assert_allclose(state.amplitudes(), QiskitStatevector(qc).data, atol=1e-10)
 
 
@@ -101,7 +101,7 @@ def test_multi_controlled_gates_match_qiskit():
     ix = [[0, 1j], [1j, 0]]
     built = ketrs.Circuit(4)
     built.h(0).h(1).h(2).ccx(0, 1, 3).mcx([0, 1, 2], 3).cswap(0, 1, 2)
-    built.controlled_swap([0, 3], 1, 2).multi_controlled(ix, [1, 2], 0)
+    built.cswap([0, 3], 1, 2).multi_controlled(ix, [1, 2], 0)
     ref = QuantumCircuit(4)
     ref.h([0, 1, 2])
     ref.ccx(0, 1, 3)
@@ -604,7 +604,7 @@ def test_mps_matches_statevector_on_qiskit_circuits():
 
 def test_mps_large_ghz_and_amplitudes():
     n = 80
-    mps = ketrs.MPS.from_circuit(ketrs.ghz(n), seed=1)
+    mps = ketrs.MPS.from_circuit(ketrs.library.ghz(n), seed=1)
     assert max(mps.bond_dimensions) == 2 and mps.truncation_error == 0.0
     assert abs(mps.amplitude("1" * n)) ** 2 == pytest.approx(0.5)
     assert mps.expectation([("Z" + "I" * (n - 2) + "Z", 1.0)]) == pytest.approx(1.0)
@@ -1276,7 +1276,7 @@ def test_circuit_optimize_lossless_against_qiskit():
                 np.testing.assert_allclose(got, ref, atol=1e-10)
 
     # QFT * QFT^\dagger collapses completely.
-    q = ketrs.qft(5)
+    q = ketrs.library.qft(5)
     cancel = ketrs.Circuit(5).extend(q).extend(q.inverse())
     opt = cancel.optimize(level=2)
     assert len(opt) == 0
@@ -1325,7 +1325,7 @@ def test_circuit_optimize_lossless_against_qiskit():
         )
 
     # Real circuit stays runnable on dtype='real'.
-    real = ketrs.ghz(4).ry(0.3, 0).ry(0.4, 0).z(1).z(1)
+    real = ketrs.library.ghz(4).ry(0.3, 0).ry(0.4, 0).z(1).z(1)
     real_opt = real.optimize(level=3)
     np.testing.assert_allclose(
         ketrs.Statevector.from_circuit(real_opt, dtype="real").amplitudes(),

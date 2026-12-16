@@ -324,7 +324,7 @@ def _append_controlled(circ: Circuit, op: Instruction, qubits: list[int]) -> boo
         return False
     controls, rest = qubits[:k], qubits[k:]
     if base.name == "swap" and len(rest) == 2:
-        circ.controlled_swap(controls, *rest)
+        circ.cswap(controls, *rest)
         return True
     if len(rest) != 1:
         return False

@@ -141,5 +141,5 @@ Supported OpenQASM features include registers, `input` parameters, standard gate
 Export any circuit back to standard OpenQASM 3 (readable by `from_qasm` and Qiskit's `qiskit.qasm3.loads`):
 
 ```python
-print(ketrs.ghz(3).to_qasm())
+print(ketrs.library.ghz(3).to_qasm())
 ```

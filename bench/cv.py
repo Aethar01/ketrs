@@ -59,7 +59,7 @@ def random_sym(n: int, rng: np.random.Generator, real: bool) -> np.ndarray:
 
 def random_gbs_o_matrix(m: int, rng: np.random.Generator) -> np.ndarray:
     """Build a physical O = I - σ_Q⁻¹ matrix from an m-mode random GBS circuit."""
-    c = ketrs.ModeCircuit(m)
+    c = ketrs.cv.ModeCircuit(m)
     for i in range(m):
         c.squeeze(float(rng.uniform(0.3, 0.7)), float(rng.uniform(-np.pi, np.pi)), i)
     for layer in range(3):
@@ -70,7 +70,7 @@ def random_gbs_o_matrix(m: int, rng: np.random.Generator) -> np.ndarray:
                 i,
                 i + 1,
             )
-    st = ketrs.GaussianState.from_circuit(c)
+    st = ketrs.cv.GaussianState.from_circuit(c)
     v = st.cov()
     # σ_Q = T V T† + 0.5 I
     eye = np.eye(m, dtype=np.complex128)
@@ -98,8 +98,8 @@ def bench_hafnian(thewalrus, piquasso, max_n: int, loop: bool, real: bool) -> No
             np.fill_diagonal(a, 0.0)
         reps = 5 if n <= 16 else 3
 
-        k_val = ketrs.hafnian(a, loop=loop)
-        k_t = best_time(lambda: ketrs.hafnian(a, loop=loop), reps)
+        k_val = ketrs.cv.hafnian(a, loop=loop)
+        k_t = best_time(lambda: ketrs.cv.hafnian(a, loop=loop), reps)
         row = f"{n:4d} | {fmt_ms(k_t):>10}"
 
         if thewalrus is not None:
@@ -162,8 +162,8 @@ def bench_hafnian_repeated(thewalrus) -> None:
     for rep in cases:
         m = len(rep)
         a = random_sym(m, rng, real=False)
-        k_val = ketrs.hafnian_repeated(a, rep, loop=False)
-        k_t = best_time(lambda: ketrs.hafnian_repeated(a, rep, loop=False), 5)
+        k_val = ketrs.cv.hafnian_repeated(a, rep, loop=False)
+        k_t = best_time(lambda: ketrs.cv.hafnian_repeated(a, rep, loop=False), 5)
         row = f"{str(rep):>24} | {fmt_ms(k_t):>10}"
         if thewalrus is not None:
             tw_val = thewalrus.hafnian_repeated(a, rep, loop=False)
@@ -190,8 +190,8 @@ def bench_torontonian(thewalrus, piquasso, max_m: int) -> None:
     for m in sizes:
         o = random_gbs_o_matrix(m, rng)
         reps = 5 if m <= 12 else 3
-        k_val = ketrs.torontonian(o)
-        k_t = best_time(lambda: ketrs.torontonian(o), reps)
+        k_val = ketrs.cv.torontonian(o)
+        k_t = best_time(lambda: ketrs.cv.torontonian(o), reps)
         row = f"{m:5d} | {fmt_ms(k_t):>10}"
 
         if thewalrus is not None:
@@ -235,7 +235,7 @@ def bench_gaussian_circuit(piquasso) -> None:
         disp_r = rng.uniform(0.1, 0.5, size=m)
         disp_phi = rng.uniform(-np.pi, np.pi, size=m)
 
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
             c.squeeze(float(sq_r[i]), float(sq_phi[i]), i)
         for layer in range(depth):
@@ -245,8 +245,8 @@ def bench_gaussian_circuit(piquasso) -> None:
             c.displace(float(disp_r[i]), float(disp_phi[i]), i)
 
         reps = 5 if m <= 100 else 3
-        k_st = ketrs.GaussianState.from_circuit(c)
-        k_t = best_time(lambda: ketrs.GaussianState.from_circuit(c).cov(), reps)
+        k_st = ketrs.cv.GaussianState.from_circuit(c)
+        k_t = best_time(lambda: ketrs.cv.GaussianState.from_circuit(c).cov(), reps)
         row = f"{m:5d} | {fmt_ms(k_t):>10}"
 
         if piquasso is not None:
@@ -300,11 +300,11 @@ def bench_fixed_n_slos(perceval) -> None:
         d = np.diag(r)
         u = q * (d / np.abs(d))
         inp = [1] * n + [0] * (m - n)
-        dim = ketrs.FixedNFockState.basis_dim(m, n)
+        dim = ketrs.cv.FixedNFockState.basis_dim(m, n)
         reps = 5 if dim <= 50_000 else 3
 
-        k_st = ketrs.FixedNFockState.from_passive_unitary(inp, u)
-        k_t = best_time(lambda: ketrs.FixedNFockState.from_passive_unitary(inp, u).probabilities(), reps)
+        k_st = ketrs.cv.FixedNFockState.from_passive_unitary(inp, u)
+        k_t = best_time(lambda: ketrs.cv.FixedNFockState.from_passive_unitary(inp, u).probabilities(), reps)
         row = f"{f'({m}, {n})':>10} | {dim:8d} | {fmt_ms(k_t):>10}"
 
         if perceval is not None:
@@ -360,7 +360,7 @@ def bench_cutoff_fock(piquasso, qutip) -> None:
         (4, 8),
     ]
     for m, d in cases:
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
             c.squeeze(0.25, 0.1 * i, i).displace(0.2, -0.2 * i, i)
         for i in range(m - 1):
@@ -371,8 +371,8 @@ def bench_cutoff_fock(piquasso, qutip) -> None:
             c.cross_kerr(-0.15, i, i + 1)
 
         reps = 5 if d**m <= 10_000 else 3
-        k_st = ketrs.FockState.from_circuit(c, cutoff=d)
-        k_t = best_time(lambda: ketrs.FockState.from_circuit(c, cutoff=d).probabilities(), reps)
+        k_st = ketrs.cv.FockState.from_circuit(c, cutoff=d)
+        k_t = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).probabilities(), reps)
         row = f"{f'({m}, {d})':>10} | {fmt_ms(k_t):>10}"
 
         if piquasso is not None:
@@ -462,7 +462,7 @@ def bench_boson_sampling(perceval, piquasso) -> None:
         inp = [1] * n + [0] * (m - n)
         reps = 5 if n <= 12 else 3
 
-        k_t = best_time(lambda: ketrs.boson_sample(u, inp, shots, seed=1), reps)
+        k_t = best_time(lambda: ketrs.cv.boson_sample(u, inp, shots, seed=1), reps)
         row = f"{f'({m}, {n})':>10} | {fmt_ms(k_t):>10}"
 
         if perceval is not None:
@@ -503,16 +503,16 @@ def bench_gbs_sampling(thewalrus, piquasso) -> None:
         z = rng.normal(size=(m, m)) + 1j * rng.normal(size=(m, m))
         q, r = np.linalg.qr(z)
         u = q * (np.diag(r) / np.abs(np.diag(r)))
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
             c.squeeze(0.6, 0.0, i)
         c.passive(list(range(m)), u)
-        st = ketrs.GaussianState.from_circuit(c)
+        st = ketrs.cv.GaussianState.from_circuit(c)
         cov = st.cov()
         mu = st.means()
 
         reps = 3
-        k_t = best_time(lambda: ketrs.sample_gbs_threshold(st, shots, seed=1), reps)
+        k_t = best_time(lambda: ketrs.cv.sample_gbs_threshold(st, shots, seed=1), reps)
         row = f"{m:6d} | {fmt_ms(k_t):>10}"
 
         if thewalrus is not None:
@@ -541,16 +541,16 @@ def bench_gbs_sampling(thewalrus, piquasso) -> None:
         z = rng.normal(size=(m, m)) + 1j * rng.normal(size=(m, m))
         q, r = np.linalg.qr(z)
         u = q * (np.diag(r) / np.abs(np.diag(r)))
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
             c.squeeze(0.6, 0.0, i)
         c.passive(list(range(m)), u)
-        st = ketrs.GaussianState.from_circuit(c)
+        st = ketrs.cv.GaussianState.from_circuit(c)
         cov = st.cov()
         mu = st.means()
 
         reps = 3
-        k_t = best_time(lambda: ketrs.sample_gbs_pnr(st, shots, max_photons=12, seed=1), reps)
+        k_t = best_time(lambda: ketrs.cv.sample_gbs_pnr(st, shots, max_photons=12, seed=1), reps)
         row = f"{m:6d} | {fmt_ms(k_t):>10}"
 
         if thewalrus is not None:
@@ -578,15 +578,15 @@ def bench_window_sampler() -> None:
     print(f"{'modes':>6} | {'width':>5} | {'ketrs':>10}")
     print("-" * 29)
     for m in (50, 100, 250, 500):
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
-            c.set_input(i, ketrs.ModeState.fock(1))
+            c.set_input(i, ketrs.cv.ModeState.fock(1))
         for i in range(m - 1):
             c.beam_splitter(np.pi / 4.0, 0.0, i, i + 1)
             c.measure_photons(i)
         c.measure_photons(m - 1)
-        w = ketrs.WindowSampler.max_window_width(c)
-        t = best_time(lambda: ketrs.WindowSampler.sample(c, cutoff=8, shots=100, seed=1), 3)
+        w = ketrs.cv.WindowSampler.max_window_width(c)
+        t = best_time(lambda: ketrs.cv.WindowSampler.sample(c, cutoff=8, shots=100, seed=1), 3)
         print(f"{m:6d} | {w:5d} | {fmt_ms(t):>10}")
 
 
@@ -597,20 +597,20 @@ def bench_gaussian_mixture() -> None:
     print("  " + "-" * 73)
     for alpha, d in ((2.0, 26), (2.8, 38), (3.5, 50)):
         c = (
-            ketrs.ModeCircuit(2)
-            .set_input(0, ketrs.ModeState.cat(alpha, 0.1, 0.0))
-            .set_input(1, ketrs.ModeState.cat(alpha, -0.2, 1.0))
+            ketrs.cv.ModeCircuit(2)
+            .set_input(0, ketrs.cv.ModeState.cat(alpha, 0.1, 0.0))
+            .set_input(1, ketrs.cv.ModeState.cat(alpha, -0.2, 1.0))
             .squeeze(0.25, 0.3, 0)
             .beam_splitter(0.6, 0.2, 0, 1)
             .displace(0.3, -0.1, 1)
         )
-        mix = ketrs.GaussianMixture.from_circuit(c)
-        fock = ketrs.FockState.from_circuit(c, cutoff=d)
+        mix = ketrs.cv.GaussianMixture.from_circuit(c)
+        fock = ketrs.cv.FockState.from_circuit(c, cutoff=d)
         assert abs(mix.mean_photons(0) - fock.mean_photons(0)) < 1e-3, (
             f"cat mismatch at α={alpha}: {mix.mean_photons(0)} vs {fock.mean_photons(0)}"
         )
-        t_mix = best_time(lambda: ketrs.GaussianMixture.from_circuit(c).mean_photons(0), 5)
-        t_fock = best_time(lambda: ketrs.FockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
+        t_mix = best_time(lambda: ketrs.cv.GaussianMixture.from_circuit(c).mean_photons(0), 5)
+        t_fock = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
         print(
             f"  {alpha:5.1f} | {d:6d} | {fock.truncation_error():10.2e} | {mix.n_terms:9d} | "
             f"{fmt_ms(t_mix):>10} | {fmt_ms(t_fock):>10} | {t_fock / t_mix:7.2f}x"
@@ -622,20 +622,20 @@ def bench_gaussian_mixture() -> None:
     for eps, d in ((0.25, 44), (0.18, 60), (0.12, 84)):
         sq_db = -10.0 * np.log10(np.tanh(eps))
         c = (
-            ketrs.ModeCircuit(2)
-            .set_input(0, ketrs.ModeState.gkp(eps, 0.0, 0.0))
-            .set_input(1, ketrs.ModeState.gkp(eps, 0.5 * np.pi, 0.0))
+            ketrs.cv.ModeCircuit(2)
+            .set_input(0, ketrs.cv.ModeState.gkp(eps, 0.0, 0.0))
+            .set_input(1, ketrs.cv.ModeState.gkp(eps, 0.5 * np.pi, 0.0))
             .cx(1.0, 0, 1)
         )
-        mix = ketrs.GaussianMixture.from_circuit(c)
-        fock = ketrs.FockState.from_circuit(c, cutoff=d)
+        mix = ketrs.cv.GaussianMixture.from_circuit(c)
+        fock = ketrs.cv.FockState.from_circuit(c, cutoff=d)
         assert abs(mix.mean_photons(0) - fock.mean_photons(0)) < 1e-2, (
             f"gkp mismatch at ε={eps}: {mix.mean_photons(0)} vs {fock.mean_photons(0)}"
         )
         t_mix = best_time(
-            lambda: ketrs.GaussianMixture.from_circuit(c).homodyne_pdf(0.0, 0.0, 1), 3
+            lambda: ketrs.cv.GaussianMixture.from_circuit(c).homodyne_pdf(0.0, 0.0, 1), 3
         )
-        t_fock = best_time(lambda: ketrs.FockState.from_circuit(c, cutoff=d).mean_photons(0), 2)
+        t_fock = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).mean_photons(0), 2)
         lbl = f"{eps:.2f} ({sq_db:.1f})"
         print(
             f"  {lbl:>11} | {d:6d} | {fock.truncation_error():10.2e} | {mix.n_terms:9d} | "
@@ -648,14 +648,14 @@ def bench_m5_mps_and_gpu() -> None:
     print(f"  {'modes':>5} | {'max χ':>5} | {'trunc err':>10} | {'ketrs MPS':>10}")
     print("  " + "-" * 41)
     for m in (10, 20, 40):
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for i in range(m):
             c.squeeze(0.2, 0.1 * i, i).kerr(0.3, i)
         for i in range(m - 1):
             c.beam_splitter(0.35, 0.2, i, i + 1)
-        mps = ketrs.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
+        mps = ketrs.cv.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
         t_mps = best_time(
-            lambda: ketrs.BosonicMps.from_circuit(c, cutoff=8, max_bond=24).mean_photons(0), 3
+            lambda: ketrs.cv.BosonicMps.from_circuit(c, cutoff=8, max_bond=24).mean_photons(0), 3
         )
         print(
             f"  {m:5d} | {mps.max_bond_dim:5d} | {mps.truncation_error():10.2e} | {fmt_ms(t_mps):>10}"
@@ -672,21 +672,21 @@ def bench_m5_mps_and_gpu() -> None:
     rng = np.random.default_rng(2026)
     for n in (16, 18, 20, 22, 24):
         mat = rng.normal(scale=0.35, size=(n, n)) + 1j * rng.normal(scale=0.35, size=(n, n))
-        p_cpu = ketrs.permanent(mat)
-        p_gpu = ketrs.permanent_gpu(mat)
+        p_cpu = ketrs.cv.permanent(mat)
+        p_gpu = ketrs.cv.permanent_gpu(mat)
         assert abs(p_gpu - p_cpu) / max(abs(p_cpu), 1.0) < 1e-10, (
             f"permanent mismatch at N={n}: {p_cpu} vs {p_gpu}"
         )
         reps = 3 if n <= 22 else 1
-        t_cpu = best_time(lambda: ketrs.permanent(mat), reps)
-        t_gpu = best_time(lambda: ketrs.permanent_gpu(mat), reps)
+        t_cpu = best_time(lambda: ketrs.cv.permanent(mat), reps)
+        t_gpu = best_time(lambda: ketrs.cv.permanent_gpu(mat), reps)
         print(f"  {n:4d} | {fmt_ms(t_cpu):>10} | {fmt_ms(t_gpu):>10} | {t_cpu / t_gpu:7.2f}x")
 
     print(f"\n=== GPU vs CPU Cutoff FockState ({dev}, depth-4 Squeeze+Displace+BS+Kerr+CrossKerr) ===")
     print(f"  {'(m, d)':>10} | {'dim':>9} | {'CPU ketrs':>10} | {'GPU ketrs':>10} | {'speedup':>8}")
     print("  " + "-" * 59)
     for m, d in ((4, 16), (4, 24), (5, 12), (5, 16), (6, 10)):
-        c = ketrs.ModeCircuit(m)
+        c = ketrs.cv.ModeCircuit(m)
         for layer in range(4):
             for i in range(m):
                 c.squeeze(0.12, 0.1 * i, i).displace(0.1, -0.1 * i, i)
@@ -696,13 +696,13 @@ def bench_m5_mps_and_gpu() -> None:
                 c.kerr(0.15, i)
             for i in range(layer % 2, m - 1, 2):
                 c.cross_kerr(-0.1, i, i + 1)
-        cpu_st = ketrs.FockState.from_circuit(c, cutoff=d)
-        gpu_st = ketrs.GpuFockState.from_circuit(c, cutoff=d)
+        cpu_st = ketrs.cv.FockState.from_circuit(c, cutoff=d)
+        gpu_st = ketrs.cv.GpuFockState.from_circuit(c, cutoff=d)
         assert abs(cpu_st.mean_photons(0) - gpu_st.mean_photons(0)) < 1e-10, (
             f"GpuFock mismatch at ({m}, {d})"
         )
-        t_cpu = best_time(lambda: ketrs.FockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
-        t_gpu = best_time(lambda: ketrs.GpuFockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
+        t_cpu = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
+        t_gpu = best_time(lambda: ketrs.cv.GpuFockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
         print(
             f"  {f'({m}, {d})':>10} | {d**m:9d} | {fmt_ms(t_cpu):>10} | {fmt_ms(t_gpu):>10} | "
             f"{t_cpu / t_gpu:7.2f}x"
@@ -730,7 +730,7 @@ def bench_m6_hybrid(bosonic_qiskit, qutip) -> None:
     ]
     for nq, nm, d in cases:
         dim = (1 << nq) * (d**nm)
-        c = ketrs.HybridCircuit(nq, nm)
+        c = ketrs.cv.HybridCircuit(nq, nm)
         for q in range(nq):
             c.h(q)
         if nq >= 2:
@@ -746,8 +746,8 @@ def bench_m6_hybrid(bosonic_qiskit, qutip) -> None:
             c.conditional_beam_splitter(0.3, 0.0, 0, 0, 1)
 
         reps = 5 if dim <= 1024 else 3
-        k_st = ketrs.HybridState.from_circuit(c, cutoff=d)
-        k_t = best_time(lambda: ketrs.HybridState.from_circuit(c, cutoff=d).probabilities(), reps)
+        k_st = ketrs.cv.HybridState.from_circuit(c, cutoff=d)
+        k_t = best_time(lambda: ketrs.cv.HybridState.from_circuit(c, cutoff=d).probabilities(), reps)
         row = f"  {f'({nq}, {nm}, {d})':>12} | {dim:6d} | {fmt_ms(k_t):>10}"
 
         if bosonic_qiskit is not None:

@@ -16,6 +16,6 @@
 
 ::: ketrs.from_qasm
 
-::: ketrs.qft
+::: ketrs.library.qft
 
-::: ketrs.ghz
+::: ketrs.library.ghz

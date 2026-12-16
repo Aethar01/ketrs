@@ -194,12 +194,12 @@ impl PyDensityMatrix {
     /// Pass `encoding="binary"` or `"gray"` to lower a mixed-dimension circuit
     /// to pure qubits automatically.
     #[staticmethod]
-    #[pyo3(signature = (circuit, noise=None, seed=None, encoding=None))]
+    #[pyo3(signature = (circuit, seed=None, noise=None, encoding=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
-        noise: Option<PyRef<'_, PyNoiseModel>>,
         seed: Option<u64>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
         encoding: Option<&str>,
     ) -> PyResult<Self> {
         let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
@@ -427,6 +427,31 @@ impl PyDensityMatrix {
             ));
         };
         py.detach(|| self.inner.fidelity(psi)).map_err(to_py_err)
+    }
+
+    /// Probability that measuring `qubit` gives 1.
+    fn probability_one(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.probability_one(qubit))
+            .map_err(to_py_err)
+    }
+
+    /// Measure `qubit` in the computational basis, collapsing `ρ`. Returns `0` or `1`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let one = py.detach(|| inner.measure(qubit, r)).map_err(to_py_err)?;
+        Ok(usize::from(one))
+    }
+
+    /// Measure `qubit` and reset it to `|0⟩⟨0|`.
+    #[pyo3(signature = (qubit, seed=None))]
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        py.detach(|| inner.reset(qubit, r)).map_err(to_py_err)
     }
 
     /// Draw `shots` basis-state indices without modifying the density matrix.

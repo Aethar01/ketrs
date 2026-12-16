@@ -105,7 +105,7 @@ def test_optimize_clifford_t_basis():
     )
 
     # Arbitrary QFT + continuous rotations.
-    c = ketrs.Circuit(3).ry(0.7, 0).rx(-0.4, 1).extend(ketrs.qft(3))
+    c = ketrs.Circuit(3).ry(0.7, 0).rx(-0.4, 1).extend(ketrs.library.qft(3))
     ct = c.optimize(basis="clifford+t", eps=1e-4)
     assert set(ct.gate_counts().keys()).issubset(ALLOWED_CLIFFORD_T)
     sv_exact = ketrs.Statevector.from_circuit(c)

@@ -121,31 +121,20 @@ impl PyStabilizerState {
         Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
-    /// Measure `qubit` in the computational basis, collapsing in place.
+    /// Measure `qubit` in the computational basis, collapsing in place. Returns `0` or `1`.
     #[pyo3(signature = (qubit, seed=None))]
-    fn measure(&mut self, qubit: usize, seed: Option<u64>) -> PyResult<bool> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
-        self.inner.measure(qubit, rng).map_err(to_py_err)
+    fn measure(&mut self, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
+        let one = self.inner.measure(qubit, rng).map_err(to_py_err)?;
+        Ok(usize::from(one))
     }
 
     /// Reset `qubit` to `|0⟩`.
     #[pyo3(signature = (qubit, seed=None))]
     fn reset(&mut self, qubit: usize, seed: Option<u64>) -> PyResult<()> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
         self.inner.reset(qubit, rng).map_err(to_py_err)
     }
 

@@ -648,12 +648,28 @@ impl DensityMatrix {
         }
     }
 
+    /// Probability that measuring `qubit` gives 1.
+    pub fn probability_one(&self, qubit: usize) -> Result<f64, Error> {
+        let (one, total) = self.qubit_weights(qubit)?;
+        Ok(if total > 0.0 { one / total } else { 0.0 })
+    }
+
     /// Measure `qubit` in the computational basis, collapsing `ρ`.
     pub fn measure(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<bool, Error> {
         let weights = self.qubit_weights(qubit)?;
         let outcome = rng.random::<f64>() * weights.1 < weights.0;
         self.collapse(qubit, outcome, weights);
         Ok(outcome)
+    }
+
+    /// Measure `qubit` and reset it to `|0⟩⟨0|`.
+    pub fn reset(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<(), Error> {
+        if self.measure(qubit, rng)? {
+            let mut flip = Circuit::new(self.n_qubits);
+            flip.x(qubit);
+            self.run(&flip)?;
+        }
+        Ok(())
     }
 
     /// Run a circuit (which may include measurements, resets, and classical

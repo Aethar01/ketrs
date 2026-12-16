@@ -21,7 +21,7 @@ If this prints `None`, check that you have a Vulkan 1.2 driver installed (on mac
 ```python
 import ketrs
 
-circ = ketrs.qft(24)
+circ = ketrs.library.qft(24)
 
 # Automatically picks FP64 if supported, otherwise FP32
 gpu_state = ketrs.GpuStatevector.from_circuit(circ)

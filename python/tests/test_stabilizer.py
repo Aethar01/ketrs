@@ -137,7 +137,7 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         assert a == b
 
     # >64-qubit sample_counts on MPS, PeriodicMPS, and StabilizerState.
-    ghz70 = ketrs.ghz(70)
+    ghz70 = ketrs.library.ghz(70)
     for st70 in (
         ketrs.MPS.from_circuit(ghz70, seed=1),
         ketrs.PeriodicMPS.from_circuit(ghz70, seed=1),
@@ -153,9 +153,43 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
     assert idx == 1
     assert sv_ch.probability_one(0) == pytest.approx(1.0)
 
+    # Unified measure(q, seed=) -> int, reset(q, seed=), probability_one(q) across engines.
+    bell_u = ketrs.Circuit(2).h(0).cx(0, 1)
+    for engine in (
+        ketrs.Statevector.from_circuit(bell_u, seed=3),
+        ketrs.DensityMatrix.from_circuit(bell_u, 3),  # positional seed matches all engines
+        ketrs.MPS.from_circuit(bell_u, seed=3),
+        ketrs.PeriodicMPS.from_circuit(bell_u, seed=3),
+        ketrs.StabilizerState.from_circuit(bell_u, seed=3),
+        *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector.from_circuit(bell_u, seed=3)]),
+    ):
+        assert engine.probability_one(0) == pytest.approx(0.5, abs=1e-5)
+        outcome = engine.measure(0, seed=99)
+        assert type(outcome) is int and outcome in (0, 1)
+        assert engine.probability_one(1) == pytest.approx(float(outcome), abs=1e-5)
+        engine.reset(0, seed=99)
+        engine.reset(1, seed=99)
+        assert engine.probability_one(0) == pytest.approx(0.0, abs=1e-5)
+        assert engine.probability_one(1) == pytest.approx(0.0, abs=1e-5)
+
+    # SectorStatevector.copy() & norm_sqr(), PeriodicMPS.normalize(), Circuit.cswap(list).
+    sec = ketrs.SectorStatevector(ketrs.SectorBasis(2, [([0, 1], 1)]), 0b01, seed=7)
+    sec2 = sec.copy(seed=7)
+    assert sec.norm_sqr() == pytest.approx(1.0)
+    assert sec2.norm_sqr() == pytest.approx(1.0)
+    pmps = ketrs.PeriodicMPS.random(4, bond=2, seed=1)
+    pmps.normalize()
+    assert pmps.norm_sqr() == pytest.approx(1.0, abs=1e-12)
+    c_cs = ketrs.Circuit(4).x(0).x(1).x(2).cswap([0, 1], 2, 3)
+    assert ketrs.Statevector.from_circuit(c_cs).probability_one(3) == pytest.approx(1.0)
+
+    # Namespaces mirror Rust: ketrs.cv and ketrs.library.
+    assert hasattr(ketrs.cv, "GaussianState") and not hasattr(ketrs, "GaussianState")
+    assert hasattr(ketrs.library, "ghz") and not hasattr(ketrs, "ghz")
+
 
 def test_stabilizer_500_qubits_and_errors():
-    ghz = ketrs.ghz(500)
+    ghz = ketrs.library.ghz(500)
     st = ketrs.StabilizerState.from_circuit(ghz, seed=1)
     assert st.probability_one(0) == 0.5
     assert st.expectation("Z" + "I" * 498 + "Z") == 1.0

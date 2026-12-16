@@ -93,7 +93,7 @@ state.run(ketrs.Circuit(3).cx(1, 2))
 print(state.sample_counts(100))  # {'000': ~50, '111': ~50}
 ```
 
-Built-in circuit generators `ketrs.ghz(n)` and `ketrs.qft(n)` are also provided for convenience.
+Built-in circuit generators `ketrs.library.ghz(n)` and `ketrs.library.qft(n)` are also provided for convenience.
 
 ---
 

@@ -398,8 +398,8 @@ def run_stab(quick: bool) -> None:
 def run_opt() -> None:
     print("\n=== 6. Circuit Optimization (QFT(10) + QFT(10)†) ===")
     n = 10
-    kc = ketrs.qft(n)
-    kc.extend(ketrs.qft(n).inverse())
+    kc = ketrs.library.qft(n)
+    kc.extend(ketrs.library.qft(n).inverse())
     opt = kc.optimize(level=3)
     t_k = bench(lambda: kc.optimize(level=3), repeats=10)
     print(f"  ketrs={fmt_ms(t_k)}  (ops: {len(kc)} -> {len(opt)})")

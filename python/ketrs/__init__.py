@@ -3,34 +3,26 @@
 Qubit ordering follows Qiskit: qubit 0 is the least significant bit of a
 basis-state index.
 
+Core discrete engines and shared types live at top level (mirroring Rust's
+``ketrs::*``). Continuous-variable (qumode) & hybrid engines live in
+``ketrs.cv`` (mirroring ``ketrs::cv``), and standard circuits live in
+``ketrs.library`` (mirroring ``ketrs::library``).
+
 >>> import ketrs
 >>> bell = ketrs.Circuit(2).h(0).cx(0, 1)
 >>> ketrs.Statevector.from_circuit(bell).probabilities().round(3)
 array([0.5, 0. , 0. , 0.5])
 """
 
+from ketrs import cv, library
 from ketrs._ketrs import (
-    BosonSampler,
-    BosonicMps,
+    MPO,
+    MPS,
     Channel,
     Charge,
     Circuit,
-    CvChannel,
-    CvPlan,
     DensityMatrix,
     Eigenstate,
-    FixedNFockState,
-    FockDensityMatrix,
-    FockState,
-    GaussianMixture,
-    GaussianState,
-    HybridCircuit,
-    HybridState,
-    MPO,
-    MPS,
-    Measured,
-    ModeCircuit,
-    ModeState,
     NoiseModel,
     Operator,
     Parameter,
@@ -42,52 +34,20 @@ from ketrs._ketrs import (
     SparseOperator,
     StabilizerState,
     Statevector,
-    WindowSampler,
     __version__,
-    boson_sample,
     from_qasm,
-    ghz,
     gpu_device,
-    hafnian,
-    hafnian_repeated,
-    loop_hafnian,
-    loop_hafnian_batch,
     lowest_eigenstates,
-    permanent,
-    plan_circuit,
-    pseudo_pnr,
-    qft,
-    run_cv,
-    sample_cv,
-    sample_gbs_pnr,
-    sample_gbs_threshold,
-    time_bin_interferometer,
-    time_bin_unitary,
-    torontonian,
 )
 
 __all__ = [
-    "BosonSampler",
-    "BosonicMps",
+    "MPO",
+    "MPS",
     "Channel",
     "Charge",
     "Circuit",
-    "CvChannel",
-    "CvPlan",
     "DensityMatrix",
     "Eigenstate",
-    "FixedNFockState",
-    "FockDensityMatrix",
-    "FockState",
-    "GaussianMixture",
-    "GaussianState",
-    "HybridCircuit",
-    "HybridState",
-    "MPO",
-    "MPS",
-    "Measured",
-    "ModeCircuit",
-    "ModeState",
     "NoiseModel",
     "Operator",
     "Parameter",
@@ -99,34 +59,18 @@ __all__ = [
     "SparseOperator",
     "StabilizerState",
     "Statevector",
-    "WindowSampler",
     "__version__",
-    "boson_sample",
+    "cv",
     "from_qasm",
-    "ghz",
     "gpu_device",
-    "hafnian",
-    "hafnian_repeated",
-    "loop_hafnian",
-    "loop_hafnian_batch",
+    "library",
     "lowest_eigenstates",
-    "permanent",
-    "plan_circuit",
-    "pseudo_pnr",
-    "qft",
-    "run_cv",
-    "sample_cv",
-    "sample_gbs_pnr",
-    "sample_gbs_threshold",
-    "time_bin_interferometer",
-    "time_bin_unitary",
-    "torontonian",
 ]
 
 # Present only in builds with GPU support (the `gpu` feature).
 try:
-    from ketrs._ketrs import GpuFockState, GpuStatevector, permanent_gpu  # noqa: F401
+    from ketrs._ketrs import GpuStatevector  # noqa: F401
 
-    __all__.extend(["GpuFockState", "GpuStatevector", "permanent_gpu"])
+    __all__.append("GpuStatevector")
 except ImportError:
     pass

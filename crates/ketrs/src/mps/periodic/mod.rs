@@ -149,7 +149,7 @@ impl PeriodicMps {
                 t.data.iter_mut().for_each(|a| *a *= target / nrm);
             }
         }
-        pmps.normalise();
+        pmps.normalize();
         pmps
     }
 
@@ -297,7 +297,7 @@ impl PeriodicMps {
 
     /// Rescale site tensors evenly so `norm_sqr() == 1` without disturbing
     /// relative bond scales.
-    pub fn normalise(&mut self) {
+    pub fn normalize(&mut self) {
         let n = self.n_qubits();
         // First balance individual tensor Frobenius norms so the product doesn't
         // overflow/underflow before computing the exact trace norm.
@@ -453,6 +453,16 @@ impl PeriodicMps {
         let outcome = rng.random::<f64>() < p1;
         let _ = self.project(qubit, outcome)?;
         Ok(outcome)
+    }
+
+    /// Measure `qubit` and reset it to `|0⟩`.
+    pub fn reset(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<(), Error> {
+        if self.measure(qubit, rng)? {
+            let mut flip = Circuit::new(self.n_qubits());
+            flip.x(qubit);
+            self.run(&flip)?;
+        }
+        Ok(())
     }
 
     /// Draw `shots` samples of every qubit (one bit per qubit) by sequential

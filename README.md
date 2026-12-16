@@ -176,7 +176,7 @@ import ketrs
 
 print("Detected GPU:", ketrs.gpu_device())
 
-circ = ketrs.qft(22)
+circ = ketrs.library.qft(22)
 # Use dtype="complex64" for maximum throughput on consumer GPUs,
 # or omit dtype to automatically pick the GPU's highest precision.
 gpu_state = ketrs.GpuStatevector.from_circuit(circ, dtype="complex64")
