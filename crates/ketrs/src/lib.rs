@@ -57,6 +57,7 @@ pub mod qasm;
 pub mod scalar;
 pub mod sector;
 pub mod sparse;
+pub mod stabilizer;
 pub mod statevector;
 mod trajectory;
 
@@ -83,4 +84,5 @@ pub use sector::{
     SectorStatevector32,
 };
 pub use sparse::SparseOperator;
+pub use stabilizer::StabilizerState;
 pub use statevector::{DenseState, RealStatevector, RealStatevector32, Statevector, Statevector32};

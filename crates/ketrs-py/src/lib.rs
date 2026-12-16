@@ -86,6 +86,7 @@ mod gpu;
 mod mps;
 mod qudit;
 mod sector;
+mod stabilizer;
 
 use ketrs::SectorState;
 use ketrs::statevector::EigenOptions;
@@ -1752,7 +1753,7 @@ struct PyStatevector {
 }
 
 impl PyStatevector {
-    fn wrap(state: State, rng: StdRng) -> Self {
+    pub(crate) fn wrap(state: State, rng: StdRng) -> Self {
         PyStatevector {
             state: SvInner::Qubit(state),
             rng,
@@ -3065,6 +3066,7 @@ fn _ketrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mps::register(m)?;
     qudit::register(m)?;
     density::register(m)?;
+    stabilizer::register(m)?;
     cv::register(m)?;
     #[cfg(feature = "gpu")]
     gpu::register(m)?;

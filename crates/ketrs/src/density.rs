@@ -190,6 +190,77 @@ impl Channel {
         Some(terms)
     }
 
+    /// If every Kraus operator is proportional to a Pauli string, return the
+    /// probability distribution `(p, paulis)` where `paulis[q]` acts on local
+    /// qubit `q`. Returns `None` for non-Pauli channels (e.g. amplitude damping).
+    pub(crate) fn as_pauli_mixture(&self) -> Option<Vec<(f64, Vec<Pauli>)>> {
+        let mixture = self.as_mixture()?;
+        let n = self.n_qubits;
+        let dim = 1usize << n;
+        let mut out = Vec::with_capacity(mixture.len());
+        for (p, u) in mixture {
+            // Find the unique non-zero entry in column 0 to determine the X mask.
+            let mut x_mask = None;
+            let mut phase0 = ZERO;
+            for r in 0..dim {
+                if u[r * dim].norm() > 1e-10 {
+                    if x_mask.is_some() {
+                        return None;
+                    }
+                    x_mask = Some(r);
+                    phase0 = u[r * dim];
+                }
+            }
+            let x_mask = x_mask?;
+            if (phase0.norm() - 1.0).abs() > 1e-10 {
+                return None;
+            }
+            // Determine Z mask from relative signs on basis states `1 << q`.
+            let mut z_mask = 0usize;
+            for q in 0..n {
+                let col = 1usize << q;
+                let row = col ^ x_mask;
+                let ratio = u[row * dim + col] / phase0;
+                if (ratio - ONE).norm() < 1e-10 {
+                    // z bit = 0
+                } else if (ratio + ONE).norm() < 1e-10 {
+                    z_mask |= 1usize << q;
+                } else {
+                    return None;
+                }
+            }
+            // Verify every matrix entry matches `phase0 * (-1)^|col & z_mask| * delta_{row, col ^ x_mask}`.
+            for col in 0..dim {
+                let expected_row = col ^ x_mask;
+                let sign = if (col & z_mask).count_ones() % 2 == 1 {
+                    -phase0
+                } else {
+                    phase0
+                };
+                for row in 0..dim {
+                    let want = if row == expected_row { sign } else { ZERO };
+                    if (u[row * dim + col] - want).norm() > 1e-10 {
+                        return None;
+                    }
+                }
+            }
+            let paulis = (0..n)
+                .map(|q| {
+                    let x = (x_mask >> q) & 1 != 0;
+                    let z = (z_mask >> q) & 1 != 0;
+                    match (x, z) {
+                        (false, false) => Pauli::I,
+                        (true, false) => Pauli::X,
+                        (false, true) => Pauli::Z,
+                        (true, true) => Pauli::Y,
+                    }
+                })
+                .collect();
+            out.push((p, paulis));
+        }
+        Some(out)
+    }
+
     /// The Kraus operators, each `2^k × 2^k` row-major.
     pub fn kraus(&self) -> &[Vec<C64>] {
         &self.kraus
