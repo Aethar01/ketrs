@@ -11,7 +11,7 @@
 //! (rows `0..n` destabilizers, rows `n..2n` stabilizers) in **column-major**
 //! `u64`-packed form so both Clifford gates and projective measurements run
 //! 64 rows at a time. Static Clifford circuits with Pauli noise automatically
-//! dispatch `sample_circuit` / `sample_noisy` through a 64-shot word-packed
+//! dispatch `sample_circuit` / `sample_noisy` through a 256-shot SIMD-packed
 //! Pauli-frame sampler (`frame.rs`).
 
 mod frame;
@@ -126,21 +126,23 @@ impl StabilizerState {
 
     /// Apply Hadamard `H` on qubit `q`.
     pub(crate) fn apply_h(&mut self, q: usize) {
-        let xq = &mut self.x[q];
-        let zq = &mut self.z[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let xq = &self.x[q][..n];
+        let zq = &self.z[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= xq[w] & zq[w];
-            std::mem::swap(&mut xq[w], &mut zq[w]);
         }
+        std::mem::swap(&mut self.x[q], &mut self.z[q]);
     }
 
     /// Apply phase gate `S` on qubit `q`.
     pub(crate) fn apply_s(&mut self, q: usize) {
-        let xq = &self.x[q];
-        let zq = &mut self.z[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let xq = &self.x[q][..n];
+        let zq = &mut self.z[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= xq[w] & zq[w];
             zq[w] ^= xq[w];
         }
@@ -148,10 +150,11 @@ impl StabilizerState {
 
     /// Apply inverse phase gate `S†` on qubit `q`.
     pub(crate) fn apply_sdg(&mut self, q: usize) {
-        let xq = &self.x[q];
-        let zq = &mut self.z[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let xq = &self.x[q][..n];
+        let zq = &mut self.z[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             zq[w] ^= xq[w];
             r[w] ^= xq[w] & zq[w];
         }
@@ -159,28 +162,31 @@ impl StabilizerState {
 
     /// Apply Pauli `X` on qubit `q`.
     pub(crate) fn apply_x(&mut self, q: usize) {
-        let zq = &self.z[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let zq = &self.z[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= zq[w];
         }
     }
 
     /// Apply Pauli `Z` on qubit `q`.
     pub(crate) fn apply_z(&mut self, q: usize) {
-        let xq = &self.x[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let xq = &self.x[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= xq[w];
         }
     }
 
     /// Apply Pauli `Y` on qubit `q`.
     pub(crate) fn apply_y(&mut self, q: usize) {
-        let xq = &self.x[q];
-        let zq = &self.z[q];
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let n = self.row_words;
+        let xq = &self.x[q][..n];
+        let zq = &self.z[q][..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= xq[w] ^ zq[w];
         }
     }
@@ -202,11 +208,15 @@ impl StabilizerState {
     /// Apply `CX(control, target)`.
     pub(crate) fn apply_cx(&mut self, control: usize, target: usize) {
         debug_assert_ne!(control, target);
-        // Split mutable borrows cleanly by index.
+        let n = self.row_words;
         let (xc, xt) = borrow_two_mut(&mut self.x, control, target);
         let (zc, zt) = borrow_two_mut(&mut self.z, control, target);
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let xc = &xc[..n];
+        let xt = &mut xt[..n];
+        let zc = &mut zc[..n];
+        let zt = &zt[..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= (xc[w] & zt[w]) & (xt[w] ^ zc[w] ^ !0u64);
             xt[w] ^= xc[w];
             zc[w] ^= zt[w];
@@ -216,10 +226,14 @@ impl StabilizerState {
     /// Apply `CZ(a, b)`.
     pub(crate) fn apply_cz(&mut self, a: usize, b: usize) {
         debug_assert_ne!(a, b);
-        let (xa, xb) = (&self.x[a], &self.x[b]);
+        let n = self.row_words;
+        let xa = &self.x[a][..n];
+        let xb = &self.x[b][..n];
         let (za, zb) = borrow_two_mut(&mut self.z, a, b);
-        let r = &mut self.r;
-        for w in 0..self.row_words {
+        let za = &mut za[..n];
+        let zb = &mut zb[..n];
+        let r = &mut self.r[..n];
+        for w in 0..n {
             r[w] ^= (xa[w] & xb[w]) & (za[w] ^ zb[w]);
             za[w] ^= xb[w];
             zb[w] ^= xa[w];
@@ -578,8 +592,20 @@ impl StabilizerState {
     /// Multiply row `pivot` into every row whose bit is set in `mask` (bit-parallel
     /// across 64 rows per word). Every masked row must commute with `pivot`.
     fn rowmult_masked(&mut self, pivot: usize, mask: &[u64]) {
-        let mut lo = vec![0u64; self.row_words];
-        let mut hi = vec![0u64; self.row_words];
+        const STACK_WORDS: usize = 32; // up to 1024 qubits with zero heap allocation
+        let mut lo_stack = [0u64; STACK_WORDS];
+        let mut hi_stack = [0u64; STACK_WORDS];
+        let mut lo_heap;
+        let mut hi_heap;
+        let rw = self.row_words;
+        let (lo, hi): (&mut [u64], &mut [u64]) = if rw <= STACK_WORDS {
+            (&mut lo_stack[..rw], &mut hi_stack[..rw])
+        } else {
+            lo_heap = vec![0u64; rw];
+            hi_heap = vec![0u64; rw];
+            (&mut lo_heap[..rw], &mut hi_heap[..rw])
+        };
+        let mask = &mask[..rw];
         let pivot_r_mask = if Self::get_bit(&self.r, pivot) {
             !0u64
         } else {
@@ -592,42 +618,69 @@ impl StabilizerState {
             if !px && !pz {
                 continue;
             }
-            let xj = &mut self.x[j];
-            let zj = &mut self.z[j];
-            for w in 0..self.row_words {
-                let m = mask[w];
-                if m == 0 {
-                    continue;
+            let xj = &mut self.x[j][..rw];
+            let zj = &mut self.z[j][..rw];
+            match (px, pz) {
+                (true, false) => {
+                    for w in 0..rw {
+                        let m = mask[w];
+                        if m == 0 {
+                            continue;
+                        }
+                        let tx = xj[w];
+                        let tz = zj[w];
+                        let pos = tz & tx & m;
+                        let neg = tz & !tx & m;
+                        hi[w] ^= lo[w] & pos;
+                        lo[w] ^= pos;
+                        lo[w] ^= neg;
+                        hi[w] ^= lo[w] & neg;
+                        xj[w] = tx ^ m;
+                    }
                 }
-                let tx = xj[w];
-                let tz = zj[w];
-                let (pos, neg) = match (px, pz) {
-                    // X * Y = +i Z, X * Z = -i Y
-                    (true, false) => (tz & tx, tz & !tx),
-                    // Z * X = +i Y, Z * Y = -i X
-                    (false, true) => (tx & !tz, tx & tz),
-                    // Y * Z = +i X, Y * X = -i Z
-                    (true, true) => (!tx & tz, tx & !tz),
-                    (false, false) => unreachable!(),
-                };
-                let pos = pos & m;
-                let neg = neg & m;
-                hi[w] ^= lo[w] & pos;
-                lo[w] ^= pos;
-                lo[w] ^= neg;
-                hi[w] ^= lo[w] & neg;
-                if px {
-                    xj[w] = tx ^ m;
+                (false, true) => {
+                    for w in 0..rw {
+                        let m = mask[w];
+                        if m == 0 {
+                            continue;
+                        }
+                        let tx = xj[w];
+                        let tz = zj[w];
+                        let pos = tx & !tz & m;
+                        let neg = tx & tz & m;
+                        hi[w] ^= lo[w] & pos;
+                        lo[w] ^= pos;
+                        lo[w] ^= neg;
+                        hi[w] ^= lo[w] & neg;
+                        zj[w] = tz ^ m;
+                    }
                 }
-                if pz {
-                    zj[w] = tz ^ m;
+                (true, true) => {
+                    for w in 0..rw {
+                        let m = mask[w];
+                        if m == 0 {
+                            continue;
+                        }
+                        let tx = xj[w];
+                        let tz = zj[w];
+                        let pos = !tx & tz & m;
+                        let neg = tx & !tz & m;
+                        hi[w] ^= lo[w] & pos;
+                        lo[w] ^= pos;
+                        lo[w] ^= neg;
+                        hi[w] ^= lo[w] & neg;
+                        xj[w] = tx ^ m;
+                        zj[w] = tz ^ m;
+                    }
                 }
+                (false, false) => unreachable!(),
             }
         }
 
-        for w in 0..self.row_words {
+        let r = &mut self.r[..rw];
+        for w in 0..rw {
             debug_assert_eq!(lo[w] & mask[w], 0, "rowmult_masked requires commuting rows");
-            self.r[w] ^= (pivot_r_mask ^ hi[w]) & mask[w];
+            r[w] ^= (pivot_r_mask ^ hi[w]) & mask[w];
         }
     }
 

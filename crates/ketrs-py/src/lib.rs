@@ -928,10 +928,9 @@ impl PyCircuit {
     ///   `None` (default) preserves realness under `basis="native"` and allows
     ///   general complex `{U, CX}` synthesis under `basis="cx"`.
     /// - `eps`: target per-gate operator-norm accuracy in `[1e-10, 0.5]` for
-    ///   `basis="clifford+t"` (default `1e-6`). Note: `basis="clifford+t"` uses
-    ///   Matsumoto–Amano + Solovay–Kitaev synthesis (polylogarithmic gate count),
-    ///   which emits longer sequences than the Ross–Selinger estimates from
-    ///   `estimate_resources()`.
+    ///   `basis="clifford+t"` (default `1e-6`). Uses pure-Rust Ross–Selinger
+    ///   `gridsynth` (`~3.02 · log₂(1/eps)` T gates per axial rotation, matching
+    ///   `estimate_resources()`), with a lazily initialized Solovay–Kitaev fallback.
     #[pyo3(signature = (level=2, basis="native", tolerance=1e-12, remove_diagonal_before_measure=true, preserve_real=None, eps=1e-6))]
     #[allow(clippy::too_many_arguments)]
     fn optimize(

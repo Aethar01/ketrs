@@ -1260,6 +1260,121 @@ impl Tile {
             )
             .reduce(identity, reduce)
     }
+
+    /// Dynamic-arity equivalent of [`map_reduce`](Self::map_reduce) operating on
+    /// `psi` together with `lambdas.len()` cotangent vectors, sharing the same
+    /// tile schedule across all vectors in one cache-blocked pass.
+    pub(super) fn map_reduce_multi<T: Scalar, R: Send>(
+        &self,
+        psi: &mut [T],
+        lambdas: &mut [Vec<T>],
+        f: impl Fn(usize, &mut [T], &mut [&mut [T]]) -> R + Sync,
+        identity: impl Fn() -> R + Sync + Send,
+        reduce: impl Fn(R, R) -> R + Sync + Send,
+    ) -> R {
+        let len = 1 << self.n_qubits;
+        assert_eq!(psi.len(), len);
+        for l in lambdas.iter() {
+            assert_eq!(l.len(), len);
+        }
+        let k = self.k();
+        let outside = (len - 1) & !self.qubits;
+        let psi_ptr = SharedMut(psi.as_mut_ptr());
+        let lam_ptrs: Vec<SharedMut<T>> = lambdas
+            .iter_mut()
+            .map(|v| SharedMut(v.as_mut_ptr()))
+            .collect();
+        let m = lam_ptrs.len();
+        let contiguous = self.low == k;
+        let run = 1 << self.low;
+        (0..1usize << (self.n_qubits - k))
+            .into_par_iter()
+            .map_init(
+                || {
+                    let size = if contiguous { 0 } else { 1 << k };
+                    let psi_buf = vec![T::ZERO; size];
+                    let lam_bufs = (0..m).map(|_| vec![T::ZERO; size]).collect::<Vec<_>>();
+                    (psi_buf, lam_bufs)
+                },
+                |(psi_buf, lam_bufs), o| {
+                    let psi_ptr = &psi_ptr;
+                    let base = deposit(o, outside);
+                    if contiguous {
+                        // SAFETY: `base` varies only over bits outside `self.qubits`,
+                        // and `self.low == k` means `self.qubits` is `0..k`, so each
+                        // tile `[base, base + 2^k)` is disjoint across `o`, and `psi`
+                        // and every `lambdas[i]` are distinct mutable allocations of
+                        // length `1 << self.n_qubits`.
+                        let psi_tile =
+                            unsafe { std::slice::from_raw_parts_mut(psi_ptr.0.add(base), 1 << k) };
+                        if m <= 16 {
+                            let mut stack: [&mut [T]; 16] = std::array::from_fn(|_| &mut [][..]);
+                            for (dst, p) in stack.iter_mut().zip(&lam_ptrs) {
+                                // SAFETY: same disjointness and bounds guarantee as above.
+                                *dst = unsafe {
+                                    std::slice::from_raw_parts_mut(p.0.add(base), 1 << k)
+                                };
+                            }
+                            return f(base, psi_tile, &mut stack[..m]);
+                        }
+                        let mut lam_tiles: Vec<&mut [T]> = lam_ptrs
+                            .iter()
+                            .map(|p| {
+                                // SAFETY: same disjointness and bounds guarantee as above.
+                                unsafe { std::slice::from_raw_parts_mut(p.0.add(base), 1 << k) }
+                            })
+                            .collect();
+                        return f(base, psi_tile, &mut lam_tiles);
+                    }
+                    // SAFETY: for every `o`, `base` sets only bits outside `self.qubits`
+                    // and `offset` sets only bits inside `self.qubits` (in steps of `run`),
+                    // so all `(base + offset)..(base + offset + run)` ranges are disjoint
+                    // across `o` and in bounds of `len = 1 << self.n_qubits`.
+                    for (chunk, &offset) in psi_buf.chunks_exact_mut(run).zip(&self.runs) {
+                        let src = unsafe {
+                            std::slice::from_raw_parts(psi_ptr.0.add(base + offset), run)
+                        };
+                        chunk.copy_from_slice(src);
+                    }
+                    for (buf, ptr) in lam_bufs.iter_mut().zip(&lam_ptrs) {
+                        for (chunk, &offset) in buf.chunks_exact_mut(run).zip(&self.runs) {
+                            let src = unsafe {
+                                std::slice::from_raw_parts(ptr.0.add(base + offset), run)
+                            };
+                            chunk.copy_from_slice(src);
+                        }
+                    }
+                    let result = if m <= 16 {
+                        let mut stack: [&mut [T]; 16] = std::array::from_fn(|_| &mut [][..]);
+                        for (dst, b) in stack.iter_mut().zip(lam_bufs.iter_mut()) {
+                            *dst = b.as_mut_slice();
+                        }
+                        f(base, psi_buf.as_mut_slice(), &mut stack[..m])
+                    } else {
+                        let mut lam_tiles: Vec<&mut [T]> =
+                            lam_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+                        f(base, psi_buf.as_mut_slice(), &mut lam_tiles)
+                    };
+                    // SAFETY: same disjointness and bounds guarantee as the gather above.
+                    for (chunk, &offset) in psi_buf.chunks_exact(run).zip(&self.runs) {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(psi_ptr.0.add(base + offset), run)
+                        };
+                        dst.copy_from_slice(chunk);
+                    }
+                    for (buf, ptr) in lam_bufs.iter().zip(&lam_ptrs) {
+                        for (chunk, &offset) in buf.chunks_exact(run).zip(&self.runs) {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(ptr.0.add(base + offset), run)
+                            };
+                            dst.copy_from_slice(chunk);
+                        }
+                    }
+                    result
+                },
+            )
+            .reduce(identity, reduce)
+    }
 }
 
 /// Apply a matrix, given by each row's nonzero entries, to `qubits` (`m`

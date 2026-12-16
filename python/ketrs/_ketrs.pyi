@@ -256,9 +256,10 @@ class Circuit:
                 `None` (default) preserves realness under `basis="native"` and allows
                 general complex `{U, CX}` synthesis under `basis="cx"`.
             eps: Target per-gate operator-norm accuracy in `[1e-10, 0.5]` when
-                `basis="clifford+t"`. Uses Matsumoto–Amano + Solovay–Kitaev synthesis,
-                which produces longer sequences than the Ross–Selinger estimates from
-                `estimate_resources()`.
+                `basis="clifford+t"`. Uses pure-Rust Ross–Selinger `gridsynth`
+                (`~3.02 · log₂(1/eps)` T gates per axial rotation, matching
+                `estimate_resources()`), with a lazily initialized Solovay–Kitaev
+                fallback.
         """
         ...
 

@@ -117,9 +117,7 @@ impl Generator {
                     {
                         let (llo, lhi) = lc.split_at(stride);
                         let (plo, phi) = pc.split_at(stride);
-                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
-                            acc += la.conj() * pb + lb.conj() * pa;
-                        }
+                        acc += slice_dot(llo, phi) + slice_dot(lhi, plo);
                     }
                     return acc;
                 }
@@ -137,9 +135,7 @@ impl Generator {
                     {
                         let (llo, lhi) = lc.split_at(stride);
                         let (plo, phi) = pc.split_at(stride);
-                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
-                            acc += lb.conj() * pa - la.conj() * pb;
-                        }
+                        acc += slice_dot(lhi, plo) - slice_dot(llo, phi);
                     }
                     return acc;
                 }
@@ -158,9 +154,7 @@ impl Generator {
                     {
                         let (llo, lhi) = lc.split_at(stride);
                         let (plo, phi) = pc.split_at(stride);
-                        for (((&la, &lb), &pa), &pb) in llo.iter().zip(lhi).zip(plo).zip(phi) {
-                            acc += la.conj() * pa - lb.conj() * pb;
-                        }
+                        acc += slice_dot(llo, plo) - slice_dot(lhi, phi);
                     }
                     return acc;
                 }
@@ -310,10 +304,13 @@ fn backward_steps<T: Scalar>(circuit: &Circuit, bound: &Circuit) -> Result<Vec<S
     Ok(steps)
 }
 
+/// Lookahead window for commuting tile scheduling in adjoint sweeps.
+const SWEEP_LOOKAHEAD: usize = 64;
+
 /// Run `steps` on ψ and λ, accumulating overlaps into `gradient`. Runs of
-/// steps on few enough qubits go tile by tile (see [`Tile`]), so each tile
-/// of both vectors stays in cache while every gate and overlap in the run
-/// passes over it.
+/// commuting steps on few enough qubits go tile by tile (see [`Tile`]), so
+/// each tile of both vectors stays in cache while every gate and overlap in
+/// the batch passes over it.
 fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient: &mut [f64]) {
     let mut record = |terms: &[(usize, f64)], overlap: C64| {
         for &(parameter, scale) in terms {
@@ -321,22 +318,41 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
         }
     };
     let n_qubits = psi.len().trailing_zeros() as usize;
-    let mut rest = steps;
-    while let Some(first) = rest.first() {
-        // In order: overlaps read the vectors at fixed points.
-        let cover = Tile::cover(n_qubits, TILE_QUBITS, rest.iter().map(Step::masks), false);
+    // Below TILE_QUBITS + 1, Tile::cover always returns None; skip scheduling
+    // altogether so small-n sweeps stay O(steps).
+    if n_qubits <= TILE_QUBITS {
+        for step in steps {
+            match step {
+                Step::Overlap(g, terms) => record(terms, g.overlap(lambda, psi)),
+                Step::Apply(op) => {
+                    op.apply(psi);
+                    op.apply(lambda);
+                }
+            }
+        }
+        return;
+    }
+    let masks: Vec<_> = steps.iter().map(Step::masks).collect();
+    let mut pending: std::collections::VecDeque<usize> = (0..steps.len()).collect();
+    let mut win_idx = Vec::with_capacity(SWEEP_LOOKAHEAD);
+    let mut is_taken = [false; SWEEP_LOOKAHEAD];
+    while !pending.is_empty() {
+        let window = pending.len().min(SWEEP_LOOKAHEAD);
+        win_idx.clear();
+        win_idx.extend(pending.iter().take(window).copied());
+        let candidates = win_idx.iter().map(|&i| masks[i]);
+        let cover = Tile::cover(n_qubits, TILE_QUBITS, candidates, true);
         if let Some((tile, taken)) = cover.filter(|(_, taken)| taken.len() >= 2) {
-            let (batch, tail) = rest.split_at(taken.len());
-            let local: Vec<_> = batch
+            let local: Vec<_> = taken
                 .iter()
-                .map(|step| match step {
+                .map(|&t| match &steps[win_idx[t]] {
                     Step::Overlap(g, _) => TileStep::Overlap(g.localize(&tile)),
                     Step::Apply(op) => TileStep::Apply(op.localize(&tile)),
                 })
                 .collect();
-            let n_overlaps = batch
+            let n_overlaps = taken
                 .iter()
-                .filter(|step| matches!(step, Step::Overlap(..)))
+                .filter(|&&t| matches!(steps[win_idx[t]], Step::Overlap(..)))
                 .count();
             let sums = tile.map_reduce(
                 [&mut *psi, &mut *lambda],
@@ -361,32 +377,184 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
                     a
                 },
             );
-            let overlaps = batch.iter().filter_map(|step| match step {
+            let overlaps = taken.iter().filter_map(|&t| match &steps[win_idx[t]] {
                 Step::Overlap(_, terms) => Some(terms),
                 Step::Apply(_) => None,
             });
             for (terms, sum) in overlaps.zip(sums) {
                 record(terms, sum);
             }
-            rest = tail;
+            is_taken[..window].fill(false);
+            for &t in &taken {
+                is_taken[t] = true;
+            }
+            pending.drain(..window);
+            for j in (0..window).rev() {
+                if !is_taken[j] {
+                    pending.push_front(win_idx[j]);
+                }
+            }
         } else {
-            match first {
+            let first = pending.pop_front().unwrap();
+            match &steps[first] {
                 Step::Overlap(g, terms) => record(terms, g.overlap(lambda, psi)),
                 Step::Apply(op) => {
                     op.apply(psi);
                     op.apply(lambda);
                 }
             }
-            rest = &rest[1..];
         }
     }
 }
 
-/// `Σ a[k]* · b[k]` over two equal-length contiguous slices.
+/// Tiled multi-observable backward sweep sharing `psi`'s uncomputation across
+/// all `lambdas` simultaneously.
+fn sweep_multi<T: Scalar>(
+    steps: &[Step<T>],
+    psi: &mut [T],
+    lambdas: &mut [Vec<T>],
+    gradients: &mut [Vec<f64>],
+) {
+    let m = lambdas.len();
+    let n_qubits = psi.len().trailing_zeros() as usize;
+    // Shrink tile size so `(m + 1)` vectors (psi + m lambdas) still fit in L2 cache.
+    let shrink = ((m + 1).next_power_of_two().trailing_zeros() as usize).saturating_sub(1);
+    let tile_bits = TILE_QUBITS.saturating_sub(shrink).max(8);
+    if n_qubits <= tile_bits {
+        for step in steps {
+            match step {
+                Step::Overlap(g, terms) => {
+                    for (lambda, grad) in lambdas.iter().zip(gradients.iter_mut()) {
+                        let ov = g.overlap(lambda, psi);
+                        for &(parameter, scale) in terms {
+                            grad[parameter] += scale * ov.im;
+                        }
+                    }
+                }
+                Step::Apply(op) => {
+                    op.apply(psi);
+                    for lambda in lambdas.iter_mut() {
+                        op.apply(lambda);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let masks: Vec<_> = steps.iter().map(Step::masks).collect();
+    let mut pending: std::collections::VecDeque<usize> = (0..steps.len()).collect();
+    let mut win_idx = Vec::with_capacity(SWEEP_LOOKAHEAD);
+    let mut is_taken = [false; SWEEP_LOOKAHEAD];
+    while !pending.is_empty() {
+        let window = pending.len().min(SWEEP_LOOKAHEAD);
+        win_idx.clear();
+        win_idx.extend(pending.iter().take(window).copied());
+        let candidates = win_idx.iter().map(|&i| masks[i]);
+        let cover = Tile::cover(n_qubits, tile_bits, candidates, true);
+        if let Some((tile, taken)) = cover.filter(|(_, taken)| taken.len() >= 2) {
+            let local: Vec<_> = taken
+                .iter()
+                .map(|&t| match &steps[win_idx[t]] {
+                    Step::Overlap(g, _) => TileStep::Overlap(g.localize(&tile)),
+                    Step::Apply(op) => TileStep::Apply(op.localize(&tile)),
+                })
+                .collect();
+            let n_overlaps = taken
+                .iter()
+                .filter(|&&t| matches!(steps[win_idx[t]], Step::Overlap(..)))
+                .count();
+            let sums = tile.map_reduce_multi(
+                psi,
+                lambdas,
+                |base, psi_tile, lam_tiles| {
+                    let mut sums = Vec::with_capacity(n_overlaps * m);
+                    for step in &local {
+                        match step {
+                            TileStep::Overlap(g) => {
+                                for lam in lam_tiles.iter() {
+                                    sums.push(g.overlap(base, lam, psi_tile));
+                                }
+                            }
+                            TileStep::Apply(op) => {
+                                op.apply(base, psi_tile);
+                                for lam in lam_tiles.iter_mut() {
+                                    op.apply(base, lam);
+                                }
+                            }
+                        }
+                    }
+                    sums
+                },
+                || vec![C64::ZERO; n_overlaps * m],
+                |mut a, b| {
+                    for (ai, bi) in a.iter_mut().zip(b) {
+                        *ai += bi;
+                    }
+                    a
+                },
+            );
+            let mut ov_idx = 0usize;
+            for &t in &taken {
+                if let Step::Overlap(_, terms) = &steps[win_idx[t]] {
+                    let row = &sums[ov_idx * m..(ov_idx + 1) * m];
+                    for (grad, &ov) in gradients.iter_mut().zip(row) {
+                        for &(parameter, scale) in terms {
+                            grad[parameter] += scale * ov.im;
+                        }
+                    }
+                    ov_idx += 1;
+                }
+            }
+            is_taken[..window].fill(false);
+            for &t in &taken {
+                is_taken[t] = true;
+            }
+            pending.drain(..window);
+            for j in (0..window).rev() {
+                if !is_taken[j] {
+                    pending.push_front(win_idx[j]);
+                }
+            }
+        } else {
+            let first = pending.pop_front().unwrap();
+            match &steps[first] {
+                Step::Overlap(g, terms) => {
+                    for (lambda, grad) in lambdas.iter().zip(gradients.iter_mut()) {
+                        let ov = g.overlap(lambda, psi);
+                        for &(parameter, scale) in terms {
+                            grad[parameter] += scale * ov.im;
+                        }
+                    }
+                }
+                Step::Apply(op) => {
+                    op.apply(psi);
+                    for lambda in lambdas.iter_mut() {
+                        op.apply(lambda);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Σ a[k]* · b[k]` over two equal-length contiguous slices (4-way unrolled to
+/// hide FMA latency and encourage SIMD vectorization).
 #[inline]
 fn slice_dot<T: Scalar>(a: &[T], b: &[T]) -> T {
-    let mut acc = T::ZERO;
-    for (&x, &y) in a.iter().zip(b) {
+    let mut a0 = T::ZERO;
+    let mut a1 = T::ZERO;
+    let mut a2 = T::ZERO;
+    let mut a3 = T::ZERO;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        a0 += x[0].conj() * y[0];
+        a1 += x[1].conj() * y[1];
+        a2 += x[2].conj() * y[2];
+        a3 += x[3].conj() * y[3];
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    for (&x, &y) in ar.iter().zip(br) {
         acc += x.conj() * y;
     }
     acc
@@ -501,6 +669,37 @@ impl<T: Scalar> DenseState<T> {
         }
         let mut final_state = self.clone();
         final_state.run(&bound)?;
+        let steps = backward_steps::<T>(circuit, &bound)?;
+
+        // For states that fit comfortably in L2/L3 cache (<= 2^17 amplitudes),
+        // running each observable's tiled backward sweep in parallel across
+        // Rayon workers saturates all CPU cores with minimal overhead.
+        if self.n_qubits <= 17 {
+            let compiled_obs: Result<Vec<_>, Error> = observables
+                .iter()
+                .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
+                .collect();
+            let compiled_obs = compiled_obs?;
+            let results: Vec<(f64, Vec<f64>)> = compiled_obs
+                .par_iter()
+                .map(|op| {
+                    let mut psi = final_state.amps.clone();
+                    let mut h_psi = vec![T::ZERO; psi.len()];
+                    op.apply(&psi, &mut h_psi);
+                    let value = dot(&psi, &h_psi).to_complex().re;
+                    let mut gradient = vec![0.0; parameters.len()];
+                    sweep(&steps, &mut psi, &mut h_psi, &mut gradient);
+                    (value, gradient)
+                })
+                .collect();
+            let mut values = Vec::with_capacity(results.len());
+            let mut gradients = Vec::with_capacity(results.len());
+            for (v, g) in results {
+                values.push(v);
+                gradients.push(g);
+            }
+            return Ok((values, gradients));
+        }
 
         let mut values = Vec::with_capacity(observables.len());
         let mut lambdas: Vec<Vec<T>> = Vec::with_capacity(observables.len());
@@ -512,26 +711,8 @@ impl<T: Scalar> DenseState<T> {
             lambdas.push(h_psi);
         }
 
-        let steps = backward_steps::<T>(circuit, &bound)?;
         let mut gradients = vec![vec![0.0; parameters.len()]; observables.len()];
-        for step in &steps {
-            match step {
-                Step::Overlap(g, terms) => {
-                    for (lambda, grad) in lambdas.iter().zip(&mut gradients) {
-                        let ov = g.overlap(lambda, &final_state.amps);
-                        for &(parameter, scale) in terms {
-                            grad[parameter] += scale * ov.im;
-                        }
-                    }
-                }
-                Step::Apply(op) => {
-                    op.apply(&mut final_state.amps);
-                    for lambda in &mut lambdas {
-                        op.apply(lambda);
-                    }
-                }
-            }
-        }
+        sweep_multi(&steps, &mut final_state.amps, &mut lambdas, &mut gradients);
         Ok((values, gradients))
     }
 

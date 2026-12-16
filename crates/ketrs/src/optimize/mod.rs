@@ -38,6 +38,7 @@
 
 mod clifford_t;
 mod commute;
+mod gridsynth;
 mod kak;
 mod one_qubit;
 mod passes;
@@ -106,11 +107,12 @@ pub enum Basis {
     /// basis `{H, S, Sdg, T, Tdg, X, Y, Z, CX}` targeting per-rotation
     /// operator-norm accuracy `<= eps` (up to global phase).
     ///
-    /// Uses a 294k-point Matsumoto–Amano `SU(2)` net plus Dawson–Nielsen
-    /// Solovay–Kitaev recursion (polylogarithmic gate count in `1 / eps`, so
-    /// very small `eps` produces longer sequences than the Ross–Selinger
-    /// estimates returned by [`Circuit::estimate_resources`]). `eps` is clamped
-    /// to `[1e-10, 0.5]`.
+    /// Uses pure-Rust Ross–Selinger `gridsynth` synthesis (`~3.02 · log₂(1/eps)`
+    /// T gates per axial rotation, matching [`Circuit::estimate_resources`]),
+    /// with a lazily initialized Matsumoto–Amano + Solovay–Kitaev fallback.
+    /// Values outside `[1e-10, 0.5]` are clamped (non-finite or non-positive
+    /// values default to `1e-6`); the Python API raises `ValueError` for
+    /// out-of-range values.
     CliffordT {
         /// Target per-gate operator-norm approximation error in `[1e-10, 0.5]`
         /// (default `1e-6`).

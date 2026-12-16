@@ -8,15 +8,13 @@
 //!    generic `{CX, 1Q}` optimization.
 //! 2. Exact single-qubit Clifford and low-T Clifford+T gates are recognized
 //!    directly with zero approximation error.
-//! 3. Arbitrary non-Clifford single-qubit unitaries are synthesized to
+//! 3. Arbitrary non-Clifford single-qubit rotations are synthesized to
 //!    operator-norm accuracy `<= eps` (up to global phase, which is tracked in
-//!    `Circuit::global_phase`) via a Matsumoto–Amano normal-form `SU(2)` base
-//!    net (`294,864` canonical operators up to T-count 12, indexed by a 4D
-//!    KD-tree) paired with exact Dawson–Nielsen Solovay–Kitaev group-commutator
-//!    recursion. Note that Solovay–Kitaev scales polylogarithmically in
-//!    `1 / eps` (`O(log^{3.97}(1/eps))`), so synthesized circuits for very small
-//!    `eps` are much longer than the Ross–Selinger counts reported by
-//!    [`Circuit::estimate_resources`](crate::Circuit::estimate_resources).
+//!    `Circuit::global_phase`) using pure-Rust Ross–Selinger `gridsynth`
+//!    (`~3.02 · log₂(1/eps)` T gates per axial rotation, matching
+//!    [`Circuit::estimate_resources`](crate::Circuit::estimate_resources)),
+//!    with ZYZ decomposition for arbitrary 2×2 unitaries and a lazily
+//!    initialized Matsumoto–Amano + Solovay–Kitaev fallback.
 //! 4. Post-synthesis Clifford+T simplification cancels boundary inverses, merges
 //!    adjacent Z-axis `{T, Tdg, S, Sdg, Z}` gates modulo 8, pushes single-qubit
 //!    Paulis across `H`/`S`/`T` to expose extra merges, and cancels adjacent
@@ -193,7 +191,7 @@ impl Quat {
 
 /// Elementary single-qubit Clifford+T gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CTGate {
+pub(super) enum CTGate {
     H,
     S,
     Sdg,
@@ -220,7 +218,7 @@ impl CTGate {
     }
 
     #[inline]
-    fn to_gate(self) -> Gate {
+    pub(super) fn to_gate(self) -> Gate {
         match self {
             CTGate::H => Gate::H,
             CTGate::S => Gate::S,
@@ -695,6 +693,32 @@ fn build_kd(
     node_id
 }
 
+fn cliffords_24() -> &'static [CliffordEntry] {
+    static CLIFFORDS: OnceLock<Vec<CliffordEntry>> = OnceLock::new();
+    CLIFFORDS.get_or_init(build_cliffords)
+}
+
+/// Check if `target` is an exact single-qubit Clifford within `tol` (without
+/// initializing the Solovay–Kitaev KD-tree).
+fn exact_clifford(target: Quat, tol: f64) -> Option<(Quat, Vec<CTGate>)> {
+    let table = cliffords_24();
+    let mut best_c = 0usize;
+    let mut best_d = f64::INFINITY;
+    for (i, c) in table.iter().enumerate() {
+        let d = target.dist(c.quat);
+        if d < best_d {
+            best_d = d;
+            best_c = i;
+        }
+    }
+    if best_d <= tol {
+        let c = &table[best_c];
+        Some((c.quat, c.gates.clone()))
+    } else {
+        None
+    }
+}
+
 fn base_net() -> &'static BaseNet {
     static NET: OnceLock<BaseNet> = OnceLock::new();
     NET.get_or_init(BaseNet::build)
@@ -791,10 +815,68 @@ fn sk_approx(target: Quat, depth: usize, eps: f64, net: &BaseNet) -> (Quat, Vec<
 /// Synthesize any 2×2 unitary `m` into a chronological sequence of elementary
 /// Clifford+T gates `{H, S, Sdg, T, Tdg, X, Y, Z}` plus an exact global phase
 /// correction `gamma` such that `||m - e^{i·gamma} U(gates)||_op <= eps`.
+///
+/// Strategy:
+/// 1. Fast exact Clifford check (0 T gates).
+/// 2. Pure-Rust Ross–Selinger `gridsynth` via exact ZYZ decomposition
+///    (`~3 log₂(1/eps)` T gates per non-Clifford axial rotation).
+/// 3. Fallback to Matsumoto–Amano base net + Dawson–Nielsen Solovay–Kitaev.
 fn synthesize_unitary_1q(m: &Matrix2, eps: f64) -> (Vec<CTGate>, f64) {
     let (q, _) = Quat::from_matrix(m);
-    let net = base_net();
 
+    // 1. Exact Clifford fast path (0 T gates; avoids building the SK KD-tree).
+    if let Some((_, gates)) = exact_clifford(q, EXACT_TOL) {
+        let gamma = recover_phase(m, &gates);
+        return (gates, gamma);
+    }
+
+    // 2. Ross–Selinger gridsynth via ZYZ decomposition:
+    //    U = e^{iγ} Rz(phi) · (S H Rz(theta) H Sdg) · Rz(lambda)
+    //    In chronological order: [Rz(lambda), Sdg, H, Rz(theta), H, S, Rz(phi)].
+    let (theta, phi, lambda) = zyz_from_mat(m);
+    let mut non_exact = 0usize;
+    for a in [lambda, theta, phi] {
+        if exact_eighth_turn(a).is_none() {
+            non_exact += 1;
+        }
+    }
+    let per_eps = if non_exact > 0 {
+        (eps / (non_exact as f64)).max(1e-11)
+    } else {
+        eps
+    };
+    let synth_z = |a: f64| -> Option<Vec<CTGate>> {
+        if let Some(k) = exact_eighth_turn(a) {
+            let mut g = Vec::with_capacity(2);
+            push_z_power(k, &mut g);
+            Some(g)
+        } else {
+            super::gridsynth::synthesize_rz_gridsynth(a, per_eps).map(|(g, _)| g)
+        }
+    };
+    if let (Some(g_lam), Some(g_th), Some(g_phi)) = (synth_z(lambda), synth_z(theta), synth_z(phi))
+    {
+        let mut gates = Vec::with_capacity(g_lam.len() + g_th.len() + g_phi.len() + 4);
+        gates.extend_from_slice(&g_lam);
+        if !g_th.is_empty() {
+            gates.push(CTGate::Sdg);
+            gates.push(CTGate::H);
+            gates.extend_from_slice(&g_th);
+            gates.push(CTGate::H);
+            gates.push(CTGate::S);
+        }
+        gates.extend_from_slice(&g_phi);
+        simplify_ct_sequence(&mut gates);
+        let q_synth = sequence_quat(&gates);
+        if q.dist(q_synth) <= eps * (1.0 + 1e-9) {
+            let gamma = recover_phase(m, &gates);
+            return (gates, gamma);
+        }
+    }
+
+    // 3. Fallback: Matsumoto–Amano base net + Solovay–Kitaev (lazily built only
+    //    if gridsynth couldn't cover `eps`).
+    let net = base_net();
     let mut best = net.nearest(q);
     if q.dist(best.0) > eps {
         for depth in 1..=MAX_SK_DEPTH {
@@ -808,14 +890,55 @@ fn synthesize_unitary_1q(m: &Matrix2, eps: f64) -> (Vec<CTGate>, f64) {
         }
     }
 
-    // Compute exact global phase correction `gamma = arg(tr(U_synth† · m))`.
-    let synth_m = sequence_matrix(&best.1);
+    let gamma = recover_phase(m, &best.1);
+    (best.1, gamma)
+}
+
+fn recover_phase(m: &Matrix2, gates: &[CTGate]) -> f64 {
+    let synth_m = sequence_matrix(gates);
     let tr = synth_m[0][0].conj() * m[0][0]
         + synth_m[1][0].conj() * m[1][0]
         + synth_m[0][1].conj() * m[0][1]
         + synth_m[1][1].conj() * m[1][1];
-    let gamma = wrap_pi(tr.arg());
-    (best.1, gamma)
+    wrap_pi(tr.arg())
+}
+
+/// Fast direct synthesis for single-axis rotations (`Rz`, `Phase`, `Rx`, `Ry`)
+/// using Ross–Selinger `gridsynth` (1 axial rotation instead of ZYZ's 3).
+fn try_axial_gridsynth(gate: &Gate, eps: f64) -> Option<(Vec<CTGate>, f64)> {
+    match *gate {
+        Gate::Rz(a) | Gate::Phase(a) => {
+            let (mut gates, _) = super::gridsynth::synthesize_rz_gridsynth(a, eps)?;
+            simplify_ct_sequence(&mut gates);
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
+        }
+        Gate::Rx(a) => {
+            // Rx(a) = H · Rz(a) · H
+            let (core, _) = super::gridsynth::synthesize_rz_gridsynth(a, eps)?;
+            let mut gates = Vec::with_capacity(core.len() + 2);
+            gates.push(CTGate::H);
+            gates.extend_from_slice(&core);
+            gates.push(CTGate::H);
+            simplify_ct_sequence(&mut gates);
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
+        }
+        Gate::Ry(a) => {
+            // Ry(a) = S · H · Rz(a) · H · Sdg -> chronological [Sdg, H, core, H, S]
+            let (core, _) = super::gridsynth::synthesize_rz_gridsynth(a, eps)?;
+            let mut gates = Vec::with_capacity(core.len() + 4);
+            gates.push(CTGate::Sdg);
+            gates.push(CTGate::H);
+            gates.extend_from_slice(&core);
+            gates.push(CTGate::H);
+            gates.push(CTGate::S);
+            simplify_ct_sequence(&mut gates);
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
+        }
+        _ => None,
+    }
 }
 
 /// Exact fast path for axial rotations at exact multiples of `π/4`, returning
@@ -880,7 +1003,8 @@ fn exact_eighth_turn(theta: f64) -> Option<u8> {
     if !theta.is_finite() {
         return None;
     }
-    let wrapped = theta.rem_euclid(2.0 * PI);
+    let (s, c) = theta.sin_cos();
+    let wrapped = s.atan2(c).rem_euclid(2.0 * PI);
     let q = wrapped / FRAC_PI_4;
     let r = q.round();
     if (q - r).abs() * FRAC_PI_4 <= EXACT_TOL {
@@ -1539,6 +1663,8 @@ pub(crate) fn synthesize_segment_clifford_t(seg: &mut Segment, eps: f64) {
             Operation::Gate { gate, target } => {
                 let (gates, gamma) = if let Some(exact) = try_exact_1q_gate(&gate) {
                     exact
+                } else if let Some(gs) = try_axial_gridsynth(&gate, eps) {
+                    gs
                 } else {
                     synthesize_unitary_1q(&gate.matrix(), eps)
                 };
