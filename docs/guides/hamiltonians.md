@@ -21,7 +21,7 @@ H = ketrs.PauliSum(terms).simplify()
 print(H, "norm bound:", H.coefficient_norm())
 ```
 
-Anywhere an observable is expected (`expectation`, `evolve`, `dmrg`, `tdvp`, `lowest_eigenstates`), you may also pass a single string like `"ZZ"` or a plain list of `(label, coeff)` pairs.
+Anywhere an observable is expected (`expectation`, `evolve`, `dmrg`, `tdvp`, `lowest_eigenstates`), you may also pass a single string like `"ZZ"` or a plain list of `(label, coeff)` pairs. On every discrete engine (`Statevector`, `GpuStatevector`, `MPS`, `PeriodicMPS`, `DensityMatrix`, `SectorStatevector`, `StabilizerState`), passing a sequence of observables to `state.expectation([obs1, obs2, ...])` evaluates the batch in parallel and returns a 1-D `float64` NumPy array.
 
 ### Sparse Matrix Operators (`SparseOperator`)
 
@@ -115,9 +115,18 @@ You can pass multiple `(qubits, weight)` constraints to `SectorBasis`, such as s
 
 ---
 
-## Variational Circuits & Adjoint Gradients
+## Variational Circuits, Unified Gradients & JAX / PyTorch Bridges
 
-`expectation_gradient` computes both $\langle\psi(\theta)|H|\psi(\theta)\rangle$ and its exact gradient $\nabla\langle H\rangle$ in one adjoint pass (costing ~2.3–3.5 forward evaluations regardless of the number of parameters):
+`expectation_gradient` computes both $\langle\psi(\theta)|H|\psi(\theta)\rangle$ and its exact gradient $\nabla\langle H\rangle$ in one adjoint pass (costing ~2.3–3.5 forward evaluations regardless of the number of parameters) across `Statevector`, `GpuStatevector`, and `MPS`.
+
+It accepts a single parameter vector `(p,)` or a 2-D batch `(b, p)`, and a single observable or a sequence of `m` observables:
+
+| Parameters | Observables | Return `(value, gradient)` shapes |
+|---|---|---|
+| 1-D `(p,)` | Single | `(float, (p,))` |
+| 1-D `(p,)` | Sequence of `m` | `((m,), (m, p))` |
+| 2-D `(b, p)` | Single | `((b,), (b, p))` |
+| 2-D `(b, p)` | Sequence of `m` | `((b, m), (b, m, p))` |
 
 ```python
 import numpy as np
@@ -142,11 +151,54 @@ H4 = ketrs.PauliSum([
 zero = ketrs.Statevector(n)
 
 def loss_and_grad(x):
-    val, grad = zero.expectation_gradient(ansatz, x.tolist(), H4)
-    return val, grad
+    return zero.expectation_gradient(ansatz, x, H4)
 
 res = minimize(loss_and_grad, np.zeros(2 * n), jac=True, method="BFGS")
 print(f"VQE energy: {res.fun:.8f}")
+
+# Multi-observable Jacobian and batched parameter evaluation in one call:
+batch = np.random.default_rng(0).uniform(size=(16, 2 * n))
+vals, jac = zero.expectation_gradient(ansatz, batch, [H4, "ZZZZ", "XXXX"])
 ```
 
-For custom losses (such as state overlap $|\langle\phi|\psi(\theta)\rangle|^2$), use `Statevector.adjoint_gradient(circuit, parameters, final_state, cotangent)`. Both methods also exist on `GpuStatevector`.
+### Differentiable JAX & PyTorch Primitives
+
+Install `"ketrs[jax]"` or `"ketrs[torch]"` to differentiate `ketrs` circuits seamlessly inside JAX or PyTorch training loops:
+
+=== "JAX (`ketrs.jax`)"
+
+    ```python
+    import jax
+    import jax.numpy as jnp
+    import ketrs.jax as kjax
+
+    # Single or multiple observables; works with jit, grad, jacrev, and vmap
+    f = jax.jit(kjax.expectation(ansatz, H4))
+    val, grad = jax.value_and_grad(f)(jnp.zeros(2 * n))
+
+    # Vectorized over a batch of parameter vectors
+    batch_vals = jax.vmap(f)(jnp.ones((16, 2 * n)))
+
+    # Multi-observable Jacobian
+    f_multi = kjax.expectation(ansatz, [H4, "ZZZZ"])
+    jac = jax.jacrev(f_multi)(jnp.zeros(2 * n))
+    ```
+
+=== "PyTorch (`ketrs.torch`)"
+
+    ```python
+    import torch
+    import ketrs.torch as ktorch
+
+    theta = torch.zeros(2 * n, dtype=torch.float64, requires_grad=True)
+    loss = ktorch.expectation(ansatz, theta, H4)
+    loss.backward()
+    print(theta.grad)
+
+    # Arbitrary leading batch dimensions and multiple observables
+    batch = torch.randn(8, 2 * n, dtype=torch.float64, requires_grad=True)
+    out = ktorch.expectation(ansatz, batch, [H4, "ZZZZ"])  # shape (8, 2)
+    out.sum().backward()
+    ```
+
+For custom losses (such as state overlap $|\langle\phi|\psi(\theta)\rangle|^2$), use `Statevector.adjoint_gradient(circuit, parameters, final_state, cotangent)`. Both `expectation_gradient` and `adjoint_gradient` also exist on `GpuStatevector`, and `MPS.expectation_gradient` computes parameter-shift gradients on MPS.

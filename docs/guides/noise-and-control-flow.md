@@ -52,6 +52,31 @@ print(counts)
 
 If you already have a Qiskit Aer `NoiseModel` with uniform gate errors, convert it directly with `ketrs.qiskit.noise_model_from_aer(aer_noise)`.
 
+### High-Speed Noisy Clifford Sampling (`StabilizerState`)
+
+For Clifford / quantum error-correction circuits with Pauli noise and asymmetric readout error, `StabilizerState` scales to thousands of qubits using a bit-sliced Aaronson–Gottesman CHP tableau and a 256-shot SIMD Pauli-frame sampler:
+
+```python
+import ketrs
+
+n = 200
+c = ketrs.Circuit(n, 16).h(0)
+for q in range(n - 1):
+    c.cx(q, q + 1)
+for q in range(16):
+    c.measure(q, q)
+
+pauli_noise = ketrs.NoiseModel(
+    one_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=1),
+    two_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=2),
+    readout=(0.005, 0.005),
+)
+
+counts = ketrs.StabilizerState(n, seed=0).sample_circuit(c, shots=10_000, noise=pauli_noise)
+```
+
+`StabilizerState` also supports exact Pauli expectations (`stab.expectation("Z...Z")` or a list of Pauli strings), mid-circuit measurements, `reset`, `to_statevector()` (up to 24 qubits), and full dynamic control flow.
+
 ---
 
 ## Dynamic Circuits & Classical Control Flow

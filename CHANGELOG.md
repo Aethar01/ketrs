@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.0 (Unreleased)
+
+### Stabilizer / Clifford Engine (`StabilizerState`)
+
+- Added `StabilizerState` in Rust and Python: Aaronson–Gottesman CHP tableau packed into 64-bit bit-slices for simulating thousands of Clifford qubits in microseconds.
+- Supports all Clifford gates (including quarter-turn rotations and Clifford `U`/`Unitary`/`PauliRotation`), exact Pauli expectations, deterministic and random measurements, `reset`, `to_statevector()`, dynamic control flow, and unified single/multi-observable `expectation(...)`.
+- Added a 256-shot `[u64; 4]` SIMD Pauli-frame sampler (`sample_circuit`) for static noiseless and noisy Clifford circuits (`NoiseModel` Pauli mixtures + asymmetric readout error), featuring leading noiseless gate trimming, geometric-skip Pauli & readout noise sampling (`(-p).ln_1p()`), and L1-cache-resident sort + RLE histogramming.
+  - On Apple M5 (10k shots): 293× faster than PennyLane 2.0 `default.clifford` and tied with raw C++ Stim at 500 qubits (`1.89 ms`), 1.11× faster than raw Stim at 1,000 qubits (`2.34 ms`), and **2.04× faster than raw Stim** on noisy 100-qubit circuits (`1.86 ms` vs `3.79 ms`).
+
+### Fault-Tolerant Quantum Computing (FTQC) & Ross–Selinger `gridsynth`
+
+- **Compressed repeats (`Operation::Repeat`):** `Circuit.repeat(k)`, `circ * k`, and `circ ** k` (including negative exponents via `inverse()`) store $k$-fold circuit repetitions in $O(1)$ memory across every backend (`Statevector`, `GpuStatevector`, `DensityMatrix`, `MPS`, `PeriodicMPS`, `StabilizerState`, gradients, and OpenQASM 3 `for` loops). `Circuit.pauli_evolution` automatically compresses Trotter circuits with `steps > 32` into a `Repeat`.
+- **Memoized FTQC resource estimation:** `Circuit.estimate_resources(eps=1e-10)` returns a `ResourceEstimate` (`logical_qubits`, `t_count`, `t_depth`, `toffoli_count`, `clifford_count`, `rotation_count`, `measurement_count`, `reset_count`, `total_gates`, `gate_counts`, `eps`) in microseconds even for $10^5$-step repeated Trotter circuits (13.5× faster than PennyLane 2.0 `qml.estimator`).
+- **Pure-Rust Ross–Selinger `gridsynth` (`Basis::CliffordT` / `basis="clifford+t"`):** synthesizes arbitrary single-qubit `Rz(θ)` rotations into near-optimal Clifford+T sequences (~`3.02 log₂(1/eps)` T gates down to `eps = 1e-10`, with zero extra dependencies) and lowers multi-qubit gates (`Toffoli`, `CCZ`, `Fredkin`, `CRx`/`CRy`/`CRz`, controlled-`U`) to exact Clifford+T decompositions. On 10 arbitrary `Rz` + 5 `CX` rotations: **211–269× faster** than PennyLane 2.0 `gridsynth` at matching T-count (`0.32 ms` at `1e-4`, `0.42 ms` at `1e-6`, `0.50 ms` at `1e-8`).
+
+### Autodiff, Unified Measurement/Gradient API & Framework Bridges
+
+- **Multi-parameter affine expressions (`Angle::LinearSum`):** parameters support arbitrary linear combinations (`2 * a - 0.5 * b + 0.1`) across `Circuit`, `bind`, adjoint gradients, and parameter-shift gradients.
+- **Unified single / multi-observable / batched API:**
+  - `state.expectation(observable)` on all 7 discrete engines (`Statevector`, `GpuStatevector`, `MPS`, `PeriodicMPS`, `DensityMatrix`, `SectorStatevector`, `StabilizerState`) accepts either a single observable (returning `float`) or a sequence of observables (returning a 1-D `float64` NumPy array). Likewise for `expectation_complex` on `Statevector` and `MPS`.
+  - `state.expectation_gradient(circuit, parameters, observable)` on `Statevector`, `GpuStatevector`, and `MPS` unifies single/batched parameter sets (1-D or 2-D) and single/multiple observables in one call, returning `(val, grad)` with matching shapes (`(float, (p,))`, `((m,), (m, p))`, `((b,), (b, p))`, or `((b, m), (b, m, p))`).
+  - Matching Rust methods `expectations(&[PauliSum])` across all 7 engines and `expectations_gradient_batch` across `DenseState`, `QuditStatevector`, `Mps`, and `GpuStatevector`.
+- **Adjoint & multi-observable performance:** 4-way unrolled inner products, tiled multi-observable adjoint sweeps (`sweep_multi` for $n > 17$, Rayon-parallel for $n \le 17$), and `VecDeque` reorder-enabled adjoint tiling. On Apple M5 vs PennyLane 2.0: **9–47×** faster on adjoint gradients, **6.4–35.6×** faster on multi-observable Jacobians, and **75×** faster on batched gradients.
+- **Native JAX, PyTorch & PennyLane bridges (`ketrs[jax]`, `ketrs[torch]`, `ketrs[pennylane]`):**
+  - `ketrs.jax.expectation(circuit, observable, state=None)`: differentiable `jax.custom_vjp` primitive supporting `jax.jit`, `jax.grad`, `jax.jacrev`, and `jax.vmap` for single or multiple observables.
+  - `ketrs.torch.expectation(circuit, params, observable, state=None)`: `torch.autograd.Function` supporting arbitrary leading batch dimensions and single or multiple observables.
+  - `ketrs.pennylane.from_pennylane(source, wires=None, *, args=(), kwargs=None, parametric="auto")` and `pauli_sum_from_pennylane`: converts PennyLane 0.38+ and PennyLane 2.0 tapes, QNodes, circuit functions, templates (including `StronglyEntanglingLayers`), and observables, preserving symbolic/trainable parameters, shared parameters, and affine angle expressions as `ketrs.Parameter`s.
+
+### Breaking Changes
+
+- **Python:** Removed `MPS.expectations` and `PeriodicMPS.expectations`; pass a sequence of observables directly to `state.expectation(obs_list)` on any discrete engine instead.
+- **Rust & Python `Parameter` / `Angle`:** Rust `Angle` is no longer `Copy` (it now stores multi-parameter `LinearSum` expressions). In Python, `Parameter.index` and `Parameter.scale` raise `ValueError` on multi-parameter or constant expressions — use `Parameter.terms` and `Parameter.offset` for general affine expressions.
+- **Rust `Basis`:** `optimize::Basis` added `Basis::CliffordT { eps: f64 }` and no longer derives `Eq`/`Hash`.
+- **Repeat compression:** `len(circuit)` and `circuit.ops()` count a compressed `Operation::Repeat` block as one operation (and `pauli_evolution` with `steps > 32` auto-compresses into a `Repeat`). Use `circuit.estimate_resources()` or `circuit.gate_counts()` for expanded gate counts.
+- **Stabilizer RNG stream:** Seeded `StabilizerState.sample_circuit` outputs follow the exact same distribution but with a different random stream due to the 256-shot SIMD / geometric-skip sampler.
+
 ## 0.3.1 (2026-12-10)
 
 ### Maintenance

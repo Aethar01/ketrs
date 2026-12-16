@@ -4,6 +4,8 @@
 
 ::: ketrs.Parameter
 
+::: ketrs.ResourceEstimate
+
 ::: ketrs.PauliSum
 
 ::: ketrs.Operator

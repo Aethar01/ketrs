@@ -1,8 +1,10 @@
-# Statevectors, Sectors & GPU
+# Statevectors, Stabilizers, Sectors & GPU
 
 ::: ketrs.Statevector
 
 ::: ketrs.GpuStatevector
+
+::: ketrs.StabilizerState
 
 ::: ketrs.gpu_device
 

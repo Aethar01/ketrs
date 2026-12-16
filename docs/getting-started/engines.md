@@ -13,7 +13,8 @@ All discrete simulation engines in `ketrs` share the same `Circuit` (`d = 2` def
 | **Noisy circuits (>14 qubits)** | `Statevector` (`noise=...`) | Up to ~28 qubits | Quantum trajectories with per-gate Kraus channels and readout error. |
 | **Weakly entangled open chains** | `MPS` | Tens to hundreds of sites (qubits or mixed `dims`) | Unified qubit (TEBD, TDVP, DMRG, conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges, Vulkan FP64 GPU) and mixed-dimension qudit (`MPS([2, 3, 4])`, sparse CSR MPO contractions, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, parallel Ferris–Vidal sampling) engine. |
 | **Weakly entangled closed rings** | `PeriodicMPS` | Tens to hundreds of qubits | Periodic-trace MPS with $(n-1, 0)$ seam gates, PWE compressed DMRG, TDVP, TEBD, conserved charges, GPU. |
-| **Operators & hardware export** | `Operator` + `Circuit` | Any `dims` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `MPO` or Binary/Gray `PauliSum`, and lower mixed-dim circuits via `to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()`. |
+| **Clifford & QEC circuits** | `StabilizerState` | Thousands of qubits | Aaronson–Gottesman CHP bit-sliced tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout error); matches or beats raw C++ Stim at 500–1,000 qubits and runs 2× faster on noisy circuits. |
+| **Operators & hardware / FTQC** | `Operator` + `Circuit` | Any `dims` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `MPO` or Binary/Gray `PauliSum`, estimate FTQC resources (`estimate_resources(eps)`), and lower circuits via `to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()` or `basis="clifford+t"` (Ross–Selinger `gridsynth`). |
 
 ---
 

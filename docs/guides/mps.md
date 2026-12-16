@@ -39,11 +39,11 @@ print("Truncation error:", mps.truncation_error)
 
 ## Fast Batched Expectations, Post-Selection & Sampling
 
-When measuring many local observables on a long chain, use `mps.expectations(list)` instead of calling `mps.expectation(...)` in a loop. It builds environments in a single sweep and contracts each Pauli string only over its own support (sharing prefixes and running in parallel):
+When measuring many local observables on a long chain, pass the sequence directly to `mps.expectation(list)` instead of calling `mps.expectation(...)` in a loop. It builds environments in a single sweep and contracts each Pauli string only over its own support (sharing prefixes and running in parallel):
 
 ```python
 z_ops = ["I" * (n - 1 - i) + "Z" + "I" * i for i in range(n)]
-z_profile = mps.expectations(z_ops)
+z_profile = mps.expectation(z_ops)
 
 # Post-select qubit 0 onto |0⟩ and renormalise (returns outcome probability)
 state_copy = mps.copy()
@@ -52,6 +52,8 @@ p0 = state_copy.project(0, 0)
 # Exact sampling (up to 64 qubits for sample_counts)
 counts = mps.sample_counts(1000)
 ```
+
+`MPS.expectation_gradient(circuit, parameters, observable)` also supports variational gradients (single/batched parameters and single/multiple observables) directly on MPS states.
 
 ---
 
@@ -92,7 +94,7 @@ Available charge constructors:
 - `Charge.modulo(n, values)`: $\mathbb{Z}_n$ charge added modulo $n$ (e.g. parity with `n=2`).
 
 !!! note "Applying gates to a symmetric MPS"
-    DMRG, TDVP, `expectation`, `expectations`, `project`, `sample`, and `copy` all work directly on symmetric MPS. To apply arbitrary circuit gates, convert back first via `sym.to_dense()`.
+    DMRG, TDVP, `expectation` (single or list), `project`, `sample`, and `copy` all work directly on symmetric MPS. To apply arbitrary circuit gates, convert back first via `sym.to_dense()`.
 
 ---
 
@@ -130,7 +132,7 @@ print(f"Periodic ring E0 = {energy:.8f}, seam bond = {pmps.bond_dimensions[-1]}"
 pmps.tdvp(H_ring, time=0.2, steps=2)
 ```
 
-`PeriodicMPS` supports `dmrg`, `tdvp`, `tebd`, `run`, `with_charges`, `expectations`, `inner`, `project`, `sample_counts`, and Vulkan FP64 GPU acceleration (`gpu=True` or `pmps.gpu = True`).
+`PeriodicMPS` supports `dmrg`, `tdvp`, `tebd`, `run`, `with_charges`, `expectation` (single or list), `inner`, `project`, `sample_counts`, and Vulkan FP64 GPU acceleration (`gpu=True` or `pmps.gpu = True`).
 
 ---
 

@@ -1,6 +1,6 @@
 # ketrs
 
-**A fast quantum computer simulator in Rust, with Python bindings, Vulkan GPU acceleration, and Qiskit / OpenQASM 3 support.**
+**A fast quantum computer simulator in Rust, with Python bindings, Vulkan GPU acceleration, and Qiskit / PennyLane / JAX / PyTorch / OpenQASM 3 support.**
 
 `ketrs` gives you one clean API across qubit, mixed-dimension qudit, continuous-variable (qumode), and qubit–qumode hybrid simulation engines — write your circuit once, then choose an engine with zero-config defaults.
 
@@ -8,11 +8,11 @@
 
 ## Why ketrs?
 
-- **Fast out of the box:** 2.2–9.1× faster than Qiskit Aer on CPU statevectors, 18–460× faster on mid-circuit measurement circuits, 6.3–32.5× faster on MPS TEBD, and faster than The Walrus, Piquasso, Perceval, QuTiP, and Bosonic Qiskit across CV and hybrid workloads.
+- **Fast out of the box:** 2.2–9.1× faster than Qiskit Aer on CPU statevectors, 18–460× faster on mid-circuit measurement circuits, 6.3–32.5× faster on MPS TEBD, 8–75× faster than PennyLane 2.0 on statevectors & adjoint gradients, up to 2× faster than raw C++ Stim on noisy Clifford sampling, 211–269× faster than PennyLane on Ross–Selinger Clifford+T `gridsynth`, and faster than The Walrus, Piquasso, Perceval, QuTiP, and Bosonic Qiskit across CV and hybrid workloads.
 - **Vendor-neutral GPU support:** runs on NVIDIA, AMD, Intel, and Apple Silicon GPUs through Vulkan 1.2 (and MoltenVK on macOS, up to 31 qubits, plus GPU-accelerated MPS sweeps, CV Fock statevectors, and permanents). No CUDA or ROCm install needed.
-- **Scales from a few sites to hundreds:** unified `Circuit`, `Operator`, `MPO`, exact `Statevector` (`complex128`, `float64`, `complex64`, `float32`, plus mixed-dimension `dims`), `GpuStatevector`, `SectorStatevector`, `DensityMatrix`, `MPS`, and `PeriodicMPS` with DMRG, TDVP, TEBD, and conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges.
+- **Scales from a few sites to thousands:** unified `Circuit` (with compressed repeats, memoized `estimate_resources`, and Ross–Selinger `gridsynth`), `Operator`, `MPO`, exact `Statevector` (`complex128`, `float64`, `complex64`, `float32`, plus mixed-dimension `dims`), `GpuStatevector`, `SectorStatevector`, `StabilizerState` (thousands of Clifford qubits + 256-shot SIMD noisy Pauli-frame sampling), `DensityMatrix`, `MPS`, and `PeriodicMPS` with DMRG, TDVP, TEBD, and conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges.
 - **Complete qumode & hybrid suite:** `ModeCircuit` with zero-config `run_cv` / `sample_cv` and executable `plan_circuit`, `GaussianState`, `GaussianMixture` (cat/GKP), `FixedNFockState` (SLOS), `FockState` / `GpuFockState`, `FockDensityMatrix`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, and parametric/noisy `HybridCircuit` / `HybridState`.
-- **Drop-in interop:** convert Qiskit `QuantumCircuit`, `SparsePauliOp`, and Aer `NoiseModel` objects directly, or import/export OpenQASM 3.
+- **Drop-in interop & autodiff:** convert Qiskit (`QuantumCircuit`, `SparsePauliOp`, Aer `NoiseModel`) and PennyLane (`QNode`, tapes, templates with symbolic parameters, observables), differentiate directly inside JAX (`jit`/`grad`/`jacrev`/`vmap`) and PyTorch (`autograd`), or import/export OpenQASM 3.
 
 ---
 

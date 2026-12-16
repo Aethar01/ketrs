@@ -7,6 +7,10 @@ Measured on a Ryzen 5 5600X and an AMD RX 9060 XT (through Vulkan), plus an NVID
 | Benchmark | Hardware | Baseline | ketrs speedup |
 |---|---|---|---:|
 | **CPU statevector** (18–26q ansatz & QFT) | Ryzen 5 5600X | Qiskit Aer 0.18 CPU | **2.2–9.1×** |
+| **Statevector & adjoint gradients** (12–22q) | Apple M5 | PennyLane 2.0 `lightning.qubit` + JAX | **7.9–47.1×** |
+| **Multi-obs Jacobian & batched grad** (14–18q) | Apple M5 | PennyLane 2.0 `lightning.qubit` + JAX | **6.4–75.0×** |
+| **Stabilizer sampling** (100–1000q, 10k shots) | Apple M5 | PennyLane 2.0 / Raw C++ Stim 1.17 | **79–293×** / **1.00–2.04×** |
+| **Clifford+T `gridsynth`** (10 Rz + 5 CX) | Apple M5 | PennyLane 2.0 `gridsynth` | **211–269×** |
 | **GPU statevector, f32** (22–28q ansatz & QFT) | NVIDIA RTX 4090 | Aer 0.18 CUDA | **2.3–4.2×** |
 | **GPU statevector, f64** (22–28q ansatz & QFT) | NVIDIA RTX 4090 | Best of Aer CUDA / cuStateVec | **1.7–2.3×** |
 | **Mid-circuit measurement** (12–20q, 1000 shots) | Ryzen 5 5600X | Best of Aer / Aer shot-branching | **18–460×** |
@@ -160,3 +164,38 @@ Measured on the same Ryzen 5 5600X and AMD RX 9060 XT (Vulkan FP64) with `python
 
 - **`BosonicMps`** (1D non-Gaussian `Squeeze + Kerr + BS` chain, $d = 8$, $\chi_{\max} = 24$): 10 modes in `311 µs`, 20 modes in `675 µs`, **40 modes in `1.43 ms`** ($\text{trunc err} = 2.9 \times 10^{-5}$).
 - **`WindowSampler`** (500-mode single-loop time-bin interferometer, $W = 2$, $d = 8$): 100 shots in **`35.9 ms`**.
+
+---
+
+## Against PennyLane 2.0 & Raw Stim (Apple M5)
+
+Measured on Apple M5 (Python 3.13) with `python bench/vs_pennylane.py` against `pennylane2 2.0.0b1`, `pennylane-lightning 0.46.0b3`, `jax 0.7.1`, and `stim 1.17`. Every expectation value, gradient, Jacobian, and Clifford+T unitary is verified for numerical agreement before timing.
+
+### Statevector, Adjoint Gradients, Jacobians & Batched Gradients
+
+| Workload | PennyLane 2.0 (`lightning.qubit` + JAX) | ketrs | Speedup |
+|---|---:|---:|---:|
+| Statevector HEA (`n=12, L=8`) | 9.3 ms | **0.36 ms** | **26×** |
+| Statevector HEA (`n=16, L=8`) | 21.8 ms | **2.76 ms** | **7.9×** |
+| Statevector HEA (`n=20, L=8`) | 220 ms | **25.3 ms** | **8.7×** |
+| Statevector HEA (`n=22, L=8`) | 994 ms | **112.2 ms** | **8.9×** |
+| Adjoint gradient TFIM (`n=12, L=8`) | 74.5 ms | **1.58 ms** | **47.1×** |
+| Adjoint gradient TFIM (`n=16, L=8`) | 139 ms | **12.86 ms** | **10.8×** |
+| Adjoint gradient TFIM (`n=20, L=8`) | 1,060 ms | **115.3 ms** | **9.2×** |
+| Multi-obs Jacobian (`n=14, L=6, M=10`) | 313.1 ms | **8.80 ms** | **35.6×** |
+| Multi-obs Jacobian (`n=18, L=6, M=8`) | 858.9 ms | **133.6 ms** | **6.4×** |
+| Batched gradient (`n=14, L=6, B=16`) | 1,240 ms | **16.53 ms** | **75.0×** |
+
+### Stabilizer Sampling (10,000 shots), Optimization & FTQC `gridsynth`
+
+| Workload | Baseline | Baseline time | ketrs time | Speedup |
+|---|---|---:|---:|---:|
+| Stabilizer (`n=100, d=20`, noiseless) | PL2 `default.clifford` / Stim | 103.3 / 0.44 ms | **1.31 ms** | **79× / 0.34×** |
+| Stabilizer (`n=100, d=20`, `p=1e-3` noisy) | Raw C++ Stim 1.17 | 3.79 ms | **1.86 ms** | **2.04×** |
+| Stabilizer (`n=500, d=20`, noiseless) | PL2 `default.clifford` / Stim | 552.4 / 1.89 ms | **1.89 ms** | **293× / 1.00×** |
+| Stabilizer (`n=1000, d=10`, noiseless) | PL2 `default.clifford` / Stim | 548.6 / 2.59 ms | **2.34 ms** | **235× / 1.11×** |
+| Circuit optimization (`QFT(10) + QFT(10)†`) | PL2 `qml.compile` | 65.2 ms (`106 ops`) | **0.021 ms (`0 ops`)** | **3,141×** |
+| FTQC resource estimation (`100k`-step Trotter 12q) | PL2 `qml.estimator` | 17.6 µs | **1.3 µs** | **13.5×** |
+| Clifford+T `gridsynth` (`eps=1e-4`, 10 Rz + 5 CX) | PL2 `gridsynth` (`278 T`) | 78.1 ms | **0.32 ms (`289 T`)** | **247×** |
+| Clifford+T `gridsynth` (`eps=1e-6`, 10 Rz + 5 CX) | PL2 `gridsynth` (`418 T`) | 114.1 ms | **0.42 ms (`429 T`)** | **269×** |
+| Clifford+T `gridsynth` (`eps=1e-8`, 10 Rz + 5 CX) | PL2 `gridsynth` | 106.2 ms | **0.50 ms (`565 T`)** | **211×** |

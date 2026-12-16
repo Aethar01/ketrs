@@ -8,10 +8,13 @@ Install from PyPI (Python 3.10+, including free-threaded Python 3.14t):
 pip install ketrs
 ```
 
-To use the Qiskit converter (`ketrs.qiskit`), install the `qiskit` extra:
+Optional extras are available for framework interop and autodiff bridges:
 
 ```sh
-pip install "ketrs[qiskit]"
+pip install "ketrs[qiskit]"     # Qiskit converter (ketrs.qiskit)
+pip install "ketrs[pennylane]"  # PennyLane converter (ketrs.pennylane, 0.38+ and 2.0)
+pip install "ketrs[jax]"        # JAX custom_vjp / jit / vmap bridge (ketrs.jax)
+pip install "ketrs[torch]"      # PyTorch autograd bridge (ketrs.torch)
 ```
 
 ### Prebuilt Wheels & GPU Support

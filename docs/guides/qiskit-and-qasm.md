@@ -1,6 +1,6 @@
-# Qiskit & OpenQASM 3
+# Qiskit, PennyLane & OpenQASM 3
 
-You don't need to rewrite existing circuits to use `ketrs`. Convert Qiskit circuits, observables, and noise models with `ketrs.qiskit`, or import/export OpenQASM 3 directly.
+You don't need to rewrite existing circuits to use `ketrs`. Convert Qiskit circuits, observables, and noise models with `ketrs.qiskit`, PennyLane QNodes, tapes, templates, and observables with `ketrs.pennylane`, or import/export OpenQASM 3 directly.
 
 ## Qiskit Conversion (`ketrs.qiskit`)
 
@@ -61,6 +61,53 @@ aer_noise.add_all_qubit_quantum_error(depolarizing_error(0.01, 1), ["h", "rx", "
 aer_noise.add_all_qubit_quantum_error(depolarizing_error(0.03, 2), ["cx"])
 
 noise = noise_model_from_aer(aer_noise)
+```
+
+---
+
+## PennyLane Conversion (`ketrs.pennylane`)
+
+Install the PennyLane extra (supports PennyLane 0.38+ and PennyLane 2.0):
+
+```sh
+pip install "ketrs[pennylane]"
+```
+
+### Circuits, QNodes & Symbolic Parameters (`from_pennylane`)
+
+`from_pennylane` accepts a PennyLane `QNode`, circuit callable, `QuantumTape`/`QuantumScript`, or sequence of operations, and preserves symbolic/trainable parameters, shared parameters, affine angle expressions, and templates (such as `StronglyEntanglingLayers`) as native `ketrs.Parameter`s:
+
+```python
+import pennylane as qml
+import ketrs
+from ketrs.pennylane import from_pennylane, pauli_sum_from_pennylane
+
+@qml.qnode(qml.device("default.qubit", wires=4))
+def ansatz(weights):
+    qml.StronglyEntanglingLayers(weights, wires=range(4))
+    return qml.expval(qml.PauliZ(0) @ qml.PauliZ(1))
+
+# Trace symbolically with a template weight shape (parametric=True or "auto")
+kc = from_pennylane(ansatz, args=(qml.numpy.zeros((2, 4, 3)),), parametric=True)
+H = pauli_sum_from_pennylane(qml.PauliZ(0) @ qml.PauliZ(1), wires=range(4))
+
+# Run exact adjoint gradients directly in ketrs (or via ketrs.jax / ketrs.torch)
+val, grad = ketrs.Statevector(4).expectation_gradient(kc, [0.1] * kc.n_parameters, H)
+```
+
+`parametric` controls how parameters are handled:
+
+- `parametric="auto"` *(default)*: preserves symbolic parameters (including SymPy expressions and trainable/symbolic QNode arguments) and falls back to concrete floats when non-affine functions prevent symbolic tracing.
+- `parametric=True`: requires symbolic parameter tracing (raises an error if tracing fails).
+- `parametric=False`: evaluates all gate angles concretely as floats.
+
+### Observables (`pauli_sum_from_pennylane`)
+
+Always pass the same `wires` order used for the circuit when converting a PennyLane Hamiltonian or observable (`PauliX`/`Y`/`Z`, `Identity`, `Prod`, `SProd`, `Sum`, `LinearCombination`):
+
+```python
+H_pl = -1.0 * (qml.PauliZ(0) @ qml.PauliZ(1)) - 0.5 * qml.PauliX(0)
+H = pauli_sum_from_pennylane(H_pl, wires=[0, 1])
 ```
 
 ---
