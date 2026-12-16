@@ -1,27 +1,32 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
-// A 2×2 matrix on qubit `a`, applied where every bit of control mask `b` is
+// ketrs-variants: REAL = 0 1
+// A 2×2 matrix on qubit `a.x`, applied where every bit of control mask `b` is
 // set (b = 0 for an uncontrolled gate). One unit per active amplitude pair
 // (amps >> popcount(b | (1 << a))), packed via insert_zero_bits so no lane
 // idles on unmet controls.
-// Params: m00, m01, m10, m11 (complex).
+// Params: m00, m01, m10, m11 (`amp_t`).
 #include "common.glsl"
 
 void main() {
-    uint target = pc.a, control = pc.b;
-    uint set_bits = control | (1u << target);
-    uint mode = control == 0u ? 0u : ((control & (control - 1u)) == 0u ? 1u : 2u);
-    uint cbit = uint(findLSB(control));
+    uint target = pc.a.x;
+    idx_t control = IDX_PC(pc.b);
+    idx_t tbit = IDX_BIT(target);
+    idx_t set_bits = IDX_OR(control, tbit);
+    uint mode = IDX_IS_ZERO(control) ? 0u : (idx_is_single_bit(control) ? 1u : 2u);
+    uint cbit = IDX_IS_ZERO(control) ? 0u : idx_lsb(control);
     uint lo = min(target, cbit), hi = max(target, cbit);
-    cplx m00 = cparam(0u), m01 = cparam(1u), m10 = cparam(2u), m11 = cparam(3u);
+    amp_t m00 = aparam(0u), m01 = aparam(1u), m10 = aparam(2u), m11 = aparam(3u);
     FOR_EACH_UNIT(k) {
-        uint i0 = mode == 0u ? insert_zero_bit(k, target)
-            : mode == 1u ? (insert_zero_bit(insert_zero_bit(k, lo), hi) | control)
-            : (insert_zero_bits(k, set_bits) | control);
-        uint i1 = i0 | (1u << target);
-        cplx x = load_amp(i0), y = load_amp(i1);
-        store_amp(i0, cmul(m00, x) + cmul(m01, y));
-        store_amp(i1, cmul(m10, x) + cmul(m11, y));
+        idx_t i0 = mode == 0u ? insert_zero_bit(k, target)
+            : mode == 1u ? IDX_OR(insert_zero_bit(insert_zero_bit(k, lo), hi), control)
+            : IDX_OR(insert_zero_bits(k, set_bits), control);
+        idx_t i1 = IDX_OR(i0, tbit);
+        amp_t x = load_amp(i0), y = load_amp(i1);
+        amp_t o0 = amp_mul(m00, x) + amp_mul(m01, y);
+        amp_t o1 = amp_mul(m10, x) + amp_mul(m11, y);
+        store_amp(i0, o0);
+        store_amp(i1, o1);
     }
 }

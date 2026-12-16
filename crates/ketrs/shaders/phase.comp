@@ -1,15 +1,16 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: REAL = 0 1
 // Multiply each amplitude by one of two phases by the parity of its index
 // masked with a: the diagonal Pauli rotation exp(-iθ/2 · Z…Z), or a global
-// phase with a = 0. One unit per amplitude. Params: plus, minus (complex).
+// phase with a = 0. One unit per amplitude. Params: plus, minus (`amp_t`).
 #include "common.glsl"
 
 void main() {
-    uint z = pc.a;
-    cplx plus = cparam(0u), minus = cparam(1u);
+    idx_t z = IDX_PC(pc.a);
+    amp_t plus = aparam(0u), minus = aparam(1u);
     FOR_EACH_UNIT(i) {
-        store_amp(i, cmul(parity(i & z) == 1u ? minus : plus, load_amp(i)));
+        store_amp(i, amp_mul(parity_idx(IDX_AND(i, z)) == 1u ? minus : plus, load_amp(i)));
     }
 }

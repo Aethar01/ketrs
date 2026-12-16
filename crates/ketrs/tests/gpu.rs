@@ -429,10 +429,171 @@ fn evolution_on_gpu_matches_cpu() {
 }
 
 #[test]
-fn too_many_buffers_are_rejected() {
+fn many_chunks_beyond_sixteen_match_cpu() {
     let Some(ctx) = gpu() else { return };
-    // 12 qubits in buffers of 2⁷ would need 32 buffers.
-    assert!(matches!(zero_chunked(&ctx, 12, 7), Err(Error::Gpu(_))));
+    // 12 qubits in buffers of 2^7 = 32 chunks (exceeding the old MAX_CHUNKS=16 cap).
+    let n = 12;
+    let circ = random_circuit(n, 40, 99);
+    let mut gpu_state = zero_chunked(&ctx, n, 7).unwrap();
+    gpu_state.run(&circ).unwrap();
+    let cpu = Statevector::from_circuit(&circ);
+    let got = gpu_state.amplitudes().unwrap();
+    if ctx.supports_f64() {
+        assert_close(&got, cpu.amplitudes());
+    } else {
+        assert_close_single(&got, cpu.amplitudes());
+    }
+    let h = hamiltonian(n, 101);
+    let exp = gpu_state.expectation(&h).unwrap();
+    assert!((exp - cpu.expectation(&h).unwrap()).abs() < tol(&ctx));
+
+    let (pcirc, values) = parametric(n, 102);
+    let start = zero_chunked(&ctx, n, 7).unwrap();
+    let (val, grad) = start.expectation_gradient(&pcirc, &values, &h).unwrap();
+    let (want_val, want_grad) = Statevector::zero(n)
+        .expectation_gradient(&pcirc, &values, &h)
+        .unwrap();
+    assert!((val - want_val).abs() < tol(&ctx));
+    for (g, w) in grad.iter().zip(&want_grad) {
+        assert!((g - w).abs() < tol(&ctx), "grad mismatch: {g} vs {w}");
+    }
+}
+
+#[test]
+fn real_precision_matches_cpu() {
+    let Some(ctx) = gpu() else { return };
+    use ketrs::{Pauli, PauliString, RealStatevector};
+
+    for precision in [GpuPrecision::RealDouble, GpuPrecision::RealSingle] {
+        if precision.needs_f64() && !ctx.supports_f64() {
+            continue;
+        }
+        let amp_tol = if precision.is_single() { 2e-5 } else { 1e-10 };
+        let grad_tol = if precision.is_single() { 1e-4 } else { 1e-10 };
+
+        // 7 qubits standalone, 13 qubits tiled single-buffer, 13 qubits over 32 buffers!
+        for (n, chunk_bits) in [(7, 7), (13, 13), (13, 8)] {
+            let mut circ = Circuit::new(n);
+            for q in 0..n {
+                circ.h(q).ry(0.25 + 0.13 * q as f64, q);
+            }
+            for q in 0..n - 1 {
+                circ.cx(q, q + 1);
+            }
+            circ.cz(0, n - 1)
+                .swap(1, n - 2)
+                .ccx(0, 2, n - 1)
+                .cswap(1, 3, n - 2)
+                .x(0)
+                .z(n - 1);
+            // Odd-Y Pauli rotation is purely real: exp(-i θ/2 (X ⊗ Y ⊗ Z))
+            let ps = PauliString::new([(0, Pauli::X), (1, Pauli::Y), (n - 1, Pauli::Z)]).unwrap();
+            circ.pauli_rotation(0.42, ps);
+            // Global phase π (-1) stays real
+            circ.set_global_phase(std::f64::consts::PI);
+
+            let cpu = RealStatevector::try_from_circuit(&circ).unwrap();
+            let mut gpu_state =
+                GpuStatevector::zero_with_layout(&ctx, n, chunk_bits, precision).unwrap();
+            gpu_state.run(&circ).unwrap();
+            let got = gpu_state.amplitudes_real().unwrap();
+            for (i, (&g, &w)) in got.iter().zip(cpu.amplitudes()).enumerate() {
+                assert!(
+                    (g - w).abs() < amp_tol,
+                    "{precision:?} n={n} chunk={chunk_bits} amp[{i}]: GPU {g} vs CPU {w}"
+                );
+            }
+
+            // Real Hermitian Hamiltonian (even Y count) + odd-Y observable (expectation == 0)
+            let mut h_real = PauliSum::new();
+            h_real.add(
+                -0.8,
+                PauliString::new([(0, Pauli::Z), (n - 1, Pauli::Z)]).unwrap(),
+            );
+            h_real.add(
+                0.6,
+                PauliString::new([(1, Pauli::X), (n - 2, Pauli::X)]).unwrap(),
+            );
+            h_real.add(
+                0.4,
+                PauliString::new([(0, Pauli::Y), (2, Pauli::Y)]).unwrap(),
+            );
+
+            let got_e = gpu_state.expectation(&h_real).unwrap();
+            let want_e = cpu.expectation(&h_real).unwrap();
+            assert!(
+                (got_e - want_e).abs() < grad_tol,
+                "{precision:?} exp: {got_e} vs {want_e}"
+            );
+
+            // Odd-Y expectation must be 0 on real states (Imaginary::Skip)
+            let mut h_imag = PauliSum::new();
+            h_imag.add(1.0, PauliString::new([(0, Pauli::Y)]).unwrap());
+            assert!(gpu_state.expectation(&h_imag).unwrap().abs() < 1e-12);
+            // Applying an imaginary Hamiltonian must fail with Error::NotReal
+            assert!(matches!(
+                gpu_state.apply_pauli_sum(&h_imag),
+                Err(Error::NotReal(_))
+            ));
+            // evolve() must fail with Error::NotReal
+            assert!(matches!(
+                gpu_state.evolve(&h_real, 0.2),
+                Err(Error::NotReal(_))
+            ));
+
+            // Real apply_pauli_sum matches CPU
+            let h_psi = gpu_state.apply_pauli_sum(&h_real).unwrap();
+            let want_h_psi = cpu.apply_pauli_sum(&h_real).unwrap();
+            for (i, (&g, &w)) in h_psi
+                .amplitudes_real()
+                .unwrap()
+                .iter()
+                .zip(want_h_psi.amplitudes())
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() < grad_tol,
+                    "{precision:?} H|ψ>[{i}]: {g} vs {w}"
+                );
+            }
+
+            // Real parametric circuit adjoint gradient matches CPU
+            let mut pcirc = Circuit::new(n);
+            let params = pcirc.parameters(n);
+            for (q, &p) in params.iter().enumerate() {
+                pcirc.ry(p, q);
+            }
+            for q in 0..n - 1 {
+                pcirc.cx(q, q + 1);
+            }
+            pcirc.cry(2.0 * params[0] - 0.5 * params[1], 0, n - 1);
+            let values: Vec<f64> = (0..n).map(|i| 0.2 + 0.11 * i as f64).collect();
+            let start = GpuStatevector::zero_with_layout(&ctx, n, chunk_bits, precision).unwrap();
+            let (val, grad) = start
+                .expectation_gradient(&pcirc, &values, &h_real)
+                .unwrap();
+            let (want_val, want_grad) = RealStatevector::zero(n)
+                .expectation_gradient(&pcirc, &values, &h_real)
+                .unwrap();
+            assert!((val - want_val).abs() < grad_tol);
+            for (g, w) in grad.iter().zip(&want_grad) {
+                assert!((g - w).abs() < grad_tol, "{precision:?} grad: {g} vs {w}");
+            }
+
+            // Complex gate is rejected atomically (state unchanged)
+            let before = gpu_state.amplitudes_real().unwrap();
+            let mut bad = Circuit::new(n);
+            bad.h(0).rx(0.5, 1);
+            assert!(matches!(gpu_state.run(&bad), Err(Error::NotReal(_))));
+            assert_eq!(gpu_state.amplitudes_real().unwrap(), before);
+
+            // Real upload round-trip
+            let uploaded =
+                GpuStatevector::from_real_amplitudes_with_precision(&ctx, &before, precision)
+                    .unwrap();
+            assert_eq!(uploaded.amplitudes_real().unwrap(), before);
+        }
+    }
 }
 
 fn assert_close_single(got: &[C64], want: &[C64]) {
@@ -491,8 +652,12 @@ fn tile_gate_forms_match_cpu() {
             let got = gpu_state.amplitudes().unwrap();
             let want = Statevector::from_circuit(&circ);
             match precision {
-                GpuPrecision::Double => assert_close(&got, want.amplitudes()),
-                GpuPrecision::Single => assert_close_single(&got, want.amplitudes()),
+                GpuPrecision::Double | GpuPrecision::RealDouble => {
+                    assert_close(&got, want.amplitudes())
+                }
+                GpuPrecision::Single | GpuPrecision::RealSingle => {
+                    assert_close_single(&got, want.amplitudes())
+                }
             }
         }
     }

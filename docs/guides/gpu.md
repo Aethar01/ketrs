@@ -10,13 +10,13 @@ import ketrs
 print("GPU:", ketrs.gpu_device())
 ```
 
-If this prints `None`, check that you have a Vulkan 1.2 driver installed (on macOS, prebuilt wheels bundle MoltenVK automatically; Rust/source builds use `brew install molten-vk` or the Vulkan SDK). Note that Apple Silicon GPUs lack native 64-bit floats, so `GpuStatevector` runs in single precision (`complex64`) and `mps.gpu = True` (which requires FP64) is unavailable on Apple Silicon.
+If this prints `None`, check that you have a Vulkan 1.2 driver installed (on macOS, prebuilt wheels bundle MoltenVK automatically; Rust/source builds use `brew install molten-vk` or the Vulkan SDK). Note that Apple Silicon GPUs lack native 64-bit floats, so `GpuStatevector` runs in single precision (`complex64` or `float32`) and `mps.gpu = True` (which requires FP64) is unavailable on Apple Silicon.
 
 ---
 
 ## `GpuStatevector`
 
-`GpuStatevector` keeps the amplitudes in GPU memory (split across multiple buffers above ~27 qubits, up to 31 qubits memory permitting). Gates are scheduled into shared-memory tiles over 10 qubits (11 on NVIDIA), reordering commuting gates so most of a circuit requires one memory pass per tile rather than per gate.
+`GpuStatevector` keeps the amplitudes in GPU memory, automatically splitting states larger than one storage buffer across as many buffers as needed using 64-bit chunked buffer-device-address indexing (bounded only by GPU memory, matching CPU `Statevector`). Gates are scheduled into shared-memory tiles over 10–12 qubits depending on amplitude byte width, reordering commuting gates so most of a circuit requires one memory pass per tile rather than per gate.
 
 ```python
 import ketrs
@@ -35,16 +35,21 @@ counts = gpu_state.sample_counts(1000)
 cpu_state = gpu_state.to_statevector()
 ```
 
-### Single Precision (`complex64`) vs Double Precision (`complex128`)
+### Precision & Real Dtypes (`complex128`, `complex64`, `float64`/`real`, `float32`)
 
-Consumer GPUs typically run FP32 at 16–64× the rate of FP64. If $\sim 10^{-6}$ accuracy is sufficient (for example in circuit sampling, VQE sweeps, or exploratory simulations), explicitly select `"complex64"`:
+`GpuStatevector` supports the exact same four dtypes as CPU `Statevector`:
+
+| `dtype` | Bytes / amp | Notes |
+|---|---:|---|
+| `"complex128"` (`"complex"`) | 16 B | Default where GPU supports FP64 (`~1e-15` accuracy). |
+| `"complex64"` | 8 B | Halves VRAM (+1 qubit), runs 2.8–5.8× faster on consumer GPUs, works on any GPU (`~1e-6`). |
+| `"float64"` (`"real"`) | 8 B | Halves VRAM (+1 qubit) for real circuits (`H`, `X`, `Z`, `Ry`, `CX`, `CZ`, `SWAP`, `CCX`, odd-`Y` Pauli rotations). |
+| `"float32"` | 4 B | Quarters VRAM (+2 qubits vs `complex128`) for real circuits; works on any GPU (32 qubits fits in 16 GiB). |
 
 ```python
-gpu_f32 = ketrs.GpuStatevector.from_circuit(circ, dtype="complex64")
+gpu_c32 = ketrs.GpuStatevector.from_circuit(circ, dtype="complex64")
+gpu_r32 = ketrs.GpuStatevector.from_circuit(real_circ, dtype="float32")
 ```
-
-- Halves VRAM usage (29 qubits in `complex64` fits in 4 GiB; 30 qubits in 8 GiB).
-- Runs 2.8–5.8× faster on consumer GPUs.
 
 ### GPU Hamiltonians & Adjoint Gradients
 

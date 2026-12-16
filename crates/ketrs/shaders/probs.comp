@@ -1,9 +1,10 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: REAL = 0 1
 // ketrs-variants: SUBGROUP = 0 1
 //
-// Total probability Σ|ψᵢ|² of each block of 2^c amplitudes (units blocks),
+// Total probability Σ|ψᵢ|² of each block of 2^(c.x) amplitudes (units.x blocks),
 // written to partial[block] as a real scalar. Used to sample on the GPU: the
 // CPU picks blocks from these totals and fetches only the chosen blocks.
 #if SUBGROUP
@@ -21,12 +22,14 @@ shared real sums[256];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint size = 1u << pc.c;
-    for (uint block = gl_WorkGroupID.x; block < pc.units; block += gl_NumWorkGroups.x) {
+    uint block_bits = pc.c.x;
+    uint size = 1u << block_bits;
+    uint n_blocks = pc.units.x;
+    for (uint block = gl_WorkGroupID.x; block < n_blocks; block += gl_NumWorkGroups.x) {
+        idx_t base = idx_shl(IDX_FROM_U32(block), block_bits);
         real acc = real(0.0);
         for (uint i = lane; i < size; i += 256u) {
-            cplx a = load_amp(block * size + i);
-            acc += a.x * a.x + a.y * a.y;
+            acc += amp_norm_sqr(load_amp(idx_add_u32(base, i)));
         }
 #if SUBGROUP
         acc = subgroupAdd(acc);
@@ -57,7 +60,7 @@ void main() {
             partial[block] = sums[0];
         }
 #endif
-        if (block + gl_NumWorkGroups.x < pc.units) {
+        if (block + gl_NumWorkGroups.x < n_blocks) {
             barrier();
         }
     }

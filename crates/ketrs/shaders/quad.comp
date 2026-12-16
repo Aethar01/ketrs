@@ -1,29 +1,38 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
-// A 4×4 matrix on qubits a (index bit 0) and b (index bit 1). One unit per
-// group of four amplitudes. c is min(a, b). Params: 16 complex entries,
+// ketrs-variants: REAL = 0 1
+// A 4×4 matrix on qubits a.x (index bit 0) and b.x (index bit 1). One unit per
+// group of four amplitudes. c.x is min(a, b). Params: 16 `amp_t` entries,
 // row-major.
 #include "common.glsl"
 
 void main() {
-    uint q0 = pc.a, q1 = pc.b, low = pc.c, high = q0 + q1 - low;
-    cplx mat[16];
+    uint q0 = pc.a.x, q1 = pc.b.x, low = pc.c.x, high = q0 + q1 - low;
+    idx_t b0 = IDX_BIT(q0), b1 = IDX_BIT(q1), b01 = IDX_OR(b0, b1);
+    amp_t mat[16];
     for (uint j = 0u; j < 16u; j++) {
-        mat[j] = cparam(j);
+        mat[j] = aparam(j);
     }
     FOR_EACH_UNIT(k) {
-        uint base = insert_zero_bit(insert_zero_bit(k, low), high);
-        uint idx[4] = uint[4](base, base | (1u << q0), base | (1u << q1), base | (1u << q0) | (1u << q1));
-        cplx v[4] = cplx[4](load_amp(idx[0]), load_amp(idx[1]), load_amp(idx[2]), load_amp(idx[3]));
-        for (uint r = 0u; r < 4u; r++) {
-            store_amp(
-                idx[r],
-                cmul(mat[4u * r], v[0])
-                    + cmul(mat[4u * r + 1u], v[1])
-                    + cmul(mat[4u * r + 2u], v[2])
-                    + cmul(mat[4u * r + 3u], v[3])
-            );
-        }
+        idx_t base = insert_zero_bit(insert_zero_bit(k, low), high);
+        idx_t i0 = base;
+        idx_t i1 = IDX_OR(base, b0);
+        idx_t i2 = IDX_OR(base, b1);
+        idx_t i3 = IDX_OR(base, b01);
+        amp_t v0 = load_amp(i0);
+        amp_t v1 = load_amp(i1);
+        amp_t v2 = load_amp(i2);
+        amp_t v3 = load_amp(i3);
+        // Compute all four outputs before any store (avoids aliasing reloads on
+        // drivers like MoltenVK/Metal).
+        amp_t o0 = amp_mul(mat[0], v0) + amp_mul(mat[1], v1) + amp_mul(mat[2], v2) + amp_mul(mat[3], v3);
+        amp_t o1 = amp_mul(mat[4], v0) + amp_mul(mat[5], v1) + amp_mul(mat[6], v2) + amp_mul(mat[7], v3);
+        amp_t o2 = amp_mul(mat[8], v0) + amp_mul(mat[9], v1) + amp_mul(mat[10], v2) + amp_mul(mat[11], v3);
+        amp_t o3 = amp_mul(mat[12], v0) + amp_mul(mat[13], v1) + amp_mul(mat[14], v2) + amp_mul(mat[15], v3);
+        store_amp(i0, o0);
+        store_amp(i1, o1);
+        store_amp(i2, o2);
+        store_amp(i3, o3);
     }
 }

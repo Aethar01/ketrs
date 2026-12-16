@@ -12,8 +12,8 @@ __version__: str
 
 DType = Literal["complex", "complex128", "real", "float64", "complex64", "float32"]
 ResolvedDType = Literal["complex128", "float64", "complex64", "float32"]
-GpuDType = Literal["complex", "complex128", "complex64"]
-ResolvedGpuDType = Literal["complex128", "complex64"]
+GpuDType = DType
+ResolvedGpuDType = ResolvedDType
 Angle = float | Parameter
 Encoding = Literal["binary", "gray"]
 Observable = PauliSum | SparseOperator | Operator | MPO | str | Sequence[tuple[str, float]]
@@ -1786,8 +1786,10 @@ class PeriodicMPS:
 class GpuStatevector:
     """A statevector in GPU memory, simulated via Vulkan 1.2 compute shaders.
 
-    Works on any NVIDIA, AMD, or Intel GPU with a Vulkan 1.2 driver (no CUDA or ROCm).
-    Supports up to 31 qubits across split GPU buffers (memory permitting).
+    Works on any NVIDIA, AMD, Intel, or Apple Silicon GPU with a Vulkan 1.2 driver
+    (no CUDA or ROCm). Supports the same four dtypes as CPU `Statevector`
+    (`complex128`, `complex64`, `float64`/`real`, `float32`) and splits states across
+    as many GPU buffers as needed (bounded only by VRAM).
     Available in builds compiled with the `gpu` feature (included in Linux, Windows, and macOS wheels).
     """
 
@@ -1800,10 +1802,11 @@ class GpuStatevector:
         """Initialise `|0…0⟩` on the GPU.
 
         Args:
-            n_qubits: Number of qubits (up to 31, GPU memory permitting).
+            n_qubits: Number of qubits (bounded only by GPU memory).
             seed: Optional RNG seed.
-            dtype: `"complex128"`, `"complex64"`, or `None` (automatically chooses
-                the GPU's highest supported precision).
+            dtype: `"complex128"` (`"complex"`), `"complex64"`, `"float64"` (`"real"`),
+                `"float32"`, or `None` (automatically chooses the GPU's highest supported
+                complex precision).
         """
         ...
 
@@ -1819,16 +1822,19 @@ class GpuStatevector:
 
     @staticmethod
     def from_amplitudes(
-        amplitudes: NDArray[np.complex128],
+        amplitudes: NDArray[np.complex128]
+        | NDArray[np.complex64]
+        | NDArray[np.float64]
+        | NDArray[np.float32],
         seed: int | None = None,
         dtype: GpuDType | None = None,
     ) -> GpuStatevector:
-        """Upload a 1-D `complex128` NumPy array whose length is a power of two."""
+        """Upload a 1-D NumPy array whose length is a power of two."""
         ...
 
     @property
     def dtype(self) -> ResolvedGpuDType:
-        """Active GPU precision: `"complex128"` or `"complex64"`."""
+        """Active GPU precision: `"complex128"`, `"complex64"`, `"float64"`, or `"float32"`."""
         ...
 
     @property
@@ -1850,12 +1856,14 @@ class GpuStatevector:
         """Run `circuit` `shots` times from this GPU state (unchanged) and return bitstring counts."""
         ...
 
-    def amplitudes(self) -> NDArray[np.complex128]:
-        """Download all amplitudes from the GPU as a `complex128` NumPy array."""
+    def amplitudes(
+        self,
+    ) -> NDArray[np.complex128] | NDArray[np.complex64] | NDArray[np.float64] | NDArray[np.float32]:
+        """Download all amplitudes from the GPU in the state's native dtype."""
         ...
 
     def to_statevector(self, seed: int | None = None) -> Statevector:
-        """Download into a CPU `Statevector`."""
+        """Download into a CPU `Statevector`, preserving the active dtype."""
         ...
 
     @overload

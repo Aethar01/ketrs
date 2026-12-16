@@ -1,17 +1,18 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: REAL = 0 1
 // ketrs-variants: SUBGROUP = 0 1
 //
-// partner += a · ψ, with the complex a at `offset`. units = number of
-// amplitudes. When pc.a != 0, also reduces ‖partner‖² across each workgroup and
-// writes the partial sum to partial[pc.c + gl_WorkGroupID.x] as (norm2, 0).
+// partner += a · ψ, with `a` (`amp_t`) at `offset`. units = number of
+// amplitudes. When pc.a.x != 0, also reduces ‖partner‖² across each workgroup
+// and writes the partial sum to partial[pc.c.x + gl_WorkGroupID.x].
 #if SUBGROUP
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 #include "common.glsl"
 
-layout(std430, set = 0, binding = 2) writeonly buffer Out { cplx partial[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { amp_t partial[]; };
 
 #if SUBGROUP
 shared real sums[64];
@@ -20,19 +21,20 @@ shared real sums[256];
 #endif
 
 void main() {
-    cplx a = cparam(0u);
-    if (pc.a == 0u) {
+    amp_t a = aparam(0u);
+    uint out_base = pc.c.x;
+    if (pc.a.x == 0u) {
         FOR_EACH_UNIT(j) {
-            store_partner(j, load_partner(j) + cmul(a, load_amp(j)));
+            store_partner(j, load_partner(j) + amp_mul(a, load_amp(j)));
         }
         return;
     }
 
     real acc = real(0.0);
     FOR_EACH_UNIT(j) {
-        cplx v = load_partner(j) + cmul(a, load_amp(j));
+        amp_t v = load_partner(j) + amp_mul(a, load_amp(j));
         store_partner(j, v);
-        acc += v.x * v.x + v.y * v.y;
+        acc += amp_norm_sqr(v);
     }
 #if SUBGROUP
     acc = subgroupAdd(acc);
@@ -47,7 +49,11 @@ void main() {
         }
         v = subgroupAdd(v);
         if (gl_SubgroupInvocationID == 0u) {
-            partial[pc.c + gl_WorkGroupID.x] = cplx(v, real(0.0));
+#if REAL
+            partial[out_base + gl_WorkGroupID.x] = v;
+#else
+            partial[out_base + gl_WorkGroupID.x] = cplx(v, real(0.0));
+#endif
         }
     }
 #else
@@ -61,7 +67,11 @@ void main() {
         barrier();
     }
     if (lane == 0u) {
-        partial[pc.c + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+#if REAL
+        partial[out_base + gl_WorkGroupID.x] = sums[0];
+#else
+        partial[out_base + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+#endif
     }
 #endif
 }

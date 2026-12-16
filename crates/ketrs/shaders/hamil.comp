@@ -1,19 +1,20 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
+// ketrs-variants: REAL = 0 1
 // ketrs-variants: SUBGROUP = 0 1
 //
-// partner = H ψ for a Pauli sum H in b groups of terms sharing an X-mask:
+// partner = H ψ for a Pauli sum H in `b.x` groups of terms sharing a 64-bit X-mask:
 // (Hψ)_j = Σ_groups c(j ⊕ x) ψ_{j⊕x}, c(i) = Σₜ coeffₜ (−1)^|i ∧ zₜ|. At
-// `offset`, each group is x and its number of terms, then each term's z and
-// coefficient including iⁿʸ (complex). units = number of amplitudes.
-// When pc.a != 0, also reduces Re⟨ψ|Hψ⟩ into partial[pc.c + gl_WorkGroupID.x].
+// `offset`, each group is x(2) and its number of terms(1), then each term's
+// z(2) and coefficient including iⁿʸ (AMP_WORDS). units = number of amplitudes.
+// When pc.a.x != 0, also reduces Re⟨ψ|Hψ⟩ into partial[pc.c.x + gl_WorkGroupID.x].
 #if SUBGROUP
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 #include "common.glsl"
 
-layout(std430, set = 0, binding = 2) writeonly buffer Out { cplx partial[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { amp_t partial[]; };
 
 #if SUBGROUP
 shared real sums[64];
@@ -22,29 +23,30 @@ shared real sums[256];
 #endif
 
 void main() {
-    uint groups = pc.b;
-    bool reduce_alpha = pc.a != 0u;
+    uint groups = pc.b.x;
+    bool reduce_alpha = pc.a.x != 0u;
+    uint out_base = pc.c.x;
     real alpha = real(0.0);
     FOR_EACH_UNIT(j) {
-        cplx acc = cplx(0.0);
+        amp_t acc = AMP_ZERO;
         uint p = pc.offset;
         for (uint g = 0u; g < groups; g++) {
-            uint x = param_uint(p);
-            uint terms = param_uint(p + 1u);
-            p += 2u;
-            uint i = j ^ x;
-            cplx c = cplx(0.0);
+            idx_t x = param_mask(p);
+            uint terms = param_uint(p + 2u);
+            p += 3u;
+            idx_t i = IDX_XOR(j, x);
+            amp_t c = AMP_ZERO;
             for (uint t = 0u; t < terms; t++) {
-                cplx coeff = cplx(param(p + 1u), param(p + 2u));
-                c += parity(i & param_uint(p)) == 1u ? -coeff : coeff;
-                p += 3u;
+                amp_t coeff = amp_at(p + 2u);
+                c += parity_idx(IDX_AND(i, param_mask(p))) == 1u ? -coeff : coeff;
+                p += 2u + AMP_WORDS;
             }
-            acc += cmul(c, load_amp(i));
+            acc += amp_mul(c, load_amp(i));
         }
         store_partner(j, acc);
         if (reduce_alpha) {
-            cplx psi = load_amp(j);
-            alpha += psi.x * acc.x + psi.y * acc.y;
+            amp_t psi = load_amp(j);
+            alpha += amp_dot_re(psi, acc);
         }
     }
     if (!reduce_alpha) {
@@ -63,7 +65,11 @@ void main() {
         }
         v = subgroupAdd(v);
         if (gl_SubgroupInvocationID == 0u) {
-            partial[pc.c + gl_WorkGroupID.x] = cplx(v, real(0.0));
+#if REAL
+            partial[out_base + gl_WorkGroupID.x] = v;
+#else
+            partial[out_base + gl_WorkGroupID.x] = cplx(v, real(0.0));
+#endif
         }
     }
 #else
@@ -77,7 +83,11 @@ void main() {
         barrier();
     }
     if (lane == 0u) {
-        partial[pc.c + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+#if REAL
+        partial[out_base + gl_WorkGroupID.x] = sums[0];
+#else
+        partial[out_base + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+#endif
     }
 #endif
 }

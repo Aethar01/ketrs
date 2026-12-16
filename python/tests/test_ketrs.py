@@ -1019,11 +1019,63 @@ def test_gpu_single_precision():
     exact = QiskitStatevector(qc).data
     state = ketrs.GpuStatevector.from_circuit(from_qiskit(qc), dtype="complex64")
     assert state.dtype == "complex64"
+    assert state.amplitudes().dtype == np.complex64
     np.testing.assert_allclose(state.amplitudes(), exact, atol=2e-5)
+    assert state.to_statevector().dtype == "complex64"
     up = ketrs.GpuStatevector.from_amplitudes(exact, dtype="complex64")
     assert up.norm_sqr() == pytest.approx(1.0, abs=1e-5)
-    with pytest.raises(ValueError, match="complex64"):
-        ketrs.GpuStatevector(3, dtype="float32")
+    with pytest.raises(ValueError, match="GPU dtype"):
+        ketrs.GpuStatevector(3, dtype="int32")
+
+
+@gpu
+def test_gpu_real_dtypes():
+    # Real circuit (H, Ry, CX, CZ, SWAP, CCX) matches CPU real statevector.
+    n = 8
+    c = ketrs.Circuit(n)
+    p = c.parameters(n)
+    for q in range(n):
+        c.h(q).ry(p[q], q)
+    for q in range(n - 1):
+        c.cx(q, q + 1)
+    c.cz(0, n - 1).swap(1, n - 2).ccx(0, 2, n - 1)
+    theta = [0.2 + 0.1 * q for q in range(n)]
+    bound = c.bind(theta)
+    h = ketrs.PauliSum([("Z" + "I" * (n - 2) + "Z", -1.0), ("X" + "I" * (n - 2) + "X", 0.5)])
+
+    cpu = ketrs.Statevector.from_circuit(bound, dtype="float32")
+    want_val, want_grad = ketrs.Statevector(n, dtype="float32").expectation_gradient(c, theta, h)
+
+    dtypes = ["float32"]
+    try:
+        ketrs.GpuStatevector(2, dtype="float64")
+        dtypes.append("float64")
+    except (ValueError, RuntimeError):
+        pass
+
+    for dt in dtypes:
+        g = ketrs.GpuStatevector.from_circuit(bound, dtype=dt)
+        assert g.dtype == dt
+        amps = g.amplitudes()
+        assert amps.dtype == (np.float32 if dt == "float32" else np.float64)
+        np.testing.assert_allclose(amps, cpu.amplitudes(), atol=2e-5)
+        assert g.to_statevector().dtype == dt
+        assert g.expectation(h) == pytest.approx(cpu.expectation(h), abs=1e-4)
+
+        val, grad = ketrs.GpuStatevector(n, dtype=dt).expectation_gradient(c, theta, h)
+        assert val == pytest.approx(want_val, abs=1e-4)
+        np.testing.assert_allclose(grad, want_grad, atol=1e-4)
+
+        # Round-trip from real NumPy array (inferred dtype)
+        up = ketrs.GpuStatevector.from_amplitudes(amps)
+        assert up.dtype == dt
+        np.testing.assert_allclose(up.amplitudes(), amps, atol=1e-6)
+
+        # Complex gates and evolve are rejected cleanly
+        with pytest.raises(ValueError):
+            g.run(ketrs.Circuit(n).rx(0.5, 0))
+        with pytest.raises(ValueError):
+            g.evolve(h, 0.2)
 
 
 @gpu

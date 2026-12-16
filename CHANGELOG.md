@@ -28,6 +28,12 @@
   - `ketrs.torch.expectation(circuit, params, observable, state=None)`: `torch.autograd.Function` supporting arbitrary leading batch dimensions and single or multiple observables.
   - `ketrs.pennylane.from_pennylane(source, wires=None, *, args=(), kwargs=None, parametric="auto")` and `pauli_sum_from_pennylane`: converts PennyLane 0.38+ and PennyLane 2.0 tapes, QNodes, circuit functions, templates (including `StronglyEntanglingLayers`), and observables, preserving symbolic/trainable parameters, shared parameters, and affine angle expressions as `ketrs.Parameter`s.
 
+### GPU Statevector Parity (`GpuStatevector`)
+
+- **Full 4-dtype CPU parity on GPU:** added `GpuPrecision::RealDouble` (`dtype="float64"`/`"real"`, 8 B/amp) and `GpuPrecision::RealSingle` (`dtype="float32"`, 4 B/amp) alongside `Double` (`"complex128"`) and `Single` (`"complex64"`), with dedicated `REAL = 1` GLSL compute shaders, native-dtype `amplitudes()` / `from_amplitudes()` / `to_statevector()`, larger real shared-memory tiles, and atomic `Error::NotReal` validation matching CPU `RealStatevector`.
+- **Removed 31-qubit & 16-chunk caps on GPU:** chunked Vulkan shaders now use 64-bit `uvec2` addressing and runtime-sized buffer-device-address chunk tables (no `MAX_CHUNKS = 16` or `n_qubits <= 31` limit), so `GpuStatevector` qubit count is bounded only by VRAM (up to the 63-bit mask limit, matching CPU).
+- **Apple Silicon / MoltenVK fix:** fixed a Metal/MoltenVK aliasing bug in `quad.comp` and `tile.comp` (computing all 4 two-qubit outputs before storing), so `GpuStatevector` runs cleanly in `complex64` and `float32` on Apple Silicon.
+
 ### Breaking Changes
 
 - **Python:** Removed `MPS.expectations` and `PeriodicMPS.expectations`; pass a sequence of observables directly to `state.expectation(obs_list)` on any discrete engine instead.

@@ -4,14 +4,14 @@
 // ketrs-variants: SUBGROUP = 0 1
 //
 // One scalar step of a Lanczos recurrence kept on the GPU (see
-// gpu/evolve.rs): sum the `units` overlap partial sums at partial[c], in a
+// gpu/evolve.rs): sum the `units.x` overlap partial sums at partial[c.x], in a
 // fixed order, and turn the result into the coefficients the next
 // dispatches read from the parameter buffer, recording α and β for the
-// host at partial[b].
-//   a = 0: α = re(sum); params[offset..+2] = −α (an axpy); partial[b].x = α.
-//   a = 1: β = √re(sum); params[offset..+4] = 1/β twice (a phase scaling the
-//          next vector), params[offset+4..+6] = −β (the next step's axpy);
-//          partial[b].y = β.
+// host at partial[b.x].
+//   a.x = 0: α = re(sum); params[offset..+2] = −α (an axpy); partial[b.x].x = α.
+//   a.x = 1: β = √re(sum); params[offset..+4] = 1/β twice (a phase scaling the
+//            next vector), params[offset+4..+6] = −β (the next step's axpy);
+//            partial[b.x].y = β.
 // The state bindings are unused; CHUNKED only keeps the variant layout.
 #if SUBGROUP
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -44,12 +44,14 @@ void set_param(uint i, double v) {
 layout(std430, set = 0, binding = 2) buffer Out { cplx partial[]; };
 
 layout(push_constant) uniform Push {
-    uint a;
-    uint b;
-    uint c;
-    uint units;
+    uvec2 a;
+    uvec2 b;
+    uvec2 c;
+    uvec2 units;
     uint offset;
     uint chunk_bits;
+    uint n_qubits;
+    uint _pad;
 } pc;
 
 #if SUBGROUP
@@ -60,9 +62,12 @@ shared real sums[256];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
+    uint count = pc.units.x;
+    uint in_base = pc.c.x;
+    uint rec = pc.b.x;
     real acc = real(0.0);
-    for (uint i = lane; i < pc.units; i += 256u) {
-        acc += partial[pc.c + i].x;
+    for (uint i = lane; i < count; i += 256u) {
+        acc += partial[in_base + i].x;
     }
 #if SUBGROUP
     acc = subgroupAdd(acc);
@@ -77,10 +82,10 @@ void main() {
         }
         real sum = subgroupAdd(v);
         if (gl_SubgroupInvocationID == 0u) {
-            if (pc.a == 0u) {
+            if (pc.a.x == 0u) {
                 set_param(pc.offset, -sum);
                 set_param(pc.offset + 1u, real(0.0));
-                partial[pc.b].x = sum;
+                partial[rec].x = sum;
             } else {
                 real beta = sqrt(max(sum, real(0.0)));
                 real inv = real(1.0) / beta;
@@ -90,7 +95,7 @@ void main() {
                 set_param(pc.offset + 3u, real(0.0));
                 set_param(pc.offset + 4u, -beta);
                 set_param(pc.offset + 5u, real(0.0));
-                partial[pc.b].y = beta;
+                partial[rec].y = beta;
             }
         }
     }
@@ -105,10 +110,10 @@ void main() {
     }
     if (lane == 0u) {
         real sum = sums[0];
-        if (pc.a == 0u) {
+        if (pc.a.x == 0u) {
             set_param(pc.offset, -sum);
             set_param(pc.offset + 1u, real(0.0));
-            partial[pc.b].x = sum;
+            partial[rec].x = sum;
         } else {
             real beta = sqrt(max(sum, real(0.0)));
             real inv = real(1.0) / beta;
@@ -118,7 +123,7 @@ void main() {
             set_param(pc.offset + 3u, real(0.0));
             set_param(pc.offset + 4u, -beta);
             set_param(pc.offset + 5u, real(0.0));
-            partial[pc.b].y = beta;
+            partial[rec].y = beta;
         }
     }
 #endif

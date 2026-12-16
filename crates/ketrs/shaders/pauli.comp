@@ -1,37 +1,58 @@
 #version 450
 // ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
-// exp(-iθ/2 · P) for a Pauli string with X-mask a ≠ 0 and Z-mask b; c is the
+// ketrs-variants: REAL = 0 1
+// exp(-iθ/2 · P) for a Pauli string with X-mask a ≠ 0 and Z-mask b; c.x is the
 // highest bit of a. One unit per amplitude pair (j, j ⊕ a).
-// Params: cos(θ/2), then factor = −i sin(θ/2) iⁿʸ (complex).
+// Params: cos(θ/2), then factor = −i sin(θ/2) iⁿʸ (`amp_t`: real when REAL=1,
+// complex when REAL=0).
 #include "common.glsl"
 
 void main() {
-    uint x = pc.a, z = pc.b, high = pc.c;
+    idx_t x = IDX_PC(pc.a), z = IDX_PC(pc.b);
+    uint high = pc.c.x;
     real cs = param(pc.offset);
+#if REAL
+    real fx = param(pc.offset + 1u);
+    FOR_EACH_UNIT(k) {
+        idx_t j = insert_zero_bit(k, high);
+        idx_t jp = IDX_XOR(j, x);
+        real a = load_amp(j), b = load_amp(jp);
+        real s = parity_idx(IDX_AND(j, z)) == 1u ? fx : -fx;
+        real o0 = cs * a + s * b;
+        real o1 = cs * b - s * a;
+        store_amp(j, o0);
+        store_amp(jp, o1);
+    }
+#else
     cplx f = cplx(param(pc.offset + 1u), param(pc.offset + 2u));
     // factor = -i sin(θ/2) i^{n_y} is purely imaginary when parity(x & z) == 0
     // (even Y count) and purely real when parity(x & z) == 1 (odd Y count).
     // Also parity(jp & z) == parity(j & z) ^ parity(x & z), avoiding a second parity.
-    if (parity(x & z) == 0u) {
+    if (parity_idx(IDX_AND(x, z)) == 0u) {
         real fy = f.y;
         FOR_EACH_UNIT(k) {
-            uint j = insert_zero_bit(k, high);
-            uint jp = j ^ x;
+            idx_t j = insert_zero_bit(k, high);
+            idx_t jp = IDX_XOR(j, x);
             cplx a = load_amp(j), b = load_amp(jp);
-            real s = parity(j & z) == 1u ? -fy : fy;
-            store_amp(j, cs * a + cplx(-s * b.y, s * b.x));
-            store_amp(jp, cs * b + cplx(-s * a.y, s * a.x));
+            real s = parity_idx(IDX_AND(j, z)) == 1u ? -fy : fy;
+            cplx o0 = cs * a + cplx(-s * b.y, s * b.x);
+            cplx o1 = cs * b + cplx(-s * a.y, s * a.x);
+            store_amp(j, o0);
+            store_amp(jp, o1);
         }
     } else {
         real fx = f.x;
         FOR_EACH_UNIT(k) {
-            uint j = insert_zero_bit(k, high);
-            uint jp = j ^ x;
+            idx_t j = insert_zero_bit(k, high);
+            idx_t jp = IDX_XOR(j, x);
             cplx a = load_amp(j), b = load_amp(jp);
-            real s = parity(j & z) == 1u ? fx : -fx;
-            store_amp(j, cs * a + s * b);
-            store_amp(jp, cs * b - s * a);
+            real s = parity_idx(IDX_AND(j, z)) == 1u ? fx : -fx;
+            cplx o0 = cs * a + s * b;
+            cplx o1 = cs * b - s * a;
+            store_amp(j, o0);
+            store_amp(jp, o1);
         }
     }
+#endif
 }

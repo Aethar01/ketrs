@@ -5,7 +5,9 @@ use super::{
     extract_params_input, grads_to_array3, is_writeable, matrix_to_array2, maybe_lower_circuit,
     rng_from_seed, to_py_err,
 };
-use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector, PauliSum};
+use ketrs::{
+    Circuit, Complex32 as C32, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector, PauliSum,
+};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -23,16 +25,19 @@ pub(crate) fn context() -> PyResult<Arc<GpuContext>> {
         .map_err(PyRuntimeError::new_err)
 }
 
-/// The precision for `dtype`: "complex128", "complex64", or None for the
-/// GPU's best.
+/// The precision for `dtype`: `"complex"` / `"complex128"`, `"complex64"`,
+/// `"real"` / `"float64"`, `"float32"`, or `None` for the GPU's best complex
+/// precision.
 fn precision(ctx: &GpuContext, dtype: Option<&str>) -> PyResult<GpuPrecision> {
     match dtype {
         None if ctx.supports_f64() => Ok(GpuPrecision::Double),
         None => Ok(GpuPrecision::Single),
         Some("complex" | "complex128") => Ok(GpuPrecision::Double),
         Some("complex64") => Ok(GpuPrecision::Single),
+        Some("real" | "float64") => Ok(GpuPrecision::RealDouble),
+        Some("float32") => Ok(GpuPrecision::RealSingle),
         Some(other) => Err(PyValueError::new_err(format!(
-            "GPU dtype must be 'complex128' or 'complex64', got {other:?}"
+            "GPU dtype must be 'complex128', 'complex64', 'float64' ('real'), or 'float32', got {other:?}"
         ))),
     }
 }
@@ -44,11 +49,13 @@ fn gpu_device(py: Python<'_>) -> Option<String> {
 }
 
 /// A statevector in GPU memory, simulated with Vulkan compute on any NVIDIA,
-/// AMD or other GPU. Needs only the system's Vulkan driver.
+/// AMD, Intel, or Apple Silicon GPU. Needs only the system's Vulkan driver.
 ///
-/// `dtype="complex128"` needs a GPU with 64-bit floats and is the default
-/// where available; `"complex64"` halves the memory, works on any GPU and is
-/// accurate to about 1e-6.
+/// Supports the same four dtypes as CPU `Statevector`:
+/// - `"complex128"` (`"complex"`): 16 B/amp (needs 64-bit floats; default where supported)
+/// - `"complex64"`: 8 B/amp, works on any GPU
+/// - `"float64"` (`"real"`): 8 B/amp, real circuits only (needs 64-bit floats)
+/// - `"float32"`: 4 B/amp, real circuits only, works on any GPU
 #[pyclass(name = "GpuStatevector", module = "ketrs", unsendable)]
 struct PyGpuStatevector {
     inner: GpuStatevector,
@@ -57,8 +64,8 @@ struct PyGpuStatevector {
 
 #[pymethods]
 impl PyGpuStatevector {
-    /// `|0…0⟩` on `n_qubits` qubits. States over one GPU buffer (usually
-    /// 27 qubits) are split across several, up to 31 qubits.
+    /// `|0…0⟩` on `n_qubits` qubits. States larger than one GPU buffer are
+    /// split across multiple buffers automatically (bounded only by VRAM).
     #[new]
     #[pyo3(signature = (n_qubits, seed=None, dtype=None))]
     fn new(
@@ -109,40 +116,106 @@ impl PyGpuStatevector {
         })
     }
 
-    /// Upload a complex128 array whose length is a power of two.
+    /// Upload a 1-D amplitude array (`complex128`, `complex64`, `float64`, or
+    /// `float32`) whose length is a power of two.
+    ///
+    /// When `dtype` is omitted, inferred from the array's dtype (narrowing
+    /// `complex128`/`float64` to single precision automatically if the GPU
+    /// lacks 64-bit floats).
     #[staticmethod]
     #[pyo3(signature = (amplitudes, seed=None, dtype=None))]
     fn from_amplitudes(
         py: Python<'_>,
-        amplitudes: PyReadonlyArray1<'_, C64>,
+        amplitudes: &Bound<'_, PyAny>,
         seed: Option<u64>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
-        let amps: Cow<'_, [C64]> = {
-            let slice = amplitudes.as_slice()?;
-            if is_writeable(&amplitudes) {
-                Cow::Owned(slice.to_vec())
-            } else {
-                Cow::Borrowed(slice)
-            }
-        };
         let ctx = py.detach(context)?;
-        let precision = precision(&ctx, dtype)?;
-        let inner = py
-            .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, precision))
-            .map_err(to_py_err)?;
-        Ok(PyGpuStatevector {
-            inner,
-            rng: rng_from_seed(seed),
-        })
+        if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C64>>() {
+            let amps: Cow<'_, [C64]> = {
+                let slice = arr.as_slice()?;
+                if is_writeable(&arr) {
+                    Cow::Owned(slice.to_vec())
+                } else {
+                    Cow::Borrowed(slice)
+                }
+            };
+            let prec = precision(&ctx, dtype)?;
+            let inner = py
+                .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, prec))
+                .map_err(to_py_err)?;
+            return Ok(PyGpuStatevector {
+                inner,
+                rng: rng_from_seed(seed),
+            });
+        }
+        if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C32>>() {
+            let amps: Vec<C64> = arr
+                .as_slice()?
+                .iter()
+                .map(|c| C64::new(c.re as f64, c.im as f64))
+                .collect();
+            let prec = match dtype {
+                None => GpuPrecision::Single,
+                Some(_) => precision(&ctx, dtype)?,
+            };
+            let inner = py
+                .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, prec))
+                .map_err(to_py_err)?;
+            return Ok(PyGpuStatevector {
+                inner,
+                rng: rng_from_seed(seed),
+            });
+        }
+        if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f64>>() {
+            let amps: Cow<'_, [f64]> = {
+                let slice = arr.as_slice()?;
+                if is_writeable(&arr) {
+                    Cow::Owned(slice.to_vec())
+                } else {
+                    Cow::Borrowed(slice)
+                }
+            };
+            let prec = match dtype {
+                None if ctx.supports_f64() => GpuPrecision::RealDouble,
+                None => GpuPrecision::RealSingle,
+                Some(_) => precision(&ctx, dtype)?,
+            };
+            let inner = py
+                .detach(|| GpuStatevector::from_real_amplitudes_with_precision(&ctx, &amps, prec))
+                .map_err(to_py_err)?;
+            return Ok(PyGpuStatevector {
+                inner,
+                rng: rng_from_seed(seed),
+            });
+        }
+        if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f32>>() {
+            let amps: Vec<f64> = arr.as_slice()?.iter().map(|&v| v as f64).collect();
+            let prec = match dtype {
+                None => GpuPrecision::RealSingle,
+                Some(_) => precision(&ctx, dtype)?,
+            };
+            let inner = py
+                .detach(|| GpuStatevector::from_real_amplitudes_with_precision(&ctx, &amps, prec))
+                .map_err(to_py_err)?;
+            return Ok(PyGpuStatevector {
+                inner,
+                rng: rng_from_seed(seed),
+            });
+        }
+        Err(PyValueError::new_err(
+            "amplitudes must be a 1-D float32, float64, complex64, or complex128 NumPy array",
+        ))
     }
 
-    /// `"complex128"` or `"complex64"`.
+    /// `"complex128"`, `"complex64"`, `"float64"`, or `"float32"`.
     #[getter]
     fn dtype(&self) -> &'static str {
         match self.inner.precision() {
             GpuPrecision::Double => "complex128",
             GpuPrecision::Single => "complex64",
+            GpuPrecision::RealDouble => "float64",
+            GpuPrecision::RealSingle => "float32",
         }
     }
 
@@ -204,22 +277,57 @@ impl PyGpuStatevector {
         clbit_counts(py, counts, circ.n_clbits())
     }
 
-    /// Download the amplitudes as a complex128 array.
-    fn amplitudes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<C64>>> {
-        let amps = py.detach(|| self.inner.amplitudes()).map_err(to_py_err)?;
-        Ok(PyArray1::from_vec(py, amps))
+    /// Download the amplitudes in the state's native dtype (`complex128`,
+    /// `complex64`, `float64`, or `float32`), matching CPU `Statevector`.
+    fn amplitudes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.inner.precision() {
+            GpuPrecision::Double => {
+                let amps = py.detach(|| self.inner.amplitudes()).map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, amps).into_any().unbind())
+            }
+            GpuPrecision::Single => {
+                let amps = py
+                    .detach(|| self.inner.amplitudes_c32())
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, amps).into_any().unbind())
+            }
+            GpuPrecision::RealDouble => {
+                let amps = py
+                    .detach(|| self.inner.amplitudes_real())
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, amps).into_any().unbind())
+            }
+            GpuPrecision::RealSingle => {
+                let amps = py
+                    .detach(|| self.inner.amplitudes_f32())
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, amps).into_any().unbind())
+            }
+        }
     }
 
-    /// Download into a CPU `Statevector`.
+    /// Download into a CPU `Statevector`, preserving the active dtype.
     #[pyo3(signature = (seed=None))]
     fn to_statevector(&self, py: Python<'_>, seed: Option<u64>) -> PyResult<PyStatevector> {
-        let state = py
-            .detach(|| self.inner.to_statevector())
-            .map_err(to_py_err)?;
-        Ok(PyStatevector::wrap(
-            State::Complex(state),
-            rng_from_seed(seed),
-        ))
+        let state = match self.inner.precision() {
+            GpuPrecision::Double => State::Complex(
+                py.detach(|| self.inner.to_statevector())
+                    .map_err(to_py_err)?,
+            ),
+            GpuPrecision::Single => State::Complex32(
+                py.detach(|| self.inner.to_statevector32())
+                    .map_err(to_py_err)?,
+            ),
+            GpuPrecision::RealDouble => State::Real(
+                py.detach(|| self.inner.to_real_statevector())
+                    .map_err(to_py_err)?,
+            ),
+            GpuPrecision::RealSingle => State::Real32(
+                py.detach(|| self.inner.to_real_statevector32())
+                    .map_err(to_py_err)?,
+            ),
+        };
+        Ok(PyStatevector::wrap(state, rng_from_seed(seed)))
     }
 
     /// `⟨ψ|H|ψ⟩` on the GPU for a single observable (`float`) or a sequence of

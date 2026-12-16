@@ -32,6 +32,12 @@ impl GpuStatevector {
     /// See [`Statevector::evolve`](crate::Statevector::evolve); needs room
     /// for three more statevectors.
     pub fn evolve(&mut self, hamiltonian: &PauliSum, time: f64) -> Result<(), Error> {
+        if self.precision.is_real() {
+            return Err(Error::NotReal(
+                "exp(-iHt) is complex; evolve needs GpuPrecision::Double or GpuPrecision::Single"
+                    .into(),
+            ));
+        }
         let mut shift = 0.0;
         let mut rest = PauliSum::new();
         for (c, s) in hamiltonian.simplify(0.0).terms() {
@@ -82,7 +88,7 @@ impl<'a> Krylov<'a> {
         // Size ψ's buffers for the largest submission now: the sets below
         // point at them, so they must not move. Upload the Hamiltonian once at
         // offset 0; subsequent submissions only write `extra` after it.
-        let per = Kernel::Overlap.groups(psi.len() as u32) as usize;
+        let per = Kernel::Overlap.groups(psi.len() as u64) as usize;
         let word_bytes = psi.real_bytes() as usize;
         psi.ensure_buffer_capacities(
             (hamil.len() + EXTRA_PARAMS) * word_bytes,
@@ -182,7 +188,7 @@ impl<'a> Krylov<'a> {
         let set = self.sets[3][3];
         let push = overlap(&mut extra, 0, self.amps());
         self.submit(&extra, &[(set, Kernel::Overlap, push)])?;
-        let per = Kernel::Overlap.groups(self.amps() as u32) as usize;
+        let per = Kernel::Overlap.groups(self.amps() as u64) as usize;
         let sum: C64 = self.psi.read_output(per)?.iter().sum();
         Ok(sum.re.sqrt())
     }
@@ -207,8 +213,8 @@ impl<'a> Krylov<'a> {
             let mut covered = None;
             let (mut prev, mut v, mut w) = (0usize, 1usize, 2usize);
             self.copy_psi_to(v)?;
-            let per = Kernel::Overlap.groups(amps as u32) as usize;
-            let units = amps as u32;
+            let per = Kernel::Overlap.groups(amps as u64) as usize;
+            let units = amps as u64;
             let mut k = 0;
             'basis: while k < KRYLOV_MAX {
                 let end = (k + KRYLOV_CHECK).min(KRYLOV_MAX);
@@ -236,7 +242,7 @@ impl<'a> Krylov<'a> {
                     };
                     let with_norm = |offset: u32| Push {
                         a: 1,
-                        c: RECORDS as u32,
+                        c: RECORDS as u64,
                         units,
                         offset,
                         ..Push::default()
@@ -248,11 +254,11 @@ impl<'a> Krylov<'a> {
                         Kernel::Hamil,
                         Push {
                             a: 1,
-                            b: self.n_groups,
-                            c: RECORDS as u32,
+                            b: self.n_groups as u64,
+                            c: RECORDS as u64,
                             units,
                             offset: 0,
-                            chunk_bits: 0,
+                            ..Push::default()
                         },
                     ));
                     dispatches.push((
@@ -380,12 +386,12 @@ const RECORDS: usize = KRYLOV_CHECK;
 /// coefficients at `offset`.
 fn lanczos(mode: u32, record: usize, per: usize, offset: u32) -> Push {
     Push {
-        a: mode,
-        b: record as u32,
-        c: RECORDS as u32,
-        units: per as u32,
+        a: mode as u64,
+        b: record as u64,
+        c: RECORDS as u64,
+        units: per as u64,
         offset,
-        chunk_bits: 0,
+        ..Push::default()
     }
 }
 
@@ -395,7 +401,7 @@ fn scale(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
     extra.push_cplx(a);
     extra.push_cplx(a);
     Push {
-        units: amps as u32,
+        units: amps as u64,
         offset,
         ..Push::default()
     }
@@ -406,7 +412,7 @@ fn axpy(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
     let offset = extra.len() as u32;
     extra.push_cplx(a);
     Push {
-        units: amps as u32,
+        units: amps as u64,
         offset,
         ..Push::default()
     }
@@ -416,15 +422,15 @@ fn axpy(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
 /// `output`.
 fn overlap(extra: &mut ParamBuf, output: u32, amps: usize) -> Push {
     let offset = extra.len() as u32;
-    extra.push_u32(0);
-    extra.push_u32(0);
+    extra.push_u64(0);
+    extra.push_u64(0);
     extra.push_cplx(C64::new(1.0, 0.0));
     Push {
         a: 0,
         b: 1,
-        c: output,
-        units: amps as u32,
+        c: output as u64,
+        units: amps as u64,
         offset,
-        chunk_bits: 0,
+        ..Push::default()
     }
 }

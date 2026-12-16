@@ -10,13 +10,13 @@
 //! shared-memory tile pass, everything else one dispatch per gate, with
 //! every gate matrix in a single parameter buffer.
 //!
-//! Amplitudes are complex doubles, `16 · 2ⁿ` bytes in all. A state larger
-//! than one storage buffer (4 GiB or just under, so 27 or 28 qubits) is
-//! split over up to sixteen buffers, which kernels reach per amplitude
-//! through their device addresses; that needs Vulkan 1.2's buffer device
-//! addresses and allows up to 31 qubits, memory permitting. Expectation
-//! values and sampling run on the GPU, downloading only partial sums and
-//! the sampled blocks.
+//! Amplitudes can be complex `f64` (16 B), complex `f32` (8 B), real `f64`
+//! (8 B), or real `f32` (4 B) via [`GpuPrecision`]. A state larger than one
+//! storage buffer is split across as many buffers as needed using Vulkan 1.2's
+//! buffer device addresses and 64-bit addressing in the chunked kernels, so the
+//! qubit count is bounded only by GPU memory (up to the 63-bit mask limit, just
+//! like the CPU statevector). Expectation values and sampling run on the GPU,
+//! downloading only partial sums and the sampled blocks.
 
 pub(crate) mod context;
 mod evolve;
@@ -29,13 +29,13 @@ use crate::circuit::{Circuit, Operation};
 use crate::error::Error;
 use crate::fusion::local_matrix;
 use crate::observable::PauliSum;
-use crate::statevector::Statevector;
 use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary};
 use crate::statevector::shots::pack;
+use crate::statevector::{RealStatevector, RealStatevector32, Statevector, Statevector32};
 use crate::trajectory::{self, Trajectory};
 use ash::vk;
-use context::{Kernel, MAX_CHUNKS, Push};
-use num_complex::Complex64 as C64;
+use context::{Kernel, Push};
+use num_complex::{Complex32 as C32, Complex64 as C64};
 use rand::Rng;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-/// The amplitude type of a [`GpuStatevector`].
+/// The amplitude type of a [`GpuStatevector`], matching the four CPU dtypes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPrecision {
     /// Complex `f64` amplitudes, 16 bytes each. Needs a GPU with 64-bit
@@ -53,30 +53,51 @@ pub enum GpuPrecision {
     /// with errors of about `1e-6` instead of `1e-15`. Gate parameters are
     /// still computed in `f64`.
     Single,
+    /// Real `f64` amplitudes, 8 bytes each: half the memory for real circuits
+    /// (`H`, `X`, `Z`, `Ry`, `CX`, `CZ`, `SWAP`, `CCX`, …). Needs a GPU with
+    /// 64-bit floats ([`GpuContext::supports_f64`]).
+    RealDouble,
+    /// Real `f32` amplitudes, 4 bytes each: a quarter of the memory of
+    /// `Double`, on any GPU, for real circuits.
+    RealSingle,
 }
 
 impl GpuPrecision {
+    /// Whether amplitudes use 32-bit floats (`Single` or `RealSingle`).
+    pub fn is_single(self) -> bool {
+        matches!(self, GpuPrecision::Single | GpuPrecision::RealSingle)
+    }
+
+    /// Whether amplitudes are purely real (`RealDouble` or `RealSingle`).
+    pub fn is_real(self) -> bool {
+        matches!(self, GpuPrecision::RealDouble | GpuPrecision::RealSingle)
+    }
+
+    /// Whether this precision requires 64-bit float support on the GPU.
+    pub fn needs_f64(self) -> bool {
+        !self.is_single()
+    }
+
     /// Bytes per amplitude.
-    fn amplitude_bytes(self) -> u64 {
+    pub(super) fn amplitude_bytes(self) -> u64 {
         match self {
             GpuPrecision::Double => 16,
-            GpuPrecision::Single => 8,
+            GpuPrecision::Single | GpuPrecision::RealDouble => 8,
+            GpuPrecision::RealSingle => 4,
         }
     }
 
     /// Bytes per scalar real value (`f64` or `f32`) and per parameter slot.
     pub(super) fn real_bytes(self) -> u64 {
-        match self {
-            GpuPrecision::Double => 8,
-            GpuPrecision::Single => 4,
-        }
+        if self.is_single() { 4 } else { 8 }
     }
 
     /// Machine epsilon of the real type.
     fn epsilon(self) -> f64 {
-        match self {
-            GpuPrecision::Double => f64::EPSILON,
-            GpuPrecision::Single => f32::EPSILON as f64,
+        if self.is_single() {
+            f32::EPSILON as f64
+        } else {
+            f64::EPSILON
         }
     }
 }
@@ -157,6 +178,8 @@ impl GpuStatevector {
     }
 
     /// Upload a statevector's amplitudes, stored with `precision`.
+    /// Fails with [`Error::NotReal`] if `precision` is real and any amplitude
+    /// has a non-negligible imaginary part.
     pub fn from_amplitudes_with_precision(
         ctx: &Arc<GpuContext>,
         amplitudes: &[C64],
@@ -165,10 +188,43 @@ impl GpuStatevector {
         if !amplitudes.len().is_power_of_two() {
             return Err(Error::InvalidLength(amplitudes.len()));
         }
+        if precision.is_real() && amplitudes.iter().any(|a| a.im.abs() > 1e-12) {
+            return Err(Error::NotReal(
+                "amplitudes have non-zero imaginary parts; use complex precision".into(),
+            ));
+        }
         let n = amplitudes.len().trailing_zeros();
         let bits = n.min(ctx.max_chunk_bits(precision.amplitude_bytes()));
         let state = Self::allocate(ctx, n as usize, bits, precision)?;
         state.upload(amplitudes)?;
+        Ok(state)
+    }
+
+    /// Upload real amplitudes (length a power of two), in `RealDouble` if the
+    /// GPU supports 64-bit floats and `RealSingle` otherwise.
+    pub fn from_real_amplitudes(ctx: &Arc<GpuContext>, amplitudes: &[f64]) -> Result<Self, Error> {
+        let precision = if ctx.supports_f64() {
+            GpuPrecision::RealDouble
+        } else {
+            GpuPrecision::RealSingle
+        };
+        Self::from_real_amplitudes_with_precision(ctx, amplitudes, precision)
+    }
+
+    /// Upload real amplitudes (length a power of two) with `precision`
+    /// (works with both real and complex `GpuPrecision`).
+    pub fn from_real_amplitudes_with_precision(
+        ctx: &Arc<GpuContext>,
+        amplitudes: &[f64],
+        precision: GpuPrecision,
+    ) -> Result<Self, Error> {
+        if !amplitudes.len().is_power_of_two() {
+            return Err(Error::InvalidLength(amplitudes.len()));
+        }
+        let n = amplitudes.len().trailing_zeros();
+        let bits = n.min(ctx.max_chunk_bits(precision.amplitude_bytes()));
+        let state = Self::allocate(ctx, n as usize, bits, precision)?;
+        state.upload_real(amplitudes)?;
         Ok(state)
     }
 
@@ -190,28 +246,38 @@ impl GpuStatevector {
         chunk_bits: u32,
         precision: GpuPrecision,
     ) -> Result<Self, Error> {
-        if precision == GpuPrecision::Double && !ctx.supports_f64() {
+        if precision.needs_f64() && !ctx.supports_f64() {
+            let alt = if precision.is_real() {
+                "GpuPrecision::RealSingle"
+            } else {
+                "GpuPrecision::Single"
+            };
             return Err(Error::Gpu(format!(
-                "{} has no 64-bit floats; use GpuPrecision::Single",
+                "{} has no 64-bit floats; use {alt}",
                 ctx.device_name()
+            )));
+        }
+        if n_qubits > 63 {
+            return Err(Error::Gpu(format!(
+                "{n_qubits} qubits exceeds 63-bit statevector addressing"
             )));
         }
         let bytes = precision.amplitude_bytes();
         let chunk_bits = chunk_bits.min(n_qubits as u32);
-        let n_chunks = 1usize << (n_qubits as u32 - chunk_bits).min(31);
+        let chunk_shift = n_qubits - chunk_bits as usize;
         let too_big = |why: String| {
             Error::Gpu(format!(
                 "{n_qubits} qubits needs {} MiB of GPU memory; {why}",
                 ((bytes as u128) << n_qubits) >> 20
             ))
         };
-        if n_qubits > 31 || n_chunks > MAX_CHUNKS {
-            return Err(too_big(format!(
-                "{} holds at most {} amplitudes per buffer and {MAX_CHUNKS} buffers",
+        let n_chunks = 1usize.checked_shl(chunk_shift as u32).ok_or_else(|| {
+            too_big(format!(
+                "{} holds at most {} amplitudes per buffer",
                 ctx.device_name(),
                 1u64 << ctx.max_chunk_bits(bytes)
-            )));
-        }
+            ))
+        })?;
         if n_chunks > 1 && !ctx.chunks_supported() {
             return Err(too_big(format!(
                 "{} can't split a state across buffers (no buffer device addresses)",
@@ -229,7 +295,7 @@ impl GpuStatevector {
             .collect::<Result<Vec<_>, _>>()?;
         let mut addresses = Buffer::new(
             ctx,
-            8 * MAX_CHUNKS as u64,
+            8 * n_chunks.max(1) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             Memory::Upload,
         )?;
@@ -344,22 +410,19 @@ impl GpuStatevector {
         let src = self.output.mapped(n * bytes)?;
         let mut out = Vec::with_capacity(n);
         let dst = &mut out.spare_capacity_mut()[..n];
-        match self.precision {
-            GpuPrecision::Double => {
-                // SAFETY: f64 has no padding, MaybeUninit<f64> has identical
-                // layout, and src/dst do not overlap.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        dst.as_mut_ptr().cast::<u8>(),
-                        src.len(),
-                    );
-                }
+        if !self.precision.is_single() {
+            // SAFETY: f64 has no padding, MaybeUninit<f64> has identical
+            // layout, and src/dst do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    src.len(),
+                );
             }
-            GpuPrecision::Single => {
-                for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                    d.write(f32::from_ne_bytes(*s) as f64);
-                }
+        } else {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                d.write(f32::from_ne_bytes(*s) as f64);
             }
         }
         // SAFETY: every one of the first n elements was written above.
@@ -367,18 +430,23 @@ impl GpuStatevector {
         Ok(out)
     }
 
-    /// The first `n` complex values of the output buffer.
+    /// The first `n` values of the output buffer (real values widened to `C64`
+    /// when `precision.is_real()`).
     fn read_output(&self, n: usize) -> Result<Vec<C64>, Error> {
         self.read_values(&self.output, n)
     }
 
     /// Set the state to basis state `index`.
     fn set_basis(&self, index: usize) -> Result<(), Error> {
-        let one_f64 = [C64::new(1.0, 0.0)];
-        let one_f32 = [1.0f32.to_ne_bytes(), 0.0f32.to_ne_bytes()].concat();
+        let one_c64 = [C64::new(1.0, 0.0)];
+        let one_c32 = [1.0f32.to_ne_bytes(), 0.0f32.to_ne_bytes()].concat();
+        let one_f64 = 1.0f64.to_ne_bytes();
+        let one_f32 = 1.0f32.to_ne_bytes();
         let one: &[u8] = match self.precision {
-            GpuPrecision::Double => bytes_of(&one_f64),
-            GpuPrecision::Single => &one_f32,
+            GpuPrecision::Double => bytes_of(&one_c64),
+            GpuPrecision::Single => &one_c32,
+            GpuPrecision::RealDouble => &one_f64,
+            GpuPrecision::RealSingle => &one_f32,
         };
         let (chunk, offset) = (index >> self.chunk_bits, index & (self.chunk_len() - 1));
         self.ctx.submit(|cmd| {
@@ -403,7 +471,11 @@ impl GpuStatevector {
         })
     }
 
-    fn upload(&self, amplitudes: &[C64]) -> Result<(), Error> {
+    fn upload_with<T: Sync>(
+        &self,
+        amplitudes: &[T],
+        encode: impl Fn(&[T], &mut [u8]),
+    ) -> Result<(), Error> {
         let amp_bytes = self.amplitude_bytes() as usize;
         let total_bytes = amplitudes.len() as u64 * amp_bytes as u64;
         let mut staging = self.ctx.upload_staging(total_bytes)?;
@@ -415,10 +487,9 @@ impl GpuStatevector {
         let mut offset = 0;
         while offset < amplitudes.len() {
             let count = (amplitudes.len() - offset).min(max_amps);
-            encode_into(
+            encode(
                 &amplitudes[offset..offset + count],
                 staging.as_mut_slice(count * amp_bytes),
-                self.precision,
             );
             self.ctx.submit(|cmd| {
                 let mut copied = 0;
@@ -448,9 +519,23 @@ impl GpuStatevector {
         Ok(())
     }
 
+    fn upload(&self, amplitudes: &[C64]) -> Result<(), Error> {
+        let precision = self.precision;
+        self.upload_with(amplitudes, |src, dst| encode_into(src, dst, precision))
+    }
+
+    fn upload_real(&self, amplitudes: &[f64]) -> Result<(), Error> {
+        let precision = self.precision;
+        self.upload_with(amplitudes, |src, dst| encode_real_into(src, dst, precision))
+    }
+
     /// Copy `(index, count)` ranges of amplitudes back to the CPU, each
-    /// within one chunk, concatenated.
-    fn download_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<C64>, Error> {
+    /// within one chunk, concatenated, using `decode`.
+    fn download_ranges_with<T>(
+        &self,
+        ranges: &[(usize, usize)],
+        decode: impl Fn(&[u8], &mut [MaybeUninit<T>]),
+    ) -> Result<Vec<T>, Error> {
         let total: usize = ranges.iter().map(|&(_, n)| n).sum();
         if total == 0 {
             return Ok(Vec::new());
@@ -512,10 +597,9 @@ impl GpuStatevector {
                 }
             })?;
             let src = staging.mapped(batch_amps * amp_bytes)?;
-            decode_values(
+            decode(
                 src,
                 &mut out.spare_capacity_mut()[written..written + batch_amps],
-                self.precision,
             );
             written += batch_amps;
         }
@@ -524,40 +608,119 @@ impl GpuStatevector {
         Ok(out)
     }
 
-    /// Download the amplitudes.
-    pub fn amplitudes(&self) -> Result<Vec<C64>, Error> {
-        let ranges: Vec<_> = (0..self.chunks.len())
-            .map(|c| (c << self.chunk_bits, self.chunk_len()))
-            .collect();
-        self.download_ranges(&ranges)
+    fn download_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<C64>, Error> {
+        let precision = self.precision;
+        self.download_ranges_with(ranges, |src, dst| decode_values(src, dst, precision))
     }
 
-    /// Download into a CPU [`Statevector`].
+    fn all_chunk_ranges(&self) -> Vec<(usize, usize)> {
+        (0..self.chunks.len())
+            .map(|c| (c << self.chunk_bits, self.chunk_len()))
+            .collect()
+    }
+
+    /// Download the amplitudes as `Complex64` (real states have zero imaginary parts).
+    pub fn amplitudes(&self) -> Result<Vec<C64>, Error> {
+        self.download_ranges(&self.all_chunk_ranges())
+    }
+
+    /// Download the amplitudes as `Complex32` (for `Single` states).
+    pub fn amplitudes_c32(&self) -> Result<Vec<C32>, Error> {
+        let precision = self.precision;
+        self.download_ranges_with(&self.all_chunk_ranges(), |src, dst| {
+            decode_c32(src, dst, precision)
+        })
+    }
+
+    /// Download real amplitudes as `f64` (fails with [`Error::NotReal`] on complex states).
+    pub fn amplitudes_real(&self) -> Result<Vec<f64>, Error> {
+        if !self.precision.is_real() {
+            return Err(Error::NotReal(
+                "amplitudes_real requires a real GpuStatevector".into(),
+            ));
+        }
+        let precision = self.precision;
+        self.download_ranges_with(&self.all_chunk_ranges(), |src, dst| {
+            decode_real_f64(src, dst, precision)
+        })
+    }
+
+    /// Download real amplitudes as `f32` (fails with [`Error::NotReal`] on complex states).
+    pub fn amplitudes_f32(&self) -> Result<Vec<f32>, Error> {
+        if !self.precision.is_real() {
+            return Err(Error::NotReal(
+                "amplitudes_f32 requires a real GpuStatevector".into(),
+            ));
+        }
+        let precision = self.precision;
+        self.download_ranges_with(&self.all_chunk_ranges(), |src, dst| {
+            decode_real_f32(src, dst, precision)
+        })
+    }
+
+    /// Download into a CPU [`Statevector`] (`Complex64`).
     pub fn to_statevector(&self) -> Result<Statevector, Error> {
         Statevector::from_amplitudes(self.amplitudes()?)
+    }
+
+    /// Download into a CPU [`Statevector32`] (`Complex32`).
+    pub fn to_statevector32(&self) -> Result<Statevector32, Error> {
+        Statevector32::from_amplitudes(self.amplitudes_c32()?)
+    }
+
+    /// Download into a CPU [`RealStatevector`] (`f64`).
+    pub fn to_real_statevector(&self) -> Result<RealStatevector, Error> {
+        RealStatevector::from_amplitudes(self.amplitudes_real()?)
+    }
+
+    /// Download into a CPU [`RealStatevector32`] (`f32`).
+    pub fn to_real_statevector32(&self) -> Result<RealStatevector32, Error> {
+        RealStatevector32::from_amplitudes(self.amplitudes_f32()?)
     }
 
     /// `⟨ψ|H|ψ⟩` for a Hermitian `observable`, computed on the GPU, assuming
     /// `ψ` is normalised. Terms sharing an X-mask take one pass between them;
     /// only per-workgroup partial sums are downloaded.
     pub fn expectation(&mut self, observable: &PauliSum) -> Result<f64, Error> {
-        let grouped = GroupedPauliSum::<C64>::new(observable, self.n_qubits, Imaginary::Reject)?;
-        // Each group as (x mask, [(z mask, coefficient)]); Z-type terms have
-        // x = 0.
-        let mut groups: Vec<(u32, Vec<(u32, C64)>)> = Vec::new();
-        if !grouped.diagonal.is_empty() {
-            let terms = grouped
-                .diagonal
-                .iter()
-                .map(|&(z, c)| (z as u32, C64::new(c, 0.0)))
-                .collect();
-            groups.push((0, terms));
-        }
-        for g in &grouped.groups {
-            groups.push((
-                g.x as u32,
-                g.terms.iter().map(|&(z, c)| (z as u32, c)).collect(),
-            ));
+        // Each group as (x mask, [(z mask, coefficient)]); Z-type terms have x = 0.
+        let mut groups: Vec<(u64, Vec<(u64, C64)>)> = Vec::new();
+        if self.precision.is_real() {
+            // Odd-Y Hermitian Pauli strings have zero expectation on real states.
+            let grouped = GroupedPauliSum::<f64>::new(observable, self.n_qubits, Imaginary::Skip)?;
+            if !grouped.diagonal.is_empty() {
+                let terms = grouped
+                    .diagonal
+                    .iter()
+                    .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
+                    .collect();
+                groups.push((0, terms));
+            }
+            for g in &grouped.groups {
+                groups.push((
+                    g.x as u64,
+                    g.terms
+                        .iter()
+                        .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
+                        .collect(),
+                ));
+            }
+        } else {
+            let grouped =
+                GroupedPauliSum::<C64>::new(observable, self.n_qubits, Imaginary::Reject)?;
+            if !grouped.diagonal.is_empty() {
+                let terms = grouped
+                    .diagonal
+                    .iter()
+                    .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
+                    .collect();
+                groups.push((0, terms));
+            }
+            for g in &grouped.groups {
+                groups.push((
+                    g.x as u64,
+                    g.terms.iter().map(|&(z, c)| (z as u64, c)).collect(),
+                ));
+            }
         }
         let sum = self.reduce(&groups)?;
         Ok(sum)
@@ -571,8 +734,8 @@ impl GpuStatevector {
     /// `Re Σ_groups Σ_j conj(ψ_j) c(j ⊕ x) ψ_{j⊕x}` on the GPU for a Hermitian
     /// observable. Diagonal (`x == 0`) groups use a real-only path; off-diagonal
     /// (`x != 0`) groups halve the loop over `amps / 2` pairs.
-    fn reduce(&mut self, groups: &[(u32, Vec<(u32, C64)>)]) -> Result<f64, Error> {
-        let amps = self.len() as u32;
+    fn reduce(&mut self, groups: &[(u64, Vec<(u64, C64)>)]) -> Result<f64, Error> {
+        let amps = self.len() as u64;
         let mut params = ParamBuf::new(self.precision);
         let mut dispatches = Vec::with_capacity(groups.len());
         let mut total_partials = 0usize;
@@ -583,14 +746,14 @@ impl GpuStatevector {
             let offset = params.len() as u32;
             let units = if *x == 0 {
                 for &(z, c) in terms {
-                    params.push_u32(z);
+                    params.push_u64(z);
                     params.push_real(c.re);
                 }
                 amps
             } else {
                 for &(z, c) in terms {
-                    params.push_u32(z);
-                    params.push_cplx(c);
+                    params.push_u64(z);
+                    params.push_amp(c);
                 }
                 amps / 2
             };
@@ -599,11 +762,11 @@ impl GpuStatevector {
                 Kernel::Expect,
                 Push {
                     a: *x,
-                    b: terms.len() as u32,
-                    c: total_partials as u32,
+                    b: terms.len() as u64,
+                    c: total_partials as u64,
                     units,
                     offset,
-                    chunk_bits: 0,
+                    ..Push::default()
                 },
             ));
             total_partials += n_groups;
@@ -613,7 +776,7 @@ impl GpuStatevector {
         }
         let real_bytes = self.real_bytes() as usize;
         self.ensure_buffers(&params, total_partials * real_bytes)?;
-        let per_batch = (BATCH_UNITS / (amps as u64).max(1)).max(1) as usize;
+        let per_batch = (BATCH_UNITS / amps.max(1)).max(1) as usize;
         for batch in dispatches.chunks(per_batch) {
             self.submit_dispatches(batch)?;
         }
@@ -650,7 +813,7 @@ impl GpuStatevector {
         let (keep, drop) = (C64::new(1.0 / weight.sqrt(), 0.0), C64::new(0.0, 0.0));
         let (plus, minus) = if outcome { (drop, keep) } else { (keep, drop) };
         self.run_ops(&[GpuOp::Phase {
-            z: 1 << qubit,
+            z: 1u64 << qubit,
             plus,
             minus,
         }])
@@ -664,18 +827,18 @@ impl GpuStatevector {
                 n_qubits: self.n_qubits,
             });
         }
-        let units = self.len() as u32;
+        let units = self.len() as u64;
         let groups = Kernel::Expect.groups(units) as usize;
         self.ensure_buffer_capacities(0, 2 * groups * self.real_bytes() as usize)?;
         self.submit_dispatches(&[(
             Kernel::Expect,
             Push {
-                a: 1 << qubit,
+                a: 1u64 << qubit,
                 b: 0,
                 c: 0,
                 units,
                 offset: 0,
-                chunk_bits: 0,
+                ..Push::default()
             },
         )])?;
         let partials = self.read_reals(2 * groups)?;
@@ -715,14 +878,17 @@ impl GpuStatevector {
     /// GPU, without changing the state. The GPU totals the probability of
     /// each block of amplitudes; only the blocks that are sampled come back.
     pub fn sample(&mut self, shots: usize, rng: &mut impl Rng) -> Result<Vec<usize>, Error> {
-        let block_bits = SAMPLE_BLOCK_BITS.min(self.n_qubits as u32);
+        // Keep block count <= 2^20 even at >30 qubits so the totals buffer stays compact.
+        let block_bits = SAMPLE_BLOCK_BITS
+            .max(self.n_qubits.saturating_sub(20) as u32)
+            .min(self.n_qubits as u32);
         let blocks = self.len() >> block_bits;
         self.ensure_buffer_capacities(0, blocks * self.real_bytes() as usize)?;
         self.submit_dispatches(&[(
             Kernel::Probs,
             Push {
-                c: block_bits,
-                units: blocks as u32,
+                c: block_bits as u64,
+                units: blocks as u64,
                 ..Push::default()
             },
         )])?;
@@ -843,6 +1009,11 @@ impl GpuStatevector {
             )));
         }
         if circuit.has_repeats() {
+            if self.precision.is_real() {
+                // Validate realness up front so a later non-real op cannot
+                // leave the state partially mutated.
+                check_real_circuit(circuit)?;
+            }
             let mut flat = Circuit::new(self.n_qubits);
             for op in circuit.ops() {
                 match op {
@@ -904,11 +1075,17 @@ impl GpuStatevector {
         if circuit.global_phase() != 0.0 {
             fold_global_phase(&mut ops, circuit.global_phase());
         }
+        if self.precision.is_real() {
+            check_real_ops(&ops)?;
+        }
         self.run_ops(&ops)
     }
 
     /// Plan and run `ops`.
     fn run_ops(&mut self, ops: &[GpuOp]) -> Result<(), Error> {
+        if self.precision.is_real() {
+            check_real_ops(ops)?;
+        }
         let plan = Plan::new(
             ops,
             self.n_qubits,
@@ -954,7 +1131,8 @@ impl GpuStatevector {
     ) -> Result<(), Error> {
         let ctx = &self.ctx;
         let chunked = self.chunked();
-        let single = self.precision == GpuPrecision::Single;
+        let single = self.precision.is_single();
+        let real = self.precision.is_real();
         ctx.submit(|cmd| {
             let d = &ctx.device;
             // SAFETY: recording dispatches against live descriptor sets.
@@ -977,12 +1155,13 @@ impl GpuStatevector {
                         d.cmd_bind_pipeline(
                             cmd,
                             vk::PipelineBindPoint::COMPUTE,
-                            ctx.pipeline(kernel, chunked, single),
+                            ctx.pipeline(kernel, chunked, single, real),
                         );
                         bound = Some(kernel);
                     }
                     let push = Push {
                         chunk_bits: self.chunk_bits,
+                        n_qubits: self.n_qubits as u32,
                         ..push
                     };
                     ctx.push_constants(cmd, &push);
@@ -1159,9 +1338,10 @@ fn fold_global_phase(ops: &mut Vec<GpuOp>, angle: f64) {
 /// on an RX 9060 XT). Single precision is nearer the memory limit, where
 /// fewer gates win, so it fuses fully.
 pub(super) fn fuse(circuit: &Circuit, precision: GpuPrecision) -> Circuit {
-    match precision {
-        GpuPrecision::Double => circuit.fused_where(|op| matches!(op, Operation::Gate { .. })),
-        GpuPrecision::Single => circuit.fused(),
+    if precision.is_single() {
+        circuit.fused()
+    } else {
+        circuit.fused_where(|op| matches!(op, Operation::Gate { .. }))
     }
 }
 
@@ -1174,26 +1354,67 @@ fn default_precision(ctx: &GpuContext) -> GpuPrecision {
     }
 }
 
+const REAL_EPS: f64 = 1e-12;
+
+fn check_real_ops(ops: &[GpuOp]) -> Result<(), Error> {
+    for op in ops {
+        let ok = match op {
+            GpuOp::Pair { m, .. } => m.iter().all(|z| z.im.abs() <= REAL_EPS),
+            GpuOp::Quad { m, .. } => m.iter().all(|z| z.im.abs() <= REAL_EPS),
+            GpuOp::Pauli { factor, .. } => factor.im.abs() <= REAL_EPS,
+            GpuOp::Phase { plus, minus, .. } => {
+                plus.im.abs() <= REAL_EPS && minus.im.abs() <= REAL_EPS
+            }
+        };
+        if !ok {
+            return Err(Error::NotReal(
+                "operation has complex entries; use a complex GpuStatevector".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_real_circuit(circuit: &Circuit) -> Result<(), Error> {
+    if circuit.global_phase() != 0.0 && C64::cis(circuit.global_phase()).im.abs() > REAL_EPS {
+        return Err(Error::NotReal(
+            "global phase is not real; use a complex GpuStatevector".into(),
+        ));
+    }
+    for op in circuit.ops() {
+        match op {
+            Operation::Repeat { body, count } => {
+                if *count > 0 {
+                    check_real_circuit(body)?;
+                }
+            }
+            Operation::ControlledSwap { .. } | Operation::Swap(..) => {}
+            _ => check_real_ops(&[GpuOp::new(op)])?,
+        }
+    }
+    Ok(())
+}
+
 /// One operation in the form the GPU kernels take.
 #[derive(Clone, Debug)]
 enum GpuOp {
     /// A 2×2 matrix on `target` where all of `control` is set.
     Pair {
         target: u32,
-        control: u32,
+        control: u64,
         m: [C64; 4],
     },
     /// A 4×4 matrix; index bit 0 is `q0`, bit 1 is `q1`.
     Quad { q0: u32, q1: u32, m: [C64; 16] },
     /// A Pauli rotation with a non-empty X-mask.
     Pauli {
-        x: u32,
-        z: u32,
+        x: u64,
+        z: u64,
         cos: f64,
         factor: C64,
     },
     /// Multiply by `plus` or `minus` by the parity of the index ∧ `z`.
-    Phase { z: u32, plus: C64, minus: C64 },
+    Phase { z: u64, plus: C64, minus: C64 },
 }
 
 impl GpuOp {
@@ -1227,7 +1448,7 @@ impl GpuOp {
                 if r11 != one {
                     out.push(GpuOp::Pair {
                         target: *q1,
-                        control: 1 << q0,
+                        control: 1u64 << q0,
                         m: [one, zero, zero, r11],
                     });
                 }
@@ -1284,7 +1505,7 @@ impl GpuOp {
                 gate,
                 control,
                 target,
-            } => GpuOp::pair(&gate.matrix(), *target as u32, 1 << control),
+            } => GpuOp::pair(&gate.matrix(), *target as u32, 1u64 << control),
             Operation::MultiControlled {
                 gate,
                 controls,
@@ -1292,7 +1513,7 @@ impl GpuOp {
             } => GpuOp::pair(
                 &gate.matrix(),
                 *target as u32,
-                controls.iter().fold(0, |acc, c| acc | 1 << c),
+                controls.iter().fold(0u64, |acc, c| acc | (1u64 << c)),
             ),
             Operation::ControlledSwap { .. } => unreachable!("split by `plan`"),
             Operation::PauliRotation { pauli, theta } => {
@@ -1300,14 +1521,14 @@ impl GpuOp {
                 let (sin, cos) = (theta / 2.0).sin_cos();
                 if masks.x == 0 {
                     GpuOp::Phase {
-                        z: masks.z as u32,
+                        z: masks.z as u64,
                         plus: C64::cis(-theta / 2.0),
                         minus: C64::cis(theta / 2.0),
                     }
                 } else {
                     GpuOp::Pauli {
-                        x: masks.x as u32,
-                        z: masks.z as u32,
+                        x: masks.x as u64,
+                        z: masks.z as u64,
                         cos,
                         factor: C64::new(0.0, -sin) * masks.y_phase(),
                     }
@@ -1332,7 +1553,7 @@ impl GpuOp {
         }
     }
 
-    fn pair(m: &[[C64; 2]; 2], target: u32, control: u32) -> GpuOp {
+    fn pair(m: &[[C64; 2]; 2], target: u32, control: u64) -> GpuOp {
         GpuOp::Pair {
             target,
             control,
@@ -1343,35 +1564,35 @@ impl GpuOp {
     /// Qubits on which the operation does not commute with `Z`; a tile must
     /// include every one of these, while controls and diagonal qubits may live
     /// outside the tile.
-    fn active_bits(&self) -> u32 {
+    fn active_bits(&self) -> u64 {
         match self {
             GpuOp::Pair { target, m, .. } => {
                 if Self::is_diagonal_pair(m) {
                     0
                 } else {
-                    1 << target
+                    1u64 << target
                 }
             }
-            GpuOp::Quad { q0, q1, .. } => (1 << q0) | (1 << q1),
+            GpuOp::Quad { q0, q1, .. } => (1u64 << q0) | (1u64 << q1),
             GpuOp::Pauli { x, .. } => *x,
             GpuOp::Phase { .. } => 0,
         }
     }
 
     /// Every bit position the operation reads or depends on.
-    fn bits(&self) -> u32 {
+    fn bits(&self) -> u64 {
         match *self {
             GpuOp::Pair {
                 target, control, ..
-            } => control | 1 << target,
-            GpuOp::Quad { q0, q1, .. } => 1 << q0 | 1 << q1,
+            } => control | (1u64 << target),
+            GpuOp::Quad { q0, q1, .. } => (1u64 << q0) | (1u64 << q1),
             GpuOp::Pauli { x, z, .. } => x | z,
             GpuOp::Phase { z, .. } => z,
         }
     }
 
     /// Append to `params` as a standalone kernel; returns the dispatch.
-    fn standalone(&self, params: &mut ParamBuf, amps: u32) -> (Kernel, Push) {
+    fn standalone(&self, params: &mut ParamBuf, amps: u64) -> (Kernel, Push) {
         let offset = params.len() as u32;
         let push = |kernel, a, b, c, units| {
             (
@@ -1382,33 +1603,39 @@ impl GpuOp {
                     c,
                     units,
                     offset,
-                    chunk_bits: 0,
+                    ..Push::default()
                 },
             )
         };
         match self {
             GpuOp::Pair { target, control, m } => {
-                params.push_cplx_slice(m);
-                let set_bits = *control | (1 << *target);
+                params.push_amp_slice(m);
+                let set_bits = *control | (1u64 << *target);
                 push(
                     Kernel::Pair,
-                    *target,
+                    *target as u64,
                     *control,
                     0,
                     amps >> set_bits.count_ones(),
                 )
             }
             GpuOp::Quad { q0, q1, m } => {
-                params.push_cplx_slice(m);
-                push(Kernel::Quad, *q0, *q1, (*q0).min(*q1), amps / 4)
+                params.push_amp_slice(m);
+                push(
+                    Kernel::Quad,
+                    *q0 as u64,
+                    *q1 as u64,
+                    (*q0).min(*q1) as u64,
+                    amps / 4,
+                )
             }
             GpuOp::Pauli { x, z, cos, factor } => {
                 params.push_real(*cos);
-                params.push_cplx(*factor);
-                push(Kernel::Pauli, *x, *z, highest_bit(*x), amps / 2)
+                params.push_amp(*factor);
+                push(Kernel::Pauli, *x, *z, highest_bit_u64(*x) as u64, amps / 2)
             }
             GpuOp::Phase { z, plus, minus } => {
-                params.push_cplx_slice(&[*plus, *minus]);
+                params.push_amp_slice(&[*plus, *minus]);
                 push(Kernel::Phase, *z, 0, 0, amps)
             }
         }
@@ -1416,12 +1643,12 @@ impl GpuOp {
 
     /// Append a non-diagonal operation to a tile kernel's gate list (see
     /// `shaders/tile.comp`), mapping tile qubits in `inside` to their tile
-    /// ranks and carrying outside control/Z masks explicitly.
-    fn non_diagonal_tile_entry(&self, inside: u32, params: &mut ParamBuf) {
+    /// ranks and carrying 64-bit outside control/Z masks explicitly.
+    fn non_diagonal_tile_entry(&self, inside: u64, params: &mut ParamBuf) {
         let zero = C64::new(0.0, 0.0);
         let one = C64::new(1.0, 0.0);
-        let rank = |q: u32| (inside & ((1u32 << q) - 1)).count_ones();
-        let remap_mask = |m: u32| -> u32 {
+        let rank = |q: u32| (inside & ((1u64 << q) - 1)).count_ones();
+        let remap_mask = |m: u64| -> u32 {
             let mut rem = m & inside;
             let mut out = 0u32;
             while rem != 0 {
@@ -1442,14 +1669,14 @@ impl GpuOp {
                     params.push_u32(5);
                     params.push_u32(target_in);
                     params.push_u32(ctrl_in);
-                    params.push_u32(ctrl_out);
+                    params.push_u64(ctrl_out);
                     params.push_u32(plain as u32);
-                    params.push_cplx_slice(&[m01, m10]);
-                } else if m.iter().all(|z| z.im == 0.0) {
+                    params.push_amp_slice(&[m01, m10]);
+                } else if params.is_real() || m.iter().all(|z| z.im == 0.0) {
                     params.push_u32(6);
                     params.push_u32(target_in);
                     params.push_u32(ctrl_in);
-                    params.push_u32(ctrl_out);
+                    params.push_u64(ctrl_out);
                     for z in m {
                         params.push_real(z.re);
                     }
@@ -1457,8 +1684,8 @@ impl GpuOp {
                     params.push_u32(0);
                     params.push_u32(target_in);
                     params.push_u32(ctrl_in);
-                    params.push_u32(ctrl_out);
-                    params.push_cplx_slice(&m);
+                    params.push_u64(ctrl_out);
+                    params.push_amp_slice(&m);
                 }
             }
             GpuOp::Quad { q0, q1, m } => {
@@ -1473,7 +1700,7 @@ impl GpuOp {
                     params.push_u32(q0_in);
                     params.push_u32(q1_in);
                     params.push_u32(q0_in.min(q1_in));
-                    params.push_cplx_slice(m);
+                    params.push_amp_slice(m);
                 }
             }
             GpuOp::Pauli { x, z, cos, factor } => {
@@ -1483,10 +1710,10 @@ impl GpuOp {
                 params.push_u32(2);
                 params.push_u32(x_in);
                 params.push_u32(z_in);
-                params.push_u32(z_out);
+                params.push_u64(z_out);
                 params.push_u32(highest_bit(x_in));
                 params.push_real(*cos);
-                params.push_cplx(*factor);
+                params.push_amp(*factor);
             }
             GpuOp::Phase { .. } => unreachable!("diagonal ops flushed separately"),
         }
@@ -1497,13 +1724,13 @@ impl GpuOp {
 /// terms with identical `(ctrl_in, ctrl_out)`, group by `ctrl_in` into opcode 4
 /// entries, and emit multi-qubit or zero-amplitude `Phase` ops as opcode 3.
 /// Returns the number of tile entries appended to `params`.
-fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u32 {
+fn flush_diagonal_run(diags: &[&GpuOp], inside: u64, params: &mut ParamBuf) -> u32 {
     if diags.is_empty() {
         return 0;
     }
     let one = C64::new(1.0, 0.0);
-    let rank = |q: u32| (inside & ((1u32 << q) - 1)).count_ones();
-    let remap_mask = |m: u32| -> u32 {
+    let rank = |q: u32| (inside & ((1u64 << q) - 1)).count_ones();
+    let remap_mask = |m: u64| -> u32 {
         let mut rem = m & inside;
         let mut out = 0u32;
         while rem != 0 {
@@ -1515,8 +1742,8 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
     };
 
     // Map (ctrl_in, ctrl_out) -> accumulated phase factor.
-    let mut phase_terms: BTreeMap<(u32, u32), C64> = BTreeMap::new();
-    let mut push_term = |mask: u32, factor: C64| {
+    let mut phase_terms: BTreeMap<(u32, u64), C64> = BTreeMap::new();
+    let mut push_term = |mask: u64, factor: C64| {
         if factor == one {
             return;
         }
@@ -1528,7 +1755,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
     };
 
     let mut entries = 0u32;
-    let mut extra_phases: Vec<(u32, u32, C64, C64)> = Vec::new();
+    let mut extra_phases: Vec<(u32, u64, C64, C64)> = Vec::new();
     for op in diags {
         match **op {
             GpuOp::Pair { target, control, m } => {
@@ -1538,7 +1765,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
                 }
                 let ratio = d1 / d0;
                 if ratio != one {
-                    push_term(control | (1 << target), ratio);
+                    push_term(control | (1u64 << target), ratio);
                 }
             }
             GpuOp::Phase { z, plus, minus } => {
@@ -1557,7 +1784,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
     }
 
     // Group phase terms by `ctrl_in` into opcode 4 batches.
-    let mut by_in: BTreeMap<u32, Vec<(u32, C64)>> = BTreeMap::new();
+    let mut by_in: BTreeMap<u32, Vec<(u64, C64)>> = BTreeMap::new();
     for ((ctrl_in, ctrl_out), factor) in phase_terms {
         if (factor - one).norm_sqr() > 0.0 {
             by_in.entry(ctrl_in).or_default().push((ctrl_out, factor));
@@ -1568,16 +1795,16 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u32, params: &mut ParamBuf) -> u
         params.push_u32(ctrl_in);
         params.push_u32(terms.len() as u32);
         for (ctrl_out, factor) in terms {
-            params.push_u32(ctrl_out);
-            params.push_cplx(factor);
+            params.push_u64(ctrl_out);
+            params.push_amp(factor);
         }
         entries += 1;
     }
     for (z_in, z_out, plus, minus) in extra_phases {
         params.push_u32(3);
         params.push_u32(z_in);
-        params.push_u32(z_out);
-        params.push_cplx_slice(&[plus, minus]);
+        params.push_u64(z_out);
+        params.push_amp_slice(&[plus, minus]);
         entries += 1;
     }
     entries
@@ -1593,13 +1820,18 @@ fn highest_bit(x: u32) -> u32 {
     u32::BITS - 1 - x.leading_zeros()
 }
 
+fn highest_bit_u64(x: u64) -> u32 {
+    u64::BITS - 1 - x.leading_zeros()
+}
+
 /// Minimum low qubits reserved in every tile so loads/stores coalesce into
-/// full 128-byte cache lines: 3 qubits (8 × 16 B) in double precision and
-/// 4 qubits (16 × 8 B) in single precision.
+/// full 128-byte cache lines: 3 qubits (8 × 16 B), 4 qubits (16 × 8 B),
+/// or 5 qubits (32 × 4 B).
 fn min_low_qubits(precision: GpuPrecision) -> u32 {
     match precision {
         GpuPrecision::Double => 3,
-        GpuPrecision::Single => 4,
+        GpuPrecision::Single | GpuPrecision::RealDouble => 4,
+        GpuPrecision::RealSingle => 5,
     }
 }
 
@@ -1607,40 +1839,60 @@ fn min_low_qubits(precision: GpuPrecision) -> u32 {
 /// `O(M^2)` scheduling when some qubits are never touched.
 const LOOKAHEAD_CAP: usize = 1024;
 
-/// Shader parameter buffer in the state's native word size: `f64` words in
-/// double precision, native 32-bit `u32`/`f32::to_bits()` words in single
-/// precision. Slot indices match identically between precisions.
-pub(super) enum ParamBuf {
+enum ParamWords {
     Double(Vec<f64>),
     Single(Vec<u32>),
 }
 
+/// Shader parameter buffer in the state's native word size: `f64` words in
+/// double precision, native 32-bit `u32`/`f32::to_bits()` words in single
+/// precision. Tracks whether amplitude entries are real (1 word) or complex
+/// (2 words).
+pub(super) struct ParamBuf {
+    words: ParamWords,
+    real: bool,
+}
+
 impl ParamBuf {
     pub(super) fn new(precision: GpuPrecision) -> Self {
-        match precision {
-            GpuPrecision::Double => ParamBuf::Double(Vec::new()),
-            GpuPrecision::Single => ParamBuf::Single(Vec::new()),
+        let words = if precision.is_single() {
+            ParamWords::Single(Vec::new())
+        } else {
+            ParamWords::Double(Vec::new())
+        };
+        ParamBuf {
+            words,
+            real: precision.is_real(),
         }
     }
 
+    pub(super) fn is_real(&self) -> bool {
+        self.real
+    }
+
     pub(super) fn len(&self) -> usize {
-        match self {
-            ParamBuf::Double(v) => v.len(),
-            ParamBuf::Single(v) => v.len(),
+        match &self.words {
+            ParamWords::Double(v) => v.len(),
+            ParamWords::Single(v) => v.len(),
         }
     }
 
     pub(super) fn push_u32(&mut self, value: u32) {
-        match self {
-            ParamBuf::Double(v) => v.push(value as f64),
-            ParamBuf::Single(v) => v.push(value),
+        match &mut self.words {
+            ParamWords::Double(v) => v.push(value as f64),
+            ParamWords::Single(v) => v.push(value),
         }
     }
 
+    pub(super) fn push_u64(&mut self, value: u64) {
+        self.push_u32(value as u32);
+        self.push_u32((value >> 32) as u32);
+    }
+
     pub(super) fn push_real(&mut self, value: f64) {
-        match self {
-            ParamBuf::Double(v) => v.push(value),
-            ParamBuf::Single(v) => v.push((value as f32).to_bits()),
+        match &mut self.words {
+            ParamWords::Double(v) => v.push(value),
+            ParamWords::Single(v) => v.push((value as f32).to_bits()),
         }
     }
 
@@ -1649,31 +1901,40 @@ impl ParamBuf {
         self.push_real(value.im);
     }
 
-    pub(super) fn push_cplx_slice(&mut self, values: &[C64]) {
+    pub(super) fn push_amp(&mut self, value: C64) {
+        if self.real {
+            self.push_real(value.re);
+        } else {
+            self.push_cplx(value);
+        }
+    }
+
+    pub(super) fn push_amp_slice(&mut self, values: &[C64]) {
         for &v in values {
-            self.push_cplx(v);
+            self.push_amp(v);
         }
     }
 
     pub(super) fn resize_zero(&mut self, new_len: usize) {
-        match self {
-            ParamBuf::Double(v) => v.resize(new_len, 0.0),
-            ParamBuf::Single(v) => v.resize(new_len, 0),
+        match &mut self.words {
+            ParamWords::Double(v) => v.resize(new_len, 0.0),
+            ParamWords::Single(v) => v.resize(new_len, 0),
         }
     }
 
     pub(super) fn extend_from(&mut self, other: &ParamBuf) {
-        match (self, other) {
-            (ParamBuf::Double(a), ParamBuf::Double(b)) => a.extend_from_slice(b),
-            (ParamBuf::Single(a), ParamBuf::Single(b)) => a.extend_from_slice(b),
+        debug_assert_eq!(self.real, other.real, "ParamBuf realness mismatch");
+        match (&mut self.words, &other.words) {
+            (ParamWords::Double(a), ParamWords::Double(b)) => a.extend_from_slice(b),
+            (ParamWords::Single(a), ParamWords::Single(b)) => a.extend_from_slice(b),
             _ => unreachable!("ParamBuf precision mismatch"),
         }
     }
 
     pub(super) fn as_bytes(&self) -> &[u8] {
-        match self {
-            ParamBuf::Double(v) => bytes_of_f64(v),
-            ParamBuf::Single(v) => bytes_of_u32(v),
+        match &self.words {
+            ParamWords::Double(v) => bytes_of_f64(v),
+            ParamWords::Single(v) => bytes_of_u32(v),
         }
     }
 }
@@ -1692,11 +1953,11 @@ impl Plan {
     /// and diagonal qubits may live outside the tile. Operations may move ahead
     /// of earlier ones when every shared qubit is acted on diagonally by both.
     fn new(ops: &[GpuOp], n_qubits: usize, tile_bits: u32, precision: GpuPrecision) -> Self {
-        let amps = 1u32 << n_qubits;
-        let all = if n_qubits >= 32 {
-            u32::MAX
+        let amps = 1u64 << n_qubits;
+        let all = if n_qubits >= 64 {
+            u64::MAX
         } else {
-            (1 << n_qubits) - 1
+            (1u64 << n_qubits) - 1
         };
         let mut plan = Plan {
             params: ParamBuf::new(precision),
@@ -1705,7 +1966,7 @@ impl Plan {
         };
         let tiling = n_qubits as u32 >= tile_bits;
         let min_low = min_low_qubits(precision).min(tile_bits);
-        let default_low = if tiling { (1u32 << min_low) - 1 } else { 0 };
+        let default_low = if tiling { (1u64 << min_low) - 1 } else { 0 };
         let mut done = vec![false; ops.len()];
         let mut start = 0;
         let mut run = Vec::new();
@@ -1719,7 +1980,7 @@ impl Plan {
             } else {
                 0
             };
-            let (mut passed_active, mut passed_touched) = (0u32, 0u32);
+            let (mut passed_active, mut passed_touched) = (0u64, 0u64);
             let mut skipped = 0usize;
             run.clear();
             for (i, op) in ops.iter().enumerate().skip(start) {
@@ -1744,7 +2005,7 @@ impl Plan {
             }
             if run.len() < 2 {
                 let dispatch = ops[start].standalone(&mut plan.params, amps);
-                plan.costs.push(amps as u64);
+                plan.costs.push(amps);
                 plan.dispatches.push(dispatch);
                 done[start] = true;
                 while start < ops.len() && done[start] {
@@ -1758,7 +2019,7 @@ impl Plan {
                 if inside.count_ones() == tile_bits {
                     break;
                 }
-                inside |= 1 << q;
+                inside |= 1u64 << q;
             }
             let offset = plan.params.len() as u32;
             let mut n_entries = 0u32;
@@ -1781,16 +2042,18 @@ impl Plan {
                 plan.dispatches.push((
                     Kernel::Tile,
                     Push {
-                        a: n_entries,
+                        a: n_entries as u64,
                         b: inside,
-                        c: n_qubits as u32,
+                        c: 0,
                         units: amps >> tile_bits,
                         offset,
                         chunk_bits: 0,
+                        n_qubits: n_qubits as u32,
+                        _pad: 0,
                     },
                 ));
                 // One pass over memory plus the gates' shared-memory work.
-                plan.costs.push(amps as u64 * (1 + n_entries as u64 / 8));
+                plan.costs.push(amps * (1 + n_entries as u64 / 8));
             }
             while start < ops.len() && done[start] {
                 start += 1;
@@ -1834,6 +2097,16 @@ fn encode_into(amplitudes: &[C64], dst: &mut [u8], precision: GpuPrecision) {
                 d[4..].copy_from_slice(&(a.im as f32).to_ne_bytes());
             }
         }
+        GpuPrecision::RealDouble => {
+            for (a, d) in src.iter().zip(dst.as_chunks_mut::<8>().0) {
+                d.copy_from_slice(&a.re.to_ne_bytes());
+            }
+        }
+        GpuPrecision::RealSingle => {
+            for (a, d) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                d.copy_from_slice(&(a.re as f32).to_ne_bytes());
+            }
+        }
     };
     if amplitudes.len() <= PIECE {
         write(amplitudes, dst);
@@ -1845,9 +2118,43 @@ fn encode_into(amplitudes: &[C64], dst: &mut [u8], precision: GpuPrecision) {
     }
 }
 
-/// Decode complex amplitudes from a mapped buffer directly into uninitialised
-/// memory: `memcpy` per chunk for `Double`, parallel `f32 -> f64` widening for
-/// `Single`.
+/// Encode real `amplitudes` directly into a mapped staging slice.
+fn encode_real_into(amplitudes: &[f64], dst: &mut [u8], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(dst.len(), amplitudes.len() * bytes);
+    let write = |src: &[f64], dst: &mut [u8]| match precision {
+        GpuPrecision::RealDouble => dst.copy_from_slice(bytes_of_f64(src)),
+        GpuPrecision::RealSingle => {
+            for (&a, d) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                d.copy_from_slice(&(a as f32).to_ne_bytes());
+            }
+        }
+        GpuPrecision::Double => {
+            for (&a, d) in src.iter().zip(dst.as_chunks_mut::<16>().0) {
+                d[..8].copy_from_slice(&a.to_ne_bytes());
+                d[8..].copy_from_slice(&0.0f64.to_ne_bytes());
+            }
+        }
+        GpuPrecision::Single => {
+            for (&a, d) in src.iter().zip(dst.as_chunks_mut::<8>().0) {
+                d[..4].copy_from_slice(&(a as f32).to_ne_bytes());
+                d[4..].copy_from_slice(&0.0f32.to_ne_bytes());
+            }
+        }
+    };
+    if amplitudes.len() <= PIECE {
+        write(amplitudes, dst);
+    } else {
+        amplitudes
+            .par_chunks(PIECE)
+            .zip(dst.par_chunks_mut(PIECE * bytes))
+            .for_each(|(src, dst)| write(src, dst));
+    }
+}
+
+/// Decode amplitudes from a mapped buffer directly into uninitialised `C64`
+/// memory (`RealDouble`/`RealSingle` get zero imaginary parts).
 fn decode_values(src: &[u8], dst: &mut [MaybeUninit<C64>], precision: GpuPrecision) {
     const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
@@ -1871,6 +2178,99 @@ fn decode_values(src: &[u8], dst: &mut [MaybeUninit<C64>], precision: GpuPrecisi
                 d.write(C64::new(re as f64, im as f64));
             }
         }
+        GpuPrecision::RealDouble => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+                d.write(C64::new(f64::from_ne_bytes(*s), 0.0));
+            }
+        }
+        GpuPrecision::RealSingle => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                d.write(C64::new(f32::from_ne_bytes(*s) as f64, 0.0));
+            }
+        }
+    };
+    if dst.len() <= PIECE {
+        copy(dst, src);
+    } else {
+        dst.par_chunks_mut(PIECE)
+            .zip(src.par_chunks(PIECE * bytes))
+            .for_each(|(dst, src)| copy(dst, src));
+    }
+}
+
+fn decode_c32(src: &[u8], dst: &mut [MaybeUninit<C32>], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(src.len(), dst.len() * bytes);
+    let copy = |dst: &mut [MaybeUninit<C32>], src: &[u8]| match precision {
+        GpuPrecision::Single => unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        },
+        GpuPrecision::Double => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<16>().0) {
+                let re = f64::from_ne_bytes(s[..8].try_into().unwrap()) as f32;
+                let im = f64::from_ne_bytes(s[8..].try_into().unwrap()) as f32;
+                d.write(C32::new(re, im));
+            }
+        }
+        GpuPrecision::RealDouble => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+                d.write(C32::new(f64::from_ne_bytes(*s) as f32, 0.0));
+            }
+        }
+        GpuPrecision::RealSingle => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                d.write(C32::new(f32::from_ne_bytes(*s), 0.0));
+            }
+        }
+    };
+    if dst.len() <= PIECE {
+        copy(dst, src);
+    } else {
+        dst.par_chunks_mut(PIECE)
+            .zip(src.par_chunks(PIECE * bytes))
+            .for_each(|(dst, src)| copy(dst, src));
+    }
+}
+
+fn decode_real_f64(src: &[u8], dst: &mut [MaybeUninit<f64>], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(src.len(), dst.len() * bytes);
+    let copy = |dst: &mut [MaybeUninit<f64>], src: &[u8]| match precision {
+        GpuPrecision::RealDouble => unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        },
+        GpuPrecision::RealSingle => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                d.write(f32::from_ne_bytes(*s) as f64);
+            }
+        }
+        _ => unreachable!("decode_real_f64 requires real precision"),
+    };
+    if dst.len() <= PIECE {
+        copy(dst, src);
+    } else {
+        dst.par_chunks_mut(PIECE)
+            .zip(src.par_chunks(PIECE * bytes))
+            .for_each(|(dst, src)| copy(dst, src));
+    }
+}
+
+fn decode_real_f32(src: &[u8], dst: &mut [MaybeUninit<f32>], precision: GpuPrecision) {
+    const PIECE: usize = 1 << 16;
+    let bytes = precision.amplitude_bytes() as usize;
+    debug_assert_eq!(src.len(), dst.len() * bytes);
+    let copy = |dst: &mut [MaybeUninit<f32>], src: &[u8]| match precision {
+        GpuPrecision::RealSingle => unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        },
+        GpuPrecision::RealDouble => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+                d.write(f64::from_ne_bytes(*s) as f32);
+            }
+        }
+        _ => unreachable!("decode_real_f32 requires real precision"),
     };
     if dst.len() <= PIECE {
         copy(dst, src);

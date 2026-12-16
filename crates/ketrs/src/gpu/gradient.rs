@@ -225,30 +225,52 @@ pub(super) fn hamil_params(
     n_qubits: usize,
     precision: GpuPrecision,
 ) -> Result<(ParamBuf, u32), Error> {
-    let grouped = GroupedPauliSum::<C64>::new(hamiltonian, n_qubits, Imaginary::Reject)?;
     let mut params = ParamBuf::new(precision);
     let mut n_groups = 0;
-    if !grouped.diagonal.is_empty() {
-        params.push_u32(0);
-        params.push_u32(grouped.diagonal.len() as u32);
-        for &(z, c) in &grouped.diagonal {
-            params.push_u32(z as u32);
-            params.push_cplx(C64::new(c, 0.0));
+    if precision.is_real() {
+        let grouped = GroupedPauliSum::<f64>::new(hamiltonian, n_qubits, Imaginary::Reject)?;
+        if !grouped.diagonal.is_empty() {
+            params.push_u64(0);
+            params.push_u32(grouped.diagonal.len() as u32);
+            for &(z, c) in &grouped.diagonal {
+                params.push_u64(z as u64);
+                params.push_real(c);
+            }
+            n_groups += 1;
         }
-        n_groups += 1;
-    }
-    for g in &grouped.groups {
-        params.push_u32(g.x as u32);
-        params.push_u32(g.terms.len() as u32);
-        for &(z, c) in &g.terms {
-            params.push_u32(z as u32);
-            params.push_cplx(c);
+        for g in &grouped.groups {
+            params.push_u64(g.x as u64);
+            params.push_u32(g.terms.len() as u32);
+            for &(z, c) in &g.terms {
+                params.push_u64(z as u64);
+                params.push_real(c);
+            }
+            n_groups += 1;
         }
-        n_groups += 1;
+    } else {
+        let grouped = GroupedPauliSum::<C64>::new(hamiltonian, n_qubits, Imaginary::Reject)?;
+        if !grouped.diagonal.is_empty() {
+            params.push_u64(0);
+            params.push_u32(grouped.diagonal.len() as u32);
+            for &(z, c) in &grouped.diagonal {
+                params.push_u64(z as u64);
+                params.push_cplx(C64::new(c, 0.0));
+            }
+            n_groups += 1;
+        }
+        for g in &grouped.groups {
+            params.push_u64(g.x as u64);
+            params.push_u32(g.terms.len() as u32);
+            for &(z, c) in &g.terms {
+                params.push_u64(z as u64);
+                params.push_cplx(c);
+            }
+            n_groups += 1;
+        }
     }
     if n_groups == 0 {
         // H = 0: one empty group writes zeros.
-        params.push_u32(0);
+        params.push_u64(0);
         params.push_u32(0);
         n_groups = 1;
     }
@@ -258,8 +280,8 @@ pub(super) fn hamil_params(
 /// The push constants for `hamil.comp` with parameters at offset 0.
 pub(super) fn hamil_push(n_groups: u32, amps: usize) -> Push {
     Push {
-        b: n_groups,
-        units: amps as u32,
+        b: n_groups as u64,
+        units: amps as u64,
         ..Push::default()
     }
 }
@@ -276,15 +298,15 @@ enum On {
 type SweepDispatch = (On, Kernel, Push, u64);
 
 /// `(active_bits, touched_bits)` for an operation in the backward sweep.
-fn op_masks(op: &Operation) -> (u32, u32) {
+fn op_masks(op: &Operation) -> (u64, u64) {
     match op {
         Operation::Swap(a, b) => {
-            let m = (1u32 << a) | (1u32 << b);
+            let m = (1u64 << a) | (1u64 << b);
             (m, m)
         }
         Operation::ControlledSwap { controls, a, b } => {
-            let active = (1u32 << a) | (1u32 << b);
-            let ctrl = controls.iter().fold(0u32, |acc, &q| acc | (1u32 << q));
+            let active = (1u64 << a) | (1u64 << b);
+            let ctrl = controls.iter().fold(0u64, |acc, &q| acc | (1u64 << q));
             (active, active | ctrl)
         }
         _ => {
@@ -300,26 +322,26 @@ fn op_masks(op: &Operation) -> (u32, u32) {
 fn push_overlap(
     params: &mut ParamBuf,
     out: &mut Vec<SweepDispatch>,
-    amps: u32,
+    amps: u64,
     output: u32,
-    (x, controls, z): (u32, u32, u32),
+    (x, controls, z): (u64, u64, u64),
     c: C64,
 ) -> usize {
     let units = amps >> controls.count_ones();
     let n_groups = Kernel::Overlap.groups(units) as usize;
     let offset = params.len() as u32;
-    params.push_u32(controls);
-    params.push_u32(z);
-    params.push_cplx(c);
+    params.push_u64(controls);
+    params.push_u64(z);
+    params.push_amp(c);
     let push = Push {
         a: x,
         b: 1,
-        c: output,
+        c: output as u64,
         units,
         offset,
-        chunk_bits: 0,
+        ..Push::default()
     };
-    out.push((On::Psi, Kernel::Overlap, push, units as u64));
+    out.push((On::Psi, Kernel::Overlap, push, units));
     n_groups
 }
 
@@ -352,7 +374,7 @@ fn push_segment(
 
 /// A deferred overlap waiting to be flushed before `pending_gates`.
 struct PendingOverlap {
-    masks: (u32, u32, u32),
+    masks: (u64, u64, u64),
     coeff: C64,
     terms: Vec<(usize, f64)>,
 }
@@ -380,9 +402,13 @@ fn sweep(
     lambda: GpuStatevector,
 ) -> Result<(f64, Vec<f64>), Error> {
     let bound = circuit.bind(parameters)?;
+    if psi.precision.is_real() {
+        super::check_real_circuit(&bound)?;
+    }
     let n = bound.n_qubits();
-    let amps = psi.len() as u32;
+    let amps = psi.len() as u64;
     let tile_bits = psi.ctx.tile_bits(psi.precision);
+    let is_real = psi.precision.is_real();
 
     let mut params = ParamBuf::new(psi.precision);
     let mut dispatches: Vec<SweepDispatch> = Vec::new();
@@ -397,7 +423,7 @@ fn sweep(
         terms: Vec::new(),
     }];
     let mut pending_gates = Circuit::new(n);
-    let (mut pending_active, mut pending_touched) = (0u32, 0u32);
+    let (mut pending_active, mut pending_touched) = (0u64, 0u64);
 
     let flush_overlaps = |pending_overlaps: &mut Vec<PendingOverlap>,
                           params: &mut ParamBuf,
@@ -405,9 +431,14 @@ fn sweep(
                           overlap_records: &mut Vec<OverlapRecord>,
                           total_partials: &mut usize| {
         for ov in pending_overlaps.drain(..) {
+            let coeff = if is_real && !ov.terms.is_empty() {
+                // On real states, Im⟨λ | c·P_{x,z} | ψ⟩ = c.im · ⟨λ | P_{x,z} | ψ⟩.
+                C64::new(ov.coeff.im, 0.0)
+            } else {
+                ov.coeff
+            };
             let offset = *total_partials;
-            let n_groups =
-                push_overlap(params, dispatches, amps, offset as u32, ov.masks, ov.coeff);
+            let n_groups = push_overlap(params, dispatches, amps, offset as u32, ov.masks, coeff);
             overlap_records.push(OverlapRecord {
                 offset,
                 n_groups,
@@ -429,7 +460,7 @@ fn sweep(
         }
         if !terms.is_empty() {
             let g = Generator::of(op);
-            let (x, controls, z) = (g.masks.x as u32, g.controls as u32, g.masks.z as u32);
+            let (x, controls, z) = (g.masks.x as u64, g.controls as u64, g.masks.z as u64);
             let g_active = x;
             let g_touched = x | z | controls;
             let commutes = g_active & pending_touched == 0 && g_touched & pending_active == 0;
@@ -508,19 +539,34 @@ fn sweep(
     }
     drop(sets);
 
-    let partials = psi.read_output(total_partials)?;
-    let first = &overlap_records[0];
-    let value: C64 = partials[first.offset..first.offset + first.n_groups]
-        .iter()
-        .sum();
     let mut gradient = vec![0.0; parameters.len()];
-    for rec in overlap_records.iter().skip(1) {
-        let sum: C64 = partials[rec.offset..rec.offset + rec.n_groups].iter().sum();
-        for &(parameter, scale) in &rec.terms {
-            gradient[parameter] += scale * sum.im;
+    if is_real {
+        let partials = psi.read_reals(total_partials)?;
+        let first = &overlap_records[0];
+        let value: f64 = partials[first.offset..first.offset + first.n_groups]
+            .iter()
+            .sum();
+        for rec in overlap_records.iter().skip(1) {
+            let sum: f64 = partials[rec.offset..rec.offset + rec.n_groups].iter().sum();
+            for &(parameter, scale) in &rec.terms {
+                gradient[parameter] += scale * sum;
+            }
         }
+        Ok((value, gradient))
+    } else {
+        let partials = psi.read_output(total_partials)?;
+        let first = &overlap_records[0];
+        let value: C64 = partials[first.offset..first.offset + first.n_groups]
+            .iter()
+            .sum();
+        for rec in overlap_records.iter().skip(1) {
+            let sum: C64 = partials[rec.offset..rec.offset + rec.n_groups].iter().sum();
+            for &(parameter, scale) in &rec.terms {
+                gradient[parameter] += scale * sum.im;
+            }
+        }
+        Ok((value.re, gradient))
     }
-    Ok((value.re, gradient))
 }
 
 /// Descriptor sets binding one state and a partner, freed together on
