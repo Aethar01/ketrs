@@ -563,7 +563,7 @@ class PauliSum:
 class SparseOperator:
     """A Hermitian operator stored as a CSR sparse matrix in the computational basis.
 
-    Accepted by `Statevector.expectation`, `Statevector.apply_pauli_sum`,
+    Accepted by `Statevector.expectation`, `Statevector.apply_operator`,
     and `Statevector.evolve` in place of a `PauliSum`.
     """
 
@@ -620,9 +620,12 @@ class Statevector:
     ) -> None: ...
     @staticmethod
     def from_circuit(
-        circuit: Circuit, seed: int | None = None, dtype: DType = "complex"
+        circuit: Circuit,
+        seed: int | None = None,
+        dtype: DType = "complex",
+        noise: NoiseModel | None = None,
     ) -> Statevector:
-        """Run `circuit` starting from `|0…0⟩` (dispatches automatically between qubit and qudit engines)."""
+        """Run `circuit` starting from `|0…0⟩`, optionally following a noisy trajectory."""
         ...
 
     @staticmethod
@@ -692,7 +695,11 @@ class Statevector:
         ...
 
     def sample_circuit(
-        self, circuit: Circuit, shots: int, noise: NoiseModel | None = None
+        self,
+        circuit: Circuit,
+        shots: int,
+        noise: NoiseModel | None = None,
+        seed: int | None = None,
     ) -> dict[Any, int]:
         """Run `circuit` `shots` times from this state (unchanged) and count classical outcomes.
 
@@ -728,10 +735,6 @@ class Statevector:
     def expectation_complex(self, observable: Observable) -> complex: ...
     @overload
     def expectation_complex(self, observable: Sequence[Observable]) -> NDArray[np.complex128]: ...
-
-    def apply_pauli_sum(self, hamiltonian: Observable) -> Statevector:
-        """Return `H|ψ⟩` as a new (generally unnormalised) statevector."""
-        ...
 
     def apply_operator(self, operator: Observable) -> Statevector:
         """Apply any linear operator (`PauliSum`, `SparseOperator`, `Operator`, `MPO`) to this state."""
@@ -788,7 +791,7 @@ class Statevector:
         """Draw `shots` samples (1-D indices for qubit states, 2-D `(shots, n_sites)` for qudits)."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[Any, int]:
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[Any, int]:
         """Sample `shots` outcomes without modifying the state."""
         ...
 
@@ -804,8 +807,12 @@ class Statevector:
         """Measure `qubit`/site and reset it to `|0⟩`."""
         ...
 
-    def apply_kraus(self, site: int, kraus: Sequence[NDArray[Any]]) -> int:
-        """Apply one stochastic jump from a single-site `d × d` Kraus channel. Returns jump index."""
+    def apply_channel(
+        self,
+        channel: Channel | Sequence[NDArray[Any]],
+        qubits: int | Sequence[int],
+    ) -> int:
+        """Apply one stochastic quantum jump from a `Channel` (qubit states) or single-site `d × d` Kraus matrices. Returns jump index."""
         ...
 
 class StabilizerState:
@@ -818,7 +825,11 @@ class StabilizerState:
 
     def __init__(self, n_qubits: int, seed: int | None = None) -> None: ...
     @staticmethod
-    def from_circuit(circuit: Circuit, seed: int | None = None) -> StabilizerState: ...
+    def from_circuit(
+        circuit: Circuit,
+        seed: int | None = None,
+        noise: NoiseModel | None = None,
+    ) -> StabilizerState: ...
     @property
     def n_qubits(self) -> int: ...
     def copy(self, seed: int | None = None) -> StabilizerState: ...
@@ -989,10 +1000,6 @@ class SectorStatevector:
     @overload
     def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
-    def apply_pauli_sum(self, hamiltonian: Observable) -> SectorStatevector:
-        """Return `H|ψ⟩` for a sector-conserving Hamiltonian (alias for `apply_operator`)."""
-        ...
-
     def apply_operator(self, operator: Observable) -> SectorStatevector:
         """Apply a sector-conserving linear operator to this state, returning `H|ψ⟩`."""
         ...
@@ -1005,7 +1012,7 @@ class SectorStatevector:
         """Draw `shots` full computational basis-state indices."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[str, int]:
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]:
         """Sample `shots` bitstrings (qubit 0 rightmost)."""
         ...
 
@@ -1113,12 +1120,27 @@ class DensityMatrix:
         ...
 
     def __repr__(self) -> str: ...
-    def run(self, circuit: Circuit, noise: NoiseModel | None = None) -> None:
-        """Apply a unitary circuit (`ρ -> U ρ U†`), or with `noise` apply per-gate channels."""
+    def copy(self, seed: int | None = None) -> DensityMatrix:
+        """Return an independent copy of this density matrix."""
         ...
 
-    def run_noisy(self, circuit: Circuit, noise: NoiseModel) -> None:
-        """Alias for `run(circuit, noise=noise)`."""
+    def __copy__(self) -> DensityMatrix: ...
+    def __deepcopy__(self, memo: object) -> DensityMatrix: ...
+
+    def run(
+        self, circuit: Circuit, noise: NoiseModel | None = None
+    ) -> list[int] | None:
+        """Apply `circuit` (`ρ -> U ρ U†`), optionally with `noise`. Returns classical bits if non-unitary, else `None`."""
+        ...
+
+    def sample_circuit(
+        self,
+        circuit: Circuit,
+        shots: int,
+        noise: NoiseModel | None = None,
+        seed: int | None = None,
+    ) -> dict[str, int]:
+        """Run `circuit` `shots` times from this density matrix (unchanged), optionally with `noise`, and return bitstring counts."""
         ...
 
     def apply_channel(self, channel: Channel, qubits: Sequence[int]) -> None:
@@ -1154,7 +1176,7 @@ class DensityMatrix:
         """Draw `shots` basis-state indices from the diagonal probabilities."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[str, int]:
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]:
         """Sample `shots` bitstrings (qubit 0 rightmost) from the diagonal probabilities."""
         ...
 
@@ -1203,7 +1225,7 @@ class MPS:
     Dispatches automatically between the qubit `Mps` fast path (with TEBD, conserved
     `U(1)`/`Z_n` charges, and Vulkan FP64 GPU sweeps) and the mixed-dimension sparse-MPO
     engine (automatic real `f64` fast-path, auto 2-site vs GSE-1-site DMRG/TDVP, zip-up
-    `apply_mpo`, and parallel Ferris-Vidal sampling).
+    `apply_operator`, and parallel Ferris-Vidal sampling).
     """
 
     @overload
@@ -1244,8 +1266,9 @@ class MPS:
         seed: int | None = None,
         *,
         gpu: bool = False,
+        noise: NoiseModel | None = None,
     ) -> MPS:
-        """Run `circuit` on `|0…0⟩` (dispatches automatically between qubit and qudit MPS)."""
+        """Run `circuit` on `|0…0⟩`, optionally following a noisy trajectory under `noise`."""
         ...
 
     @staticmethod
@@ -1305,11 +1328,6 @@ class MPS:
     @property
     def bond_dimensions(self) -> list[int]:
         """Bond dimension between each pair of adjacent sites (length `n_sites - 1`)."""
-        ...
-
-    @property
-    def bond_dims(self) -> list[int]:
-        """Alias for `bond_dimensions`."""
         ...
 
     @property
@@ -1431,6 +1449,7 @@ class MPS:
         circuit: Circuit,
         shots: int,
         noise: NoiseModel | None = None,
+        seed: int | None = None,
     ) -> dict[Any, int]:
         """Run `circuit` `shots` times from this MPS (unchanged), optionally with `noise`, and return outcome counts."""
         ...
@@ -1476,15 +1495,6 @@ class MPS:
 
     def local_probabilities(self) -> list[NDArray[np.float64]]:
         """Exact single-site diagonal probabilities `p_i(s)` at every site."""
-        ...
-
-    def apply_mpo(
-        self,
-        mpo: MPO | Operator,
-        max_bond: int | None = None,
-        cutoff: float = 0.0,
-    ) -> MPS:
-        """Stoudenmire-White zip-up `H|ψ⟩` (accepts `MPO` or `Operator`)."""
         ...
 
     def apply_operator(
@@ -1567,8 +1577,8 @@ class MPS:
         """Draw `shots` samples (1-D indices for qubit MPS, 2-D `(shots, n_sites)` for qudits)."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[Any, int]:
-        """Sample `shots` outcomes without modifying the state."""
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[Any, int]:
+        """Sample `shots` outcomes without modifying the state (arbitrary chain length)."""
         ...
 
 class PeriodicMPS:
@@ -1632,11 +1642,6 @@ class PeriodicMPS:
     @property
     def bond_dimensions(self) -> list[int]:
         """Bond dimensions of every ring bond (length `n_qubits`; last entry is the `(n - 1, 0)` seam)."""
-        ...
-
-    @property
-    def bond_dims(self) -> list[int]:
-        """Alias for `bond_dimensions`."""
         ...
 
     @property
@@ -1785,8 +1790,8 @@ class PeriodicMPS:
         """Draw `shots` basis-state indices (up to 64 qubits)."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[str, int]:
-        """Sample `shots` bitstrings (qubit 0 rightmost; up to 64 qubits)."""
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]:
+        """Sample `shots` bitstrings (qubit 0 rightmost; arbitrary ring length)."""
         ...
 
 class GpuStatevector:
@@ -1822,8 +1827,9 @@ class GpuStatevector:
         seed: int | None = None,
         dtype: GpuDType | None = None,
         encoding: Encoding | None = None,
+        noise: NoiseModel | None = None,
     ) -> GpuStatevector:
-        """Run `circuit` from `|0…0⟩` on the GPU."""
+        """Run `circuit` from `|0…0⟩` on the GPU, optionally following a noisy trajectory."""
         ...
 
     @staticmethod
@@ -1863,6 +1869,7 @@ class GpuStatevector:
         circuit: Circuit,
         shots: int,
         noise: NoiseModel | None = None,
+        seed: int | None = None,
     ) -> dict[str, int]:
         """Run `circuit` `shots` times from this GPU state (unchanged), optionally with `noise`, and return bitstring counts."""
         ...
@@ -1884,10 +1891,6 @@ class GpuStatevector:
 
     def evolve(self, hamiltonian: Observable, time: float) -> None:
         """Evolve in place by exact `exp(-iHt)` on the GPU via Krylov time-stepping."""
-        ...
-
-    def apply_pauli_sum(self, hamiltonian: Observable) -> GpuStatevector:
-        """Compute `H|ψ⟩` as a new `GpuStatevector` on the GPU (alias for `apply_operator`)."""
         ...
 
     def apply_operator(self, operator: Observable) -> GpuStatevector:
@@ -1947,7 +1950,7 @@ class GpuStatevector:
         """Draw `shots` basis-state indices on the GPU without downloading the full state."""
         ...
 
-    def sample_counts(self, shots: int) -> dict[str, int]:
+    def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]:
         """Sample `shots` bitstrings (qubit 0 rightmost) on the GPU."""
         ...
 
@@ -2267,7 +2270,6 @@ class FockDensityMatrix:
     def cutoff(self) -> int: ...
     @property
     def dim(self) -> int: ...
-    def matrix(self) -> NDArray[np.complex128]: ...
     def to_matrix(self) -> NDArray[np.complex128]: ...
     def trace(self) -> float: ...
     def truncation_error(self) -> float: ...
@@ -2488,8 +2490,6 @@ class BosonicMps:
     def n_modes(self) -> int: ...
     @property
     def cutoff(self) -> int: ...
-    @property
-    def bond_dims(self) -> list[int]: ...
     @property
     def bond_dimensions(self) -> list[int]: ...
     @property
@@ -2978,8 +2978,6 @@ class MPO:
     def site_dims(self) -> list[int]: ...
     @property
     def dims(self) -> list[int]: ...
-    @property
-    def bond_dims(self) -> list[int]: ...
     @property
     def bond_dimensions(self) -> list[int]: ...
     @property

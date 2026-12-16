@@ -2147,10 +2147,6 @@ impl PyFockDensityMatrix {
         self.inner.dim()
     }
 
-    fn matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
-        self.to_matrix(py)
-    }
-
     /// Return the density matrix as a 2-D complex NumPy array.
     fn to_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
         let dim = self.inner.dim();
@@ -3164,11 +3160,6 @@ impl PyBosonicMps {
     #[getter]
     fn cutoff(&self) -> usize {
         self.inner.cutoff()
-    }
-
-    #[getter]
-    fn bond_dims(&self) -> Vec<usize> {
-        self.inner.bond_dims()
     }
 
     #[getter]

@@ -311,7 +311,7 @@ def test_evolve_matches_scipy_expm():
 
 def test_apply_pauli_sum_matches_matrix():
     psi0 = QiskitStatevector(random_circuit(4, depth=4, seed=6)).data
-    got = ketrs.Statevector.from_amplitudes(psi0).apply_pauli_sum(pauli_sum_from_qiskit(ISING))
+    got = ketrs.Statevector.from_amplitudes(psi0).apply_operator(pauli_sum_from_qiskit(ISING))
     np.testing.assert_allclose(got.amplitudes(), ISING.to_matrix() @ psi0, atol=1e-12)
 
 
@@ -335,7 +335,7 @@ def test_sparse_operator_matches_dense_matrix():
     dense = matrix.toarray()
     state = ketrs.Statevector.from_amplitudes(psi0)
     assert state.expectation(op) == pytest.approx(np.real(psi0.conj() @ dense @ psi0), abs=1e-12)
-    np.testing.assert_allclose(state.apply_pauli_sum(op).amplitudes(), dense @ psi0, atol=1e-12)
+    np.testing.assert_allclose(state.apply_operator(op).amplitudes(), dense @ psi0, atol=1e-12)
     state.evolve(op, 0.7)
     np.testing.assert_allclose(state.amplitudes(), expm(-0.7j * dense) @ psi0, atol=1e-10)
 
@@ -358,12 +358,12 @@ def test_sparse_operator_on_real_states():
     state = ketrs.Statevector.from_amplitudes(psi0)
     op = ketrs.SparseOperator.from_scipy(real)
     assert op.is_real()
-    np.testing.assert_allclose(state.apply_pauli_sum(op).amplitudes(), real @ psi0, atol=1e-12)
+    np.testing.assert_allclose(state.apply_operator(op).amplitudes(), real @ psi0, atol=1e-12)
     # The imaginary, antisymmetric part drops out of a real expectation value.
     dense = random_sparse_hermitian(4, 0.2, seed=3).toarray()
     assert state.expectation(complex_op) == pytest.approx(psi0 @ dense.real @ psi0, abs=1e-12)
     with pytest.raises(ValueError, match="real"):
-        state.apply_pauli_sum(complex_op)
+        state.apply_operator(complex_op)
     with pytest.raises(ValueError, match="complex"):
         state.evolve(op, 0.1)
 
@@ -873,7 +873,7 @@ def test_noisy_circuits_match_aer():
         one_qubit=ketrs.Channel.depolarizing(0.02), two_qubit=ketrs.Channel.depolarizing(0.05, 2)
     )
     rho = ketrs.DensityMatrix(3)
-    rho.run_noisy(from_qiskit(qc), noise)
+    rho.run(from_qiskit(qc), noise=noise)
     np.testing.assert_allclose(rho.to_matrix(), np.asarray(want), atol=1e-10)
 
 
@@ -905,7 +905,7 @@ def test_noise_trajectories_and_aer_import_match_aer():
     aer_qc.save_density_matrix()
     want = AerSimulator(method="density_matrix", noise_model=aer_noise).run(aer_qc).result()
     rho = ketrs.DensityMatrix(3)
-    rho.run_noisy(from_qiskit(unitary), noise)
+    rho.run(from_qiskit(unitary), noise=noise)
     np.testing.assert_allclose(rho.to_matrix(), np.asarray(want.data()["density_matrix"]), atol=1e-10)
 
     # Trajectory counts, readout error included, match Aer's within noise.
@@ -1006,8 +1006,8 @@ def test_gpu_gradient_matches_cpu():
     np.testing.assert_allclose(grad, want_grad, atol=atol)
 
     gpu_state = ketrs.GpuStatevector.from_circuit(circ.bind(x))
-    applied = gpu_state.apply_pauli_sum(h)
-    cpu = ketrs.Statevector.from_circuit(circ.bind(x)).apply_pauli_sum(h)
+    applied = gpu_state.apply_operator(h)
+    cpu = ketrs.Statevector.from_circuit(circ.bind(x)).apply_operator(h)
     np.testing.assert_allclose(applied.amplitudes(), cpu.amplitudes(), atol=atol)
     grad = ketrs.GpuStatevector.adjoint_gradient(circ, x, gpu_state, applied)
     np.testing.assert_allclose(grad, want_grad, atol=atol)

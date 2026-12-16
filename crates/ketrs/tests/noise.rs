@@ -27,7 +27,7 @@ fn average_probabilities(circ: &Circuit, noise: &NoiseModel, trajectories: usize
     let mut total = vec![0.0; 1 << n];
     for _ in 0..trajectories {
         let mut psi = Statevector::zero(n);
-        psi.run_noisy_trajectory(circ, noise, &mut rng).unwrap();
+        psi.run_noisy(circ, noise, &mut rng).unwrap();
         assert!((psi.norm_sqr() - 1.0).abs() < 1e-10);
         for (t, a) in total.iter_mut().zip(psi.amplitudes()) {
             *t += a.norm_sqr() / trajectories as f64;
@@ -72,7 +72,7 @@ fn trajectories_average_to_the_density_matrix() {
 fn noiseless_trajectories_are_exact() {
     let circ = layered(5);
     let mut psi = Statevector::zero(5);
-    psi.run_noisy_trajectory(&circ, &NoiseModel::default(), &mut StdRng::seed_from_u64(1))
+    psi.run_noisy(&circ, &NoiseModel::default(), &mut StdRng::seed_from_u64(1))
         .unwrap();
     let want = Statevector::from_circuit(&circ);
     for (a, b) in psi.amplitudes().iter().zip(want.amplitudes()) {
@@ -92,17 +92,17 @@ fn readout_error_flips_recorded_bits() {
     let counts = Statevector::zero(2)
         .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(2))
         .unwrap();
-    let freq = |bits: u64| *counts.get(&bits).unwrap_or(&0) as f64 / shots as f64;
+    let freq = |bits: &str| *counts.get(bits).unwrap_or(&0) as f64 / shots as f64;
     // Qubit 0 is 1 (read 0 with 0.25), qubit 1 is 0 (read 1 with 0.1).
     for (bits, want) in [
-        (0b01, 0.75 * 0.9),
-        (0b00, 0.25 * 0.9),
-        (0b11, 0.75 * 0.1),
-        (0b10, 0.025),
+        ("01", 0.75 * 0.9),
+        ("00", 0.25 * 0.9),
+        ("11", 0.75 * 0.1),
+        ("10", 0.025),
     ] {
         assert!(
             (freq(bits) - want).abs() < 0.015,
-            "{bits:02b}: {} vs {want}",
+            "{bits}: {} vs {want}",
             freq(bits)
         );
     }
@@ -137,19 +137,27 @@ fn noise_follows_classical_control() {
     let counts = Statevector::zero(2)
         .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(3))
         .unwrap();
-    let freq = |bits: u64| *counts.get(&bits).unwrap_or(&0) as f64 / shots as f64;
+    let freq = |bits: &str| *counts.get(bits).unwrap_or(&0) as f64 / shots as f64;
     // First flip lands with 1 − p; if so, the second with 1 − p.
     let want = [
-        (0b11, (1.0 - p) * (1.0 - p)),
-        (0b01, (1.0 - p) * p),
-        (0b00, p),
+        ("11", (1.0 - p) * (1.0 - p)),
+        ("01", (1.0 - p) * p),
+        ("00", p),
     ];
     for (bits, w) in want {
         assert!(
             (freq(bits) - w).abs() < 0.015,
-            "{bits:02b}: {} vs {w}",
+            "{bits}: {} vs {w}",
             freq(bits)
         );
+    }
+    // Same dynamic noisy circuit on DensityMatrix::sample_noisy.
+    let dm_counts = DensityMatrix::zero(2)
+        .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(4))
+        .unwrap();
+    for (bits, w) in want {
+        let got = *dm_counts.get(bits).unwrap_or(&0) as f64 / shots as f64;
+        assert!((got - w).abs() < 0.015, "DM {bits}: {got} vs {w}");
     }
 }
 
@@ -176,7 +184,7 @@ fn mps_and_gpu_noisy_trajectories_match_density_matrix() {
 
     let shots = 1500;
     let mps_counts = ketrs::Mps::zero(2, ketrs::MpsOptions::default())
-        .sample_noisy_counts(&circ, &noise, shots, &mut StdRng::seed_from_u64(11))
+        .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(11))
         .unwrap();
     for (idx, &w) in want.iter().enumerate() {
         let key = format!("{idx:02b}");
@@ -184,6 +192,18 @@ fn mps_and_gpu_noisy_trajectories_match_density_matrix() {
         assert!(
             (got - w).abs() < 0.045,
             "MPS noisy P({key}) = {got:.4} vs {w:.4}"
+        );
+    }
+
+    let dm_counts = DensityMatrix::zero(2)
+        .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(12))
+        .unwrap();
+    for (idx, &w) in want.iter().enumerate() {
+        let key = format!("{idx:02b}");
+        let got = *dm_counts.get(&key).unwrap_or(&0) as f64 / shots as f64;
+        assert!(
+            (got - w).abs() < 0.045,
+            "DM noisy P({key}) = {got:.4} vs {w:.4}"
         );
     }
 
@@ -196,7 +216,7 @@ fn mps_and_gpu_noisy_trajectories_match_density_matrix() {
         )
     {
         let gpu_counts = gpu
-            .sample_noisy_counts(&circ, &noise, shots, &mut StdRng::seed_from_u64(13))
+            .sample_noisy(&circ, &noise, shots, &mut StdRng::seed_from_u64(13))
             .unwrap();
         for (idx, &w) in want.iter().enumerate() {
             let key = format!("{idx:02b}");
@@ -220,30 +240,55 @@ fn wide_clbits_over_64_across_engines() {
     let all_ones = "1".repeat(rounds);
 
     let sv_counts = Statevector::zero(2)
-        .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(1))
+        .sample_circuit(&circ, 8, &mut StdRng::seed_from_u64(1))
         .unwrap();
     assert_eq!(sv_counts.get(&all_ones), Some(&8));
 
+    let dm_counts = DensityMatrix::zero(2)
+        .sample_circuit(&circ, 8, &mut StdRng::seed_from_u64(7))
+        .unwrap();
+    assert_eq!(dm_counts.get(&all_ones), Some(&8));
+
     let mps_counts = ketrs::Mps::zero(2, ketrs::MpsOptions::default())
-        .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(2))
+        .sample_circuit(&circ, 8, &mut StdRng::seed_from_u64(2))
         .unwrap();
     assert_eq!(mps_counts.get(&all_ones), Some(&8));
 
     let stab_counts = ketrs::StabilizerState::zero(2)
-        .sample_circuit_counts(&circ, 32, &mut StdRng::seed_from_u64(3))
+        .sample_circuit(&circ, 32, &mut StdRng::seed_from_u64(3))
         .unwrap();
     assert_eq!(stab_counts.get(&all_ones), Some(&32));
 
-    // 100-qubit GHZ on StabilizerState with all 100 qubits measured (both noiseless and noisy).
+    // 100-qubit GHZ on StabilizerState & Mps with all 100 qubits sampled (>64q).
     let n = 100;
     let mut ghz = Circuit::with_clbits(n, n);
     ghz.h(0);
     for q in 0..n - 1 {
         ghz.cx(q, q + 1);
     }
+    let mut ghz_mps = ketrs::Mps::from_circuit(&ghz, ketrs::MpsOptions::default()).unwrap();
+    let mps_wide = ghz_mps.sample_counts(64, &mut StdRng::seed_from_u64(8));
+    assert_eq!(mps_wide.values().sum::<usize>(), 64);
+    assert!(
+        mps_wide
+            .keys()
+            .all(|k| k.len() == n && (k.chars().all(|c| c == '0') || k.chars().all(|c| c == '1')))
+    );
+
+    let stab_wide = ketrs::StabilizerState::from_circuit(&ghz)
+        .unwrap()
+        .sample_counts(256, &mut StdRng::seed_from_u64(9))
+        .unwrap();
+    assert_eq!(stab_wide.values().sum::<usize>(), 256);
+    assert!(
+        stab_wide
+            .keys()
+            .all(|k| k.len() == n && (k.chars().all(|c| c == '0') || k.chars().all(|c| c == '1')))
+    );
+
     ghz.measure_all();
     let ghz_counts = ketrs::StabilizerState::zero(n)
-        .sample_circuit_counts(&ghz, 512, &mut StdRng::seed_from_u64(4))
+        .sample_circuit(&ghz, 512, &mut StdRng::seed_from_u64(4))
         .unwrap();
     assert_eq!(ghz_counts.values().sum::<usize>(), 512);
     for key in ghz_counts.keys() {
@@ -256,7 +301,7 @@ fn wide_clbits_over_64_across_engines() {
         ..Default::default()
     };
     let noisy_counts = ketrs::StabilizerState::zero(n)
-        .sample_noisy_counts(&ghz, &noise, 512, &mut StdRng::seed_from_u64(5))
+        .sample_noisy(&ghz, &noise, 512, &mut StdRng::seed_from_u64(5))
         .unwrap();
     assert_eq!(noisy_counts.values().sum::<usize>(), 512);
     assert!(noisy_counts.keys().all(|k| k.len() == n));
@@ -270,7 +315,7 @@ fn wide_clbits_over_64_across_engines() {
         )
     {
         let gpu_counts = gpu
-            .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(6))
+            .sample_circuit(&circ, 8, &mut StdRng::seed_from_u64(6))
             .unwrap();
         assert_eq!(gpu_counts.get(&all_ones), Some(&8));
     }

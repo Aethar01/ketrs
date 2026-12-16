@@ -1,6 +1,9 @@
 # Noise & Dynamic Circuits
 
-`ketrs` separates logical circuits (`Circuit`) from hardware noise (`NoiseModel`): pass the same `NoiseModel` to `DensityMatrix` for exact mixed states, or to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` via `run(circuit, noise=...)` and `sample_circuit(circuit, shots, noise=...)` for quantum trajectories and noisy Pauli-frame sampling. Dynamic mid-circuit measurements and classical control flow work across every engine with arbitrary classical register widths.
+`ketrs` separates logical discrete circuits (`Circuit`) from hardware noise (`NoiseModel`): pass the same `NoiseModel` to `DensityMatrix` (exact mixed state) or to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` via `from_circuit(..., noise=)`, `run(circuit, noise=...)`, and `sample_circuit(circuit, shots, noise=...)`. Dynamic mid-circuit measurements and classical control flow work across every engine (`DensityMatrix` included) with arbitrary classical register widths.
+
+!!! note "Discrete vs continuous-variable (CV) noise"
+    Discrete gate circuits keep `NoiseModel` on the engine so one `Circuit` stays hardware-agnostic (`optimize`, `inverse`, `control`, `estimate_resources`). Continuous-variable circuits (`ModeCircuit`, `HybridCircuit`) model physical optical components like lossy fibers directly inline via `loss`/`apply_channel` and `set_input`.
 
 ## Quantum Channels & Noise Models
 

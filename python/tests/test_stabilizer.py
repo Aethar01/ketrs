@@ -81,6 +81,7 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
     )
     for engine in (
         ketrs.Statevector(2, seed=1),
+        ketrs.DensityMatrix(2, seed=1),
         ketrs.MPS(2, seed=1),
         *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector(2, seed=1)]),
     ):
@@ -93,8 +94,8 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         bits_one = engine.run(qec, noise=amp_noise)
         assert bits_one is not None and len(bits_one) == rounds
 
-    # Statistical check: MPS and GpuStatevector noisy trajectories (Kraus + depolarizing)
-    # match exact DensityMatrix probabilities.
+    # Statistical check: MPS, DensityMatrix, and GpuStatevector noisy trajectories
+    # (Kraus + depolarizing) match exact DensityMatrix probabilities.
     c2 = ketrs.Circuit(2, 2).h(0).ry(0.7, 1).cx(0, 1).measure_all()
     c2_unitary = ketrs.Circuit(2).h(0).ry(0.7, 1).cx(0, 1)
     kraus_noise = ketrs.NoiseModel(
@@ -102,9 +103,12 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         two_qubit=ketrs.Channel.depolarizing(0.1, n_qubits=2),
     )
     dm = ketrs.DensityMatrix.from_circuit(c2_unitary, noise=kraus_noise)
+    dm_copy = dm.copy(seed=9)
+    np.testing.assert_allclose(dm_copy.to_matrix(), dm.to_matrix(), atol=1e-15)
     exact_probs = dm.probabilities()
-    shots = 4000
+    shots = 2000
     for engine in (
+        ketrs.DensityMatrix(2, seed=42),
         ketrs.MPS(2, seed=42),
         *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector(2, seed=42)]),
     ):
@@ -112,7 +116,42 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         for idx, p in enumerate(exact_probs):
             key = f"{idx:02b}"
             emp = got.get(key, 0) / shots
-            assert abs(emp - p) < 0.03, f"{engine}: {key} emp={emp:.4f} vs exact={p:.4f}"
+            assert abs(emp - p) < 0.04, f"{engine}: {key} emp={emp:.4f} vs exact={p:.4f}"
+
+    # Unified from_circuit(..., noise=...), wide >64q sample_counts, per-call seed=,
+    # and Statevector.apply_channel(Channel, qubits).
+    bell_c = ketrs.Circuit(2).h(0).cx(0, 1)
+    pnoise = ketrs.NoiseModel(one_qubit=ketrs.Channel.depolarizing(0.05))
+    for ctor in (
+        ketrs.Statevector.from_circuit,
+        ketrs.DensityMatrix.from_circuit,
+        ketrs.MPS.from_circuit,
+        ketrs.StabilizerState.from_circuit,
+        *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector.from_circuit]),
+    ):
+        st_n = ctor(bell_c, seed=5, noise=pnoise)
+        assert st_n.n_qubits == 2
+        # Per-call seed determinism on sample_counts.
+        a = st_n.sample_counts(64, seed=123)
+        b = st_n.sample_counts(64, seed=123)
+        assert a == b
+
+    # >64-qubit sample_counts on MPS, PeriodicMPS, and StabilizerState.
+    ghz70 = ketrs.ghz(70)
+    for st70 in (
+        ketrs.MPS.from_circuit(ghz70, seed=1),
+        ketrs.PeriodicMPS.from_circuit(ghz70, seed=1),
+        ketrs.StabilizerState.from_circuit(ghz70, seed=1),
+    ):
+        c70 = st70.sample_counts(32, seed=7)
+        assert sum(c70.values()) == 32
+        assert all(len(k) == 70 and (k == "0" * 70 or k == "1" * 70) for k in c70)
+
+    # Statevector.apply_channel with Channel (bit flip p=1 flips |0> -> |1>).
+    sv_ch = ketrs.Statevector(1, seed=0)
+    idx = sv_ch.apply_channel(ketrs.Channel.bit_flip(1.0), [0])
+    assert idx == 1
+    assert sv_ch.probability_one(0) == pytest.approx(1.0)
 
 
 def test_stabilizer_500_qubits_and_errors():

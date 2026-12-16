@@ -28,8 +28,11 @@ fn terminal_measurement_of_a_bell_pair() {
     let counts = Statevector::zero(2)
         .sample_circuit(&circ, shots, &mut rng(1))
         .unwrap();
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b00, 0b11]);
-    assert_binomial(counts[&0b11], shots, 0.5);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["00", "11"]
+    );
+    assert_binomial(counts["11"], shots, 0.5);
 }
 
 #[test]
@@ -40,7 +43,7 @@ fn measurements_can_permute_bits() {
     let counts = Statevector::zero(3)
         .sample_circuit(&circ, 50, &mut rng(2))
         .unwrap();
-    assert_eq!(counts, BTreeMap::from([(0b100, 50)]));
+    assert_eq!(counts, BTreeMap::from([("100".to_string(), 50)]));
 }
 
 /// Teleport Ry(θ)|0⟩ from qubit 0 to qubit 2 with mid-circuit measurement
@@ -86,15 +89,15 @@ fn teleportation_reproduces_the_input_state() {
         .unwrap();
     let ones: usize = counts
         .iter()
-        .filter(|(bits, _)| *bits >> 2 & 1 == 1)
+        .filter(|(bits, _)| bits.starts_with('1'))
         .map(|(_, c)| c)
         .sum();
     assert_binomial(ones, shots, (theta / 2.0).sin().powi(2));
     // The two measured bits are uniformly random.
-    for low in 0..4u64 {
+    for low in ["00", "01", "10", "11"] {
         let n: usize = counts
             .iter()
-            .filter(|(bits, _)| *bits & 0b11 == low)
+            .filter(|(bits, _)| bits.ends_with(low))
             .map(|(_, c)| c)
             .sum();
         assert_binomial(n, shots, 0.25);
@@ -122,7 +125,10 @@ fn reset_and_repeated_measurement() {
         .sample_circuit(&circ, 2_000, &mut rng(4))
         .unwrap();
     // Repeated measurement agrees; after reset the qubit reads 0.
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b000, 0b011]);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["000", "011"]
+    );
 }
 
 #[test]
@@ -148,13 +154,13 @@ fn register_conditions_and_else_branches() {
     let counts = Statevector::zero(3)
         .sample_circuit(&a, shots, &mut rng(5))
         .unwrap();
-    assert_eq!(counts, BTreeMap::from([(0b110, shots)]));
+    assert_eq!(counts, BTreeMap::from([("110".to_string(), shots)]));
     // Condition fails: H, so bit 2 is a coin flip.
     let counts = Statevector::zero(3)
         .sample_circuit(&b, shots, &mut rng(6))
         .unwrap();
-    assert_binomial(counts[&0b110], shots, 0.5);
-    assert_eq!(counts[&0b110] + counts[&0b010], shots);
+    assert_binomial(counts["110"], shots, 0.5);
+    assert_eq!(counts["110"] + counts["010"], shots);
 }
 
 #[test]
@@ -185,7 +191,7 @@ fn nested_branches() {
     let counts = Statevector::zero(2)
         .sample_circuit(&circ, 10, &mut rng(7))
         .unwrap();
-    assert_eq!(counts, BTreeMap::from([(0b11, 10)]));
+    assert_eq!(counts, BTreeMap::from([("11".to_string(), 10)]));
 }
 
 #[test]
@@ -202,8 +208,9 @@ fn fusion_never_crosses_instructions() {
         .sample_circuit(&fused, shots, &mut rng(8))
         .unwrap();
     for bits in 0..8u64 {
-        let p = *a.get(&bits).unwrap_or(&0) as f64 / shots as f64;
-        assert_binomial(*b.get(&bits).unwrap_or(&0), shots, p);
+        let key = format!("{bits:03b}");
+        let p = *a.get(&key).unwrap_or(&0) as f64 / shots as f64;
+        assert_binomial(*b.get(&key).unwrap_or(&0), shots, p);
     }
 }
 
@@ -217,7 +224,7 @@ fn teleportation_on_mps() {
         .unwrap();
     let ones: usize = counts
         .iter()
-        .filter(|(bits, _)| *bits >> 2 & 1 == 1)
+        .filter(|(bits, _)| bits.starts_with('1'))
         .map(|(_, c)| c)
         .sum();
     assert_binomial(ones, shots, (theta / 2.0).sin().powi(2));
@@ -250,8 +257,11 @@ fn mps_trajectories_on_long_chains() {
         .sample_circuit(&circ, 400, &mut rng(11))
         .unwrap();
     // Bit 1 (qubit 0) is always 0; bits 0 and 2 agree.
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b000, 0b101]);
-    assert_binomial(counts[&0b101], 400, 0.5);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["000", "101"]
+    );
+    assert_binomial(counts["101"], 400, 0.5);
 
     // Terminal measurements of a long chain sample directly.
     let mut ghz = Circuit::with_clbits(n, 2);
@@ -263,7 +273,10 @@ fn mps_trajectories_on_long_chains() {
     let counts = ketrs::Mps::zero(n, ketrs::MpsOptions::default())
         .sample_circuit(&ghz, 400, &mut rng(12))
         .unwrap();
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b00, 0b11]);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["00", "11"]
+    );
 
     let mut mps = ketrs::Mps::zero(n, ketrs::MpsOptions::default());
     let bits = mps.run_trajectory(&circ, &mut rng(13)).unwrap();
@@ -330,13 +343,13 @@ fn while_loops_repeat_until_success() {
     let counts = Statevector::zero(2)
         .sample_circuit(&circ, shots, &mut rng(20))
         .unwrap();
-    assert!(counts.keys().all(|bits| bits & 1 == 1));
+    assert!(counts.keys().all(|bits| bits.ends_with('1')));
     // Each pass flips qubit 1, so it reads 1 after an odd number of
     // passes. k passes happen with probability 2^-(k+1), so
     // P(odd) = 1/4 + 1/16 + … = 1/3.
     let odd: usize = counts
         .iter()
-        .filter(|(b, _)| *b >> 1 & 1 == 1)
+        .filter(|(b, _)| b.starts_with('1'))
         .map(|(_, c)| c)
         .sum();
     assert_binomial(odd, shots, 1.0 / 3.0);
@@ -438,7 +451,7 @@ fn assignments_drive_repeat_until_success() {
     let counts = Statevector::zero(1)
         .sample_circuit(&circ, 500, &mut rng(30))
         .unwrap();
-    assert_eq!(counts, BTreeMap::from([(1, 500)]));
+    assert_eq!(counts, BTreeMap::from([("1".to_string(), 500)]));
 }
 
 #[test]
@@ -465,15 +478,19 @@ fn compound_assignments_feed_later_branches() {
         .sample_circuit(&circ, 4_000, &mut rng(31))
         .unwrap();
     assert_eq!(counts.len(), 4);
-    for (&bits, &n) in &counts {
+    for (s, &n) in &counts {
+        let bits = u64::from_str_radix(s, 2).unwrap();
         let marked = bits & 1 == 1 && bits >> 1 & 1 == 0;
-        assert_eq!(bits >> 2, if marked { 0b11 } else { 0 }, "{bits:04b}");
+        assert_eq!(bits >> 2, if marked { 0b11 } else { 0 }, "{s}");
         assert_binomial(n, 4_000, 0.25);
     }
     let wide = Statevector::zero(3)
         .sample_circuit(&wide, 100, &mut rng(32))
         .unwrap();
-    assert!(wide.keys().all(|bits| bits >> 1 & 1 == 1));
+    assert!(
+        wide.keys()
+            .all(|s| u64::from_str_radix(s, 2).unwrap() >> 1 & 1 == 1)
+    );
 }
 
 #[test]
@@ -493,8 +510,11 @@ fn assignments_in_both_branches() {
     let counts = Statevector::zero(1)
         .sample_circuit(&circ, 2_000, &mut rng(33))
         .unwrap();
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b011, 0b100]);
-    assert_binomial(counts[&0b011], 2_000, 0.5);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["011", "100"]
+    );
+    assert_binomial(counts["011"], 2_000, 0.5);
 }
 
 #[test]
@@ -518,24 +538,29 @@ fn assignments_are_validated() {
 
 /// Counts of `circ`'s bits over `shots` separate trajectories from |0…0⟩,
 /// the reference for `sample_circuit`, which follows shared histories once.
-fn per_shot(circ: &Circuit, shots: usize, seed: u64) -> BTreeMap<u64, usize> {
+fn per_shot(circ: &Circuit, shots: usize, seed: u64) -> BTreeMap<String, usize> {
     let mut r = rng(seed);
     let mut counts = BTreeMap::new();
     for _ in 0..shots {
         let mut state = Statevector::zero(circ.n_qubits());
         let bits = state.run_trajectory(circ, &mut r).unwrap();
-        let packed = bits
+        let key: String = bits
             .iter()
-            .enumerate()
-            .fold(0u64, |acc, (c, &b)| acc | (b as u64) << c);
-        *counts.entry(packed).or_insert(0) += 1;
+            .rev()
+            .map(|&b| if b { '1' } else { '0' })
+            .collect();
+        *counts.entry(key).or_insert(0) += 1;
     }
     counts
 }
 
 /// Every outcome's count agrees between `a` and `b` within 5σ of their
 /// difference.
-fn assert_same_distribution(a: &BTreeMap<u64, usize>, b: &BTreeMap<u64, usize>, shots: usize) {
+fn assert_same_distribution(
+    a: &BTreeMap<String, usize>,
+    b: &BTreeMap<String, usize>,
+    shots: usize,
+) {
     assert_eq!(a.values().sum::<usize>(), shots);
     assert_eq!(b.values().sum::<usize>(), shots);
     for key in a.keys().chain(b.keys()) {
@@ -544,7 +569,7 @@ fn assert_same_distribution(a: &BTreeMap<u64, usize>, b: &BTreeMap<u64, usize>, 
         let sigma = (2.0 * shots as f64 * p * (1.0 - p)).sqrt().max(1.0);
         assert!(
             (x as f64 - y as f64).abs() < 5.0 * sigma,
-            "outcome {key:b}: {x} vs {y} ± {sigma:.0}\n{a:?}\n{b:?}"
+            "outcome {key}: {x} vs {y} ± {sigma:.0}\n{a:?}\n{b:?}"
         );
     }
 }
@@ -650,7 +675,7 @@ fn certain_outcomes_and_no_shots() {
     let counts = Statevector::zero(2)
         .sample_circuit(&circ, 300, &mut rng(112))
         .unwrap();
-    assert_eq!(counts, BTreeMap::from([(0b11, 300)]));
+    assert_eq!(counts, BTreeMap::from([("11".to_string(), 300)]));
     let none = Statevector::zero(3)
         .sample_circuit(&teleportation(0.4), 0, &mut rng(113))
         .unwrap();

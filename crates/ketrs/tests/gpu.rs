@@ -262,7 +262,8 @@ fn sampling_on_gpu_follows_born_rule() {
         let counts = gpu_state.sample_counts(shots, &mut rng).unwrap();
         assert_eq!(counts.values().sum::<usize>(), shots);
         // Every observed count within 5σ of its binomial expectation.
-        for (&index, &count) in &counts {
+        for (bits, &count) in &counts {
+            let index = usize::from_str_radix(bits, 2).unwrap();
             let p = probs[index];
             let sigma = (shots as f64 * p * (1.0 - p)).sqrt().max(1.0);
             assert!(
@@ -273,7 +274,7 @@ fn sampling_on_gpu_follows_born_rule() {
         // States of negligible probability are (almost) never drawn.
         let impossible: usize = counts
             .iter()
-            .filter(|(i, _)| probs[**i] < 1e-12)
+            .filter(|(bits, _)| probs[usize::from_str_radix(bits, 2).unwrap()] < 1e-12)
             .map(|(_, c)| c)
             .sum();
         assert_eq!(impossible, 0);
@@ -775,14 +776,14 @@ fn classical_control_on_gpu() {
         let counts = start.sample_circuit(&circ, shots, &mut rng).unwrap();
         let ones: usize = counts
             .iter()
-            .filter(|(bits, _)| *bits >> 2 & 1 == 1)
+            .filter(|(bits, _)| bits.starts_with('1'))
             .map(|(_, c)| c)
             .sum();
         let p = (theta / 2.0).sin().powi(2);
         let sigma = (shots as f64 * p * (1.0 - p)).sqrt();
         assert!((ones as f64 - shots as f64 * p).abs() < 5.0 * sigma);
         // Reset leaves qubit 0 at 0.
-        assert!(counts.keys().all(|bits| bits & 1 == 0));
+        assert!(counts.keys().all(|bits| bits.ends_with('0')));
     }
     // A trajectory collapses the state.
     let mut bell = Circuit::with_clbits(2, 1);
@@ -812,7 +813,7 @@ fn twenty_eight_qubits() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(1);
     let counts = ghz.sample_counts(1000, &mut rng).unwrap();
     assert_eq!(
-        counts.keys().copied().collect::<Vec<_>>(),
-        [0, (1 << n) - 1]
+        counts.keys().cloned().collect::<Vec<_>>(),
+        ["0".repeat(n), "1".repeat(n)]
     );
 }

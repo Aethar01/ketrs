@@ -3,20 +3,7 @@
 //! The Python-facing API mirrors the Rust one; `python/ketrs` re-exports it.
 
 use ketrs::gate::{Matrix2, Matrix4};
-/// Counts of classical-bit values as a dict of bitstrings, bit 0 rightmost.
-pub(crate) fn clbit_counts(
-    py: Python<'_>,
-    counts: std::collections::BTreeMap<u64, usize>,
-    n_clbits: usize,
-) -> PyResult<Bound<'_, PyDict>> {
-    let dict = PyDict::new(py);
-    for (bits, count) in counts {
-        dict.set_item(format!("{bits:0n_clbits$b}"), count)?;
-    }
-    Ok(dict)
-}
-
-/// Counts of arbitrary-width classical bitstrings as a Python dict.
+/// Counts of arbitrary-width bitstrings as a Python dict.
 pub(crate) fn clbit_string_counts(
     py: Python<'_>,
     counts: std::collections::BTreeMap<String, usize>,
@@ -26,6 +13,18 @@ pub(crate) fn clbit_string_counts(
         dict.set_item(bits, count)?;
     }
     Ok(dict)
+}
+
+/// Select an override RNG seeded from `seed`, or reuse the engine's RNG.
+pub(crate) fn pick_rng<'a>(
+    engine_rng: &'a mut StdRng,
+    seed: Option<u64>,
+    local: &'a mut Option<StdRng>,
+) -> &'a mut StdRng {
+    match seed {
+        Some(sd) => local.insert(StdRng::seed_from_u64(sd)),
+        None => engine_rng,
+    }
 }
 
 /// Run `$body` with `$s` bound to the state of whatever dtype `$state`
@@ -2232,23 +2231,40 @@ impl PyStatevector {
     }
 
     /// Run `circuit` on `|0…0⟩` (dispatches automatically between the SIMD
-    /// qubit engine and the native mixed-dimension engine).
+    /// qubit engine and the native mixed-dimension engine), optionally
+    /// following a noisy trajectory under `noise`.
     #[staticmethod]
-    #[pyo3(signature = (circuit, seed=None, dtype="complex"))]
+    #[pyo3(signature = (circuit, seed=None, dtype="complex", noise=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         seed: Option<u64>,
         dtype: &str,
+        noise: Option<PyRef<'_, density::PyNoiseModel>>,
     ) -> PyResult<Self> {
         let dt = DType::parse(dtype)?;
         let circ = &circuit.inner;
+        let mut rng = rng_from_seed(seed);
         if circ.is_qubit_only() {
+            if let Some(noise) = noise {
+                let nm = &noise.inner;
+                let state = by_dtype!(State, dt, T => {
+                    let mut st = DenseState::<T>::zero(circ.n_qubits());
+                    py.detach(|| st.run_noisy(circ, nm, &mut rng)).map_err(to_py_err)?;
+                    st
+                });
+                return Ok(Self::wrap(state, rng));
+            }
             let state = by_dtype!(State, dt, T => py
                 .detach(|| DenseState::<T>::try_from_circuit(circ))
                 .map_err(to_py_err)?);
-            Ok(Self::wrap(state, rng_from_seed(seed)))
+            Ok(Self::wrap(state, rng))
         } else {
+            if noise.is_some() {
+                return Err(PyValueError::new_err(
+                    "NoiseModel is only supported on qubit (d=2) states and circuits",
+                ));
+            }
             if dt != DType::Complex {
                 return Err(PyValueError::new_err(format!(
                     "mixed-dimension Statevector currently supports dtype='complex128' only, got '{}'",
@@ -2258,7 +2274,7 @@ impl PyStatevector {
             let sv = py
                 .detach(|| QuditStatevector::from_circuit(circ))
                 .map_err(to_py_err)?;
-            Ok(Self::wrap_qudit(sv, rng_from_seed(seed)))
+            Ok(Self::wrap_qudit(sv, rng))
         }
     }
 
@@ -2541,7 +2557,7 @@ impl PyStatevector {
         };
         if let Some(noise) = noise {
             let (noise, rng) = (&noise.inner, &mut self.rng);
-            let bits = dispatch!(State, state, s => py.detach(|| s.run_noisy_trajectory(circ, noise, rng)))
+            let bits = dispatch!(State, state, s => py.detach(|| s.run_noisy(circ, noise, rng)))
                 .map_err(to_py_err)?;
             return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
         }
@@ -2558,13 +2574,14 @@ impl PyStatevector {
     /// Run `circuit` from this state `shots` times and count the final
     /// classical outcomes. Returns `dict[str, int]` (bitstrings) for qubit
     /// states and `dict[tuple[int, ...], int]` for mixed-dimension states.
-    #[pyo3(signature = (circuit, shots, noise=None))]
+    #[pyo3(signature = (circuit, shots, noise=None, seed=None))]
     fn sample_circuit<'py>(
         &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
         shots: usize,
         noise: Option<PyRef<'_, density::PyNoiseModel>>,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let circ = &circuit.inner;
         if matches!(self.state, SvInner::Qudit(_)) || !circ.is_qubit_only() {
@@ -2574,23 +2591,24 @@ impl PyStatevector {
                 ));
             }
             let q = self.state.to_qudit();
-            let seed: u64 = self.rng.random();
+            let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
             let rows = py
-                .detach(|| q.sample_circuit(circ, shots, seed))
+                .detach(|| q.sample_circuit(circ, shots, sd))
                 .map_err(to_py_err)?;
             return qudit::qudit_clval_counts(py, rows);
         }
         let SvInner::Qubit(ref state) = self.state else {
             unreachable!()
         };
-        let rng = &mut self.rng;
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
         let counts = match noise {
             Some(noise) => {
                 let noise = &noise.inner;
-                dispatch!(State, state, s => py.detach(|| s.sample_noisy_counts(circ, noise, shots, rng)))
+                dispatch!(State, state, s => py.detach(|| s.sample_noisy(circ, noise, shots, rng)))
             }
             None => {
-                dispatch!(State, state, s => py.detach(|| s.sample_circuit_counts(circ, shots, rng)))
+                dispatch!(State, state, s => py.detach(|| s.sample_circuit(circ, shots, rng)))
             }
         }
         .map_err(to_py_err)?;
@@ -2746,11 +2764,6 @@ impl PyStatevector {
                 Ok(PyArray1::from_vec(py, vals).into_any().unbind())
             }
         }
-    }
-
-    /// `H|ψ⟩` as a new, generally unnormalised, statevector.
-    fn apply_pauli_sum(&self, py: Python<'_>, hamiltonian: Observable) -> PyResult<Self> {
-        self.apply_operator(py, hamiltonian)
     }
 
     /// Apply any linear operator (`PauliSum`, `SparseOperator`, `Operator`, or
@@ -3113,24 +3126,22 @@ impl PyStatevector {
 
     /// Counts keyed by bitstring (for qubit states, most significant qubit first)
     /// or by outcome tuple `(p_0, ..., p_{n-1})` (for mixed-dimension states).
+    #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         match &self.state {
             SvInner::Qubit(s) => {
-                let n = self.n_qubits();
-                let rng = &mut self.rng;
+                let mut local_rng = None;
+                let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
                 let counts = dispatch!(State, s, x => py.detach(|| x.sample_counts(shots, rng)));
-                let dict = PyDict::new(py);
-                for (index, count) in counts {
-                    dict.set_item(format!("{index:0n$b}"), count)?;
-                }
-                Ok(dict)
+                clbit_string_counts(py, counts)
             }
             SvInner::Qudit(q) => {
-                let sd: u64 = self.rng.random();
+                let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
                 let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
                 let mut counts: std::collections::BTreeMap<Vec<usize>, usize> =
                     std::collections::BTreeMap::new();
@@ -3194,14 +3205,41 @@ impl PyStatevector {
         }
     }
 
-    /// Apply one stochastic jump from a single-site `d × d` Kraus channel `{K_m}`
-    /// on `site`, returning the sampled Kraus index `m`.
-    fn apply_kraus(
+    /// Apply one stochastic quantum jump from a `Channel` (for qubit states)
+    /// or a sequence of single-site `d × d` Kraus matrices on `qubits` (an
+    /// `int` site or sequence of qubit indices), returning the sampled Kraus
+    /// index `m`.
+    fn apply_channel(
         &mut self,
         py: Python<'_>,
-        site: usize,
-        kraus: &Bound<'_, PySequence>,
+        channel: &Bound<'_, PyAny>,
+        qubits: &Bound<'_, PyAny>,
     ) -> PyResult<usize> {
+        let sites: Vec<usize> = if let Ok(q) = qubits.extract::<usize>() {
+            vec![q]
+        } else {
+            qubits.extract::<Vec<usize>>()?
+        };
+        if let Ok(ch) = channel.extract::<PyRef<'_, density::PyChannel>>() {
+            let ch_ref = &ch.inner;
+            if let SvInner::Qubit(ref mut state) = self.state {
+                let rng = &mut self.rng;
+                return dispatch!(State, state, s => py.detach(|| s.apply_channel(ch_ref, &sites, rng)))
+                    .map_err(to_py_err);
+            }
+            return Err(PyValueError::new_err(
+                "Channel is only supported on qubit (d=2) Statevectors; pass a sequence of \
+                 d × d Kraus matrices for mixed-dimension sites",
+            ));
+        }
+        if sites.len() != 1 {
+            return Err(PyValueError::new_err(
+                "a sequence of raw Kraus matrices acts on a single site; pass a Channel for \
+                 multi-qubit channels",
+            ));
+        }
+        let site = sites[0];
+        let kraus = channel.cast::<PySequence>()?;
         let q = self.state.promote_to_qudit();
         let d = *q
             .dims()

@@ -524,33 +524,8 @@ impl rand::RngCore for ChunkRng {
 
 /// Sample a static Clifford circuit (optionally with Pauli noise + readout
 /// error) using 256-shot SIMD-packed Pauli-frame propagation in parallel,
-/// returning `u64`-packed counts (for `n_clbits <= 64`).
-pub(crate) fn sample_pauli_frame(
-    initial: &StabilizerState,
-    circuit: &Circuit,
-    noise: Option<&PreparedPauliNoise>,
-    shots: usize,
-    rng: &mut impl Rng,
-) -> Result<BTreeMap<u64, usize>, Error> {
-    if circuit.n_clbits() > 64 {
-        return Err(Error::InvalidArgument(
-            "u64 outcome counts need at most 64 classical bits; use sample_circuit_counts for arbitrary width".into(),
-        ));
-    }
-    let keys = sample_pauli_frame_keys(initial, circuit, noise, shots, rng)?;
-    Ok(keys
-        .into_iter()
-        .map(|(k, v)| match k {
-            crate::trajectory::BitKey::Small(u) => (u, v),
-            crate::trajectory::BitKey::Wide(_) => unreachable!("n_clbits <= 64"),
-        })
-        .collect())
-}
-
-/// Sample a static Clifford circuit (optionally with Pauli noise + readout
-/// error) using 256-shot SIMD-packed Pauli-frame propagation in parallel,
 /// returning bitstring counts (`bit 0` rightmost) for any number of classical bits.
-pub(crate) fn sample_pauli_frame_counts(
+pub(crate) fn sample_pauli_frame(
     initial: &StabilizerState,
     circuit: &Circuit,
     noise: Option<&PreparedPauliNoise>,

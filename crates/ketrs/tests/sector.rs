@@ -213,8 +213,8 @@ fn sampling_returns_full_basis_states() {
     let mut state = SectorStatevector::basis_state(basis, 0b0101).unwrap();
     state.run(&circ).unwrap();
     let mut rng = rand::rngs::StdRng::seed_from_u64(1);
-    for (j, _) in state.sample_counts(500, &mut rng) {
-        assert_eq!(j.count_ones(), 2, "{j:b}");
+    for (bits, _) in state.sample_counts(500, &mut rng) {
+        assert_eq!(bits.bytes().filter(|&b| b == b'1').count(), 2, "{bits}");
     }
     let dense = state.to_dense();
     let roundtrip = SectorStatevector::from_dense(state.basis().clone(), &dense).unwrap();

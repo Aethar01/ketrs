@@ -332,7 +332,10 @@ fn openqasm2_programs() {
     let counts = Statevector::zero(2)
         .sample_circuit(&circ, 500, &mut StdRng::seed_from_u64(1))
         .unwrap();
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b00, 0b11]);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["00", "11"]
+    );
 }
 
 #[test]
@@ -740,9 +743,9 @@ fn classical_assignments() {
         .unwrap();
     // Bits: c[0..3], done, copy. c[0] and not c[1] gives 1 1 1; otherwise
     // c[0] is cleared and c[1] kept.
-    let mut keys: Vec<u64> = counts.keys().copied().collect();
+    let mut keys: Vec<&str> = counts.keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, [0b01000, 0b01010, 0b11111]);
+    assert_eq!(keys, ["01000", "01010", "11111"]);
     assert_eq!(qasm::parse(&circ.to_qasm().unwrap()).unwrap(), circ);
 }
 

@@ -388,9 +388,7 @@ fn complete_dephasing_zero_diagonals_in_tiled_kernels() {
     };
     let mut rng = StdRng::seed_from_u64(42);
     let mut real_state = RealStatevector::zero(n_real);
-    real_state
-        .run_noisy_trajectory(&real_circ, &noise, &mut rng)
-        .unwrap();
+    real_state.run_noisy(&real_circ, &noise, &mut rng).unwrap();
     assert!(real_state.amplitudes().iter().all(|a| a.is_finite()));
     assert!((real_state.norm_sqr() - 1.0).abs() < 1e-12);
     assert!((real_state.amplitudes()[1] - 1.0).abs() < 1e-12);

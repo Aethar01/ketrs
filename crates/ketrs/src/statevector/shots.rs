@@ -21,9 +21,8 @@ impl<T: Scalar> DenseState<T> {
         trajectory::run_trajectory(self, circuit, rng)
     }
 
-    /// Run `circuit` from this state `shots` times, returning how often each
-    /// final value of the classical bits occurred, as an integer with
-    /// classical bit 0 least significant.
+    /// Run `circuit` from this state `shots` times, returning bitstring counts
+    /// (`bit 0` rightmost) for any number of classical bits.
     ///
     /// Shots share their simulation until a measurement or reset whose
     /// outcome is random, where they split between its outcomes by a
@@ -36,19 +35,8 @@ impl<T: Scalar> DenseState<T> {
         circuit: &Circuit,
         shots: usize,
         rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        trajectory::sample_circuit(self, circuit, shots, rng)
-    }
-
-    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_circuit_counts(
-        &self,
-        circuit: &Circuit,
-        shots: usize,
-        rng: &mut impl Rng,
     ) -> Result<BTreeMap<String, usize>, Error> {
-        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+        trajectory::sample_circuit(self, circuit, shots, rng)
     }
 }
 

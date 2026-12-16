@@ -278,7 +278,7 @@ sector = ketrs.SectorBasis(n_qubits=12, constraints=[(range(12), 6)])  # half fi
 # ground = ketrs.lowest_eigenstates(H_conserving, n_qubits=12, k=1, sector=sector)[0]
 ```
 
-Need a general sparse Hermitian operator that isn't compact as a Pauli sum? Pass a `ketrs.SparseOperator.from_scipy(csr_matrix)` anywhere `Statevector.expectation`, `apply_pauli_sum`, or `evolve` expects a Hamiltonian.
+Need a general sparse Hermitian operator that isn't compact as a Pauli sum? Pass a `ketrs.SparseOperator.from_scipy(csr_matrix)` anywhere `Statevector.expectation`, `apply_operator`, or `evolve` expects a Hamiltonian.
 
 ### 6. Noise models & dynamic circuits
 

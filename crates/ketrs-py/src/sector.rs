@@ -2,7 +2,7 @@
 
 use super::{
     DType, Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner,
-    maybe_lower_circuit, rng_from_seed, to_py_err,
+    clbit_string_counts, maybe_lower_circuit, pick_rng, rng_from_seed, to_py_err,
 };
 use ketrs::statevector::Eigenstate;
 use ketrs::{
@@ -320,11 +320,6 @@ impl PySectorStatevector {
         }
     }
 
-    /// `H|ψ⟩`; `H` must conserve the sector.
-    fn apply_pauli_sum(&self, py: Python<'_>, hamiltonian: Observable) -> PyResult<Self> {
-        self.apply_operator(py, hamiltonian)
-    }
-
     /// Apply a sector-conserving linear operator to this state, returning `H|ψ⟩`.
     fn apply_operator(&self, py: Python<'_>, operator: Observable) -> PyResult<Self> {
         let sum = operator.into_sum()?;
@@ -371,18 +366,17 @@ impl PySectorStatevector {
     }
 
     /// Counts keyed by bitstring, most significant qubit first.
+    #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let n = self.n_qubits();
         let Self { state, rng } = self;
-        let counts = dispatch!(Kind, state, s => py.detach(|| s.sample_counts(shots, rng)));
-        let dict = PyDict::new(py);
-        for (index, count) in counts {
-            dict.set_item(format!("{index:0n$b}"), count)?;
-        }
-        Ok(dict)
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let counts = dispatch!(Kind, state, s => py.detach(|| s.sample_counts(shots, r)));
+        clbit_string_counts(py, counts)
     }
 }

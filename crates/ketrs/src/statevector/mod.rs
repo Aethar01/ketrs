@@ -165,6 +165,10 @@ impl<T: Scalar> DenseState<T> {
         self.n_qubits += 1;
     }
 
+    pub(crate) fn amplitudes_mut(&mut self) -> &mut [T] {
+        &mut self.amps
+    }
+
     /// Apply one operation.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         if let Operation::Repeat { body, count } = op {

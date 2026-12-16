@@ -203,13 +203,16 @@ impl<T: Scalar> DenseState<T> {
         samples
     }
 
-    /// As [`sample`](Self::sample), tallied into counts per basis state.
-    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<usize, usize> {
-        let mut counts = BTreeMap::new();
+    /// As [`sample`](Self::sample), tallied into bitstring counts (`qubit 0` rightmost).
+    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<String, usize> {
+        let n = self.n_qubits;
+        let mut raw = BTreeMap::new();
         for index in self.sample(shots, rng) {
-            *counts.entry(index).or_insert(0) += 1;
+            *raw.entry(index).or_insert(0) += 1;
         }
-        counts
+        raw.into_iter()
+            .map(|(index, count)| (format!("{index:0n$b}"), count))
+            .collect()
     }
 
     /// Measure `qubit` in the computational basis, collapsing the state.

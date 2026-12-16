@@ -31,7 +31,7 @@ impl<T: Scalar> DenseState<T> {
     /// measurement's readout. Returns the classical bits.
     ///
     /// Fails for channels with complex Kraus operators on a real state.
-    pub fn run_noisy_trajectory(
+    pub fn run_noisy(
         &mut self,
         circuit: &Circuit,
         noise: &NoiseModel,
@@ -48,26 +48,9 @@ impl<T: Scalar> DenseState<T> {
     }
 
     /// Counts of the classical bits over `shots` noisy trajectories from
-    /// this state (see [`run_noisy_trajectory`](Self::run_noisy_trajectory)),
-    /// with classical bit 0 least significant.
+    /// this state (see [`run_noisy`](Self::run_noisy)), returning bitstring
+    /// keys (`bit 0` rightmost) for any number of classical bits.
     pub fn sample_noisy(
-        &self,
-        circuit: &Circuit,
-        noise: &NoiseModel,
-        shots: usize,
-        rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        noise.check()?;
-        let noisy = Noisy {
-            state: self.clone(),
-            noise: PreparedNoise::new(noise),
-        };
-        trajectory::sample_circuit(&noisy, circuit, shots, rng)
-    }
-
-    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_noisy_counts(
         &self,
         circuit: &Circuit,
         noise: &NoiseModel,
@@ -79,7 +62,46 @@ impl<T: Scalar> DenseState<T> {
             state: self.clone(),
             noise: PreparedNoise::new(noise),
         };
-        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
+    }
+
+    /// Apply one stochastic quantum jump from `channel` on `qubits`,
+    /// renormalising the state and returning the sampled Kraus index.
+    pub fn apply_channel(
+        &mut self,
+        channel: &Channel,
+        qubits: &[usize],
+        rng: &mut impl Rng,
+    ) -> Result<usize, Error> {
+        if qubits.len() != channel.n_qubits() {
+            return Err(Error::InvalidArgument(format!(
+                "a {}-qubit channel applied to {} qubits",
+                channel.n_qubits(),
+                qubits.len()
+            )));
+        }
+        for (k, &q) in qubits.iter().enumerate() {
+            if q >= self.n_qubits {
+                return Err(Error::QubitOutOfRange {
+                    qubit: q,
+                    n_qubits: self.n_qubits,
+                });
+            }
+            if qubits[..k].contains(&q) {
+                return Err(Error::DuplicateQubit(q));
+            }
+        }
+        let kraus = channel.kraus();
+        let rho = self.reduced_density_matrix(qubits);
+        let probs: Vec<f64> = kraus.iter().map(|k| expectation(k, &rho)).collect();
+        let idx = choose_index(&probs, rng);
+        let inv = 1.0 / probs[idx].sqrt();
+        let scaled: Vec<C64> = kraus[idx].iter().map(|&x| x * inv).collect();
+        self.apply_steps(&[Step::Matrix {
+            qubits: qubits.to_vec(),
+            matrix: scaled,
+        }])?;
+        Ok(idx)
     }
 }
 

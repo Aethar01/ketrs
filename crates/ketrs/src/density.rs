@@ -10,15 +10,18 @@
 //! qubits. Memory is that of a statevector on twice as many qubits.
 
 use crate::circuit::{Circuit, Operation};
+use crate::classical::{Instruction, Piece};
 use crate::error::Error;
 use crate::fusion::local_matrix;
 use crate::gate::Gate;
 use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary, diagonal_entry};
 use crate::statevector::{Statevector, Step};
+use crate::trajectory::{self, BitKey, Trajectory};
 use num_complex::Complex64 as C64;
 use rand::Rng;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 const ZERO: C64 = C64::new(0.0, 0.0);
 const ONE: C64 = C64::new(1.0, 0.0);
@@ -588,6 +591,195 @@ impl DensityMatrix {
             .collect()
     }
 
+    /// As [`sample`](Self::sample), tallied into bitstring counts (`qubit 0` rightmost).
+    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<String, usize> {
+        let n = self.n_qubits;
+        let mut raw = BTreeMap::new();
+        for index in self.sample(shots, rng) {
+            *raw.entry(index).or_insert(0) += 1;
+        }
+        raw.into_iter()
+            .map(|(index, count)| (format!("{index:0n$b}"), count))
+            .collect()
+    }
+
+    /// Weights `(weight_of_1, total_weight)` for measuring `qubit`.
+    fn qubit_weights(&self, qubit: usize) -> Result<(f64, f64), Error> {
+        if qubit >= self.n_qubits {
+            return Err(Error::QubitOutOfRange {
+                qubit,
+                n_qubits: self.n_qubits,
+            });
+        }
+        let dim = self.dim();
+        let bit = 1usize << qubit;
+        let (mut one, mut total) = (0.0, 0.0);
+        for i in 0..dim {
+            let p = self.element(i, i).re.max(0.0);
+            total += p;
+            if i & bit != 0 {
+                one += p;
+            }
+        }
+        Ok((one, total))
+    }
+
+    /// Project `ρ → P_b ρ P_b / Tr(P_b ρ)` for `qubit` and `outcome`.
+    fn collapse(&mut self, qubit: usize, outcome: bool, (one, total): (f64, f64)) {
+        let dim = self.dim();
+        let bit = 1usize << qubit;
+        let prob = if outcome { one } else { total - one };
+        let inv = if prob > 0.0 { 1.0 / prob } else { 0.0 };
+        let amps = self.vec.amplitudes_mut();
+        for j in 0..dim {
+            let j_match = (j & bit != 0) == outcome;
+            let col = &mut amps[j * dim..(j + 1) * dim];
+            if !j_match {
+                col.fill(ZERO);
+            } else {
+                for (i, v) in col.iter_mut().enumerate() {
+                    if (i & bit != 0) == outcome {
+                        *v *= inv;
+                    } else {
+                        *v = ZERO;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measure `qubit` in the computational basis, collapsing `ρ`.
+    pub fn measure(&mut self, qubit: usize, rng: &mut impl Rng) -> Result<bool, Error> {
+        let weights = self.qubit_weights(qubit)?;
+        let outcome = rng.random::<f64>() * weights.1 < weights.0;
+        self.collapse(qubit, outcome, weights);
+        Ok(outcome)
+    }
+
+    /// Run a circuit (which may include measurements, resets, and classical
+    /// control flow) following one random history, optionally with `noise`.
+    /// Returns the final classical bits.
+    pub fn run_trajectory(
+        &mut self,
+        circuit: &Circuit,
+        noise: Option<&NoiseModel>,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<bool>, Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
+        match noise {
+            None => trajectory::run_trajectory(self, circuit, rng),
+            Some(noise) => {
+                noise.check()?;
+                let mut noisy = NoisyDensityMatrixReadout {
+                    state: std::mem::replace(self, DensityMatrix::zero(0)),
+                    noise,
+                };
+                let res = trajectory::run_trajectory(&mut noisy, circuit, rng);
+                *self = noisy.state;
+                res
+            }
+        }
+    }
+
+    /// Run `circuit` from this density matrix `shots` times, returning
+    /// bitstring counts (`bit 0` rightmost) for any number of classical bits.
+    pub fn sample_circuit(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
+        trajectory::sample_circuit(self, circuit, shots, rng)
+    }
+
+    /// Run `circuit` from this density matrix `shots` times with `noise`
+    /// (including readout error), returning bitstring counts (`bit 0` rightmost)
+    /// for any number of classical bits.
+    pub fn sample_noisy(
+        &self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        circuit.check_qubit_only("DensityMatrix")?;
+        noise.check()?;
+        if noise.readout.is_none() {
+            let noisy = NoisyDensityMatrix {
+                state: self.clone(),
+                noise,
+            };
+            return trajectory::sample_circuit(&noisy, circuit, shots, rng);
+        }
+        // Fast path for static circuits (gates followed only by terminal
+        // measurements/assignments): evolve `ρ` once, then sample + apply readout flips.
+        let pieces = circuit.pieces();
+        let (leading_gates, tail_pieces) = match pieces.first() {
+            Some(Piece::Gates(g)) => (Some(g), &pieces[1..]),
+            _ => (None, pieces.as_slice()),
+        };
+        let is_tail_only = tail_pieces.iter().all(|p| {
+            matches!(
+                p,
+                Piece::Instruction(Instruction::Measure { .. } | Instruction::Assign { .. })
+            )
+        });
+        if is_tail_only {
+            if circuit.n_qubits() != self.n_qubits {
+                return Err(Error::QubitCountMismatch {
+                    expected: self.n_qubits,
+                    found: circuit.n_qubits(),
+                });
+            }
+            if circuit.n_parameters() > 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "circuit has {} unbound parameters; call bind first",
+                    circuit.n_parameters()
+                )));
+            }
+            let mut rho = self.clone();
+            if let Some(gates) = leading_gates {
+                rho.run_noisy(gates, noise)?;
+            }
+            let [p10, p01] = noise.readout.unwrap();
+            let n_clbits = circuit.n_clbits();
+            let samples = rho.sample(shots, rng);
+            let mut clbits = vec![false; n_clbits];
+            let mut key_counts: BTreeMap<BitKey, usize> = BTreeMap::new();
+            for basis in samples {
+                clbits.fill(false);
+                for piece in tail_pieces {
+                    match piece {
+                        Piece::Instruction(Instruction::Measure { qubit, clbit }) => {
+                            let mut bit = (basis >> *qubit) & 1 != 0;
+                            let flip = if bit { p01 } else { p10 };
+                            if flip > 0.0 && rng.random::<f64>() < flip {
+                                bit = !bit;
+                            }
+                            clbits[*clbit] = bit;
+                        }
+                        Piece::Instruction(Instruction::Assign { clbit, value }) => {
+                            clbits[*clbit] = value.holds(&clbits);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                *key_counts.entry(BitKey::from_clbits(&clbits)).or_insert(0) += 1;
+            }
+            return Ok(key_counts
+                .into_iter()
+                .map(|(k, v)| (k.to_bitstring(n_clbits), v))
+                .collect());
+        }
+        // Dynamic circuit with readout error: run per-shot noisy trajectories on ρ.
+        let noisy = NoisyDensityMatrixReadout {
+            state: self.clone(),
+            noise,
+        };
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
+    }
+
     /// Apply every gate of `circuit` (unitary, bound, of the same width):
     /// `ρ → UρU†`.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
@@ -831,4 +1023,174 @@ fn push_doubled_ops(doubled: &mut Circuit, circuit: &Circuit, n: usize) -> Resul
         }
     }
     Ok(())
+}
+
+impl Trajectory for DensityMatrix {
+    fn n_qubits(&self) -> usize {
+        self.n_qubits
+    }
+
+    fn state_bytes(&self) -> usize {
+        self.vec
+            .amplitudes()
+            .len()
+            .saturating_mul(std::mem::size_of::<C64>())
+    }
+
+    fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
+        self.run(gates)
+    }
+
+    fn measure_qubit<R: Rng>(&mut self, qubit: usize, rng: &mut R) -> Result<bool, Error> {
+        self.measure(qubit, rng)
+    }
+
+    fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
+        DensityMatrix::qubit_weights(self, qubit)
+    }
+
+    fn collapse(&mut self, qubit: usize, outcome: bool, weights: (f64, f64)) -> Result<(), Error> {
+        if qubit >= self.n_qubits {
+            return Err(Error::QubitOutOfRange {
+                qubit,
+                n_qubits: self.n_qubits,
+            });
+        }
+        DensityMatrix::collapse(self, qubit, outcome, weights);
+        Ok(())
+    }
+
+    fn duplicate(&self) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+
+    fn sample_qubits<R: Rng>(
+        &mut self,
+        shots: usize,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<Vec<u64>, Error> {
+        for &q in qubits {
+            if q >= self.n_qubits {
+                return Err(Error::QubitOutOfRange {
+                    qubit: q,
+                    n_qubits: self.n_qubits,
+                });
+            }
+        }
+        Ok(self
+            .sample(shots, rng)
+            .into_iter()
+            .map(|basis| {
+                qubits
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (k, &q)| acc | (((basis >> q) as u64 & 1) << k))
+            })
+            .collect())
+    }
+}
+
+/// Deterministic noisy density-matrix evolution (no readout flips), so
+/// `sample_circuit` shares every distinct measurement history once.
+#[derive(Clone)]
+struct NoisyDensityMatrix<'a> {
+    state: DensityMatrix,
+    noise: &'a NoiseModel,
+}
+
+impl Trajectory for NoisyDensityMatrix<'_> {
+    const DETERMINISTIC: bool = true;
+
+    fn n_qubits(&self) -> usize {
+        self.state.n_qubits
+    }
+
+    fn state_bytes(&self) -> usize {
+        self.state.state_bytes()
+    }
+
+    fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
+        self.state.run_noisy(gates, self.noise)
+    }
+
+    fn measure_qubit<R: Rng>(&mut self, qubit: usize, rng: &mut R) -> Result<bool, Error> {
+        self.state.measure(qubit, rng)
+    }
+
+    fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
+        self.state.qubit_weights(qubit)
+    }
+
+    fn collapse(&mut self, qubit: usize, outcome: bool, weights: (f64, f64)) -> Result<(), Error> {
+        Trajectory::collapse(&mut self.state, qubit, outcome, weights)
+    }
+
+    fn duplicate(&self) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+
+    fn sample_qubits<R: Rng>(
+        &mut self,
+        shots: usize,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<Vec<u64>, Error> {
+        Trajectory::sample_qubits(&mut self.state, shots, qubits, rng)
+    }
+}
+
+/// Per-shot noisy density-matrix trajectory for dynamic circuits with readout error.
+#[derive(Clone)]
+struct NoisyDensityMatrixReadout<'a> {
+    state: DensityMatrix,
+    noise: &'a NoiseModel,
+}
+
+impl Trajectory for NoisyDensityMatrixReadout<'_> {
+    const DETERMINISTIC: bool = false;
+
+    fn n_qubits(&self) -> usize {
+        self.state.n_qubits
+    }
+
+    fn state_bytes(&self) -> usize {
+        self.state.state_bytes()
+    }
+
+    fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
+        self.state.run_noisy(gates, self.noise)
+    }
+
+    fn measure_qubit<R: Rng>(&mut self, qubit: usize, rng: &mut R) -> Result<bool, Error> {
+        self.state.measure(qubit, rng)
+    }
+
+    fn record<R: Rng>(&self, outcome: bool, rng: &mut R) -> bool {
+        match self.noise.readout {
+            Some(p) if rng.random::<f64>() < p[outcome as usize] => !outcome,
+            _ => outcome,
+        }
+    }
+
+    fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
+        self.state.qubit_weights(qubit)
+    }
+
+    fn collapse(&mut self, qubit: usize, outcome: bool, weights: (f64, f64)) -> Result<(), Error> {
+        Trajectory::collapse(&mut self.state, qubit, outcome, weights)
+    }
+
+    fn duplicate(&self) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+
+    fn sample_qubits<R: Rng>(
+        &mut self,
+        shots: usize,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<Vec<u64>, Error> {
+        Trajectory::sample_qubits(&mut self.state, shots, qubits, rng)
+    }
 }

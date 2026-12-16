@@ -245,11 +245,12 @@ fn noisy_pauli_frame_matches_density_matrix() {
         .unwrap();
 
     for (state_idx, &want) in exact_probs.iter().enumerate() {
-        let got = *counts.get(&(state_idx as u64)).unwrap_or(&0) as f64 / shots as f64;
+        let key = format!("{state_idx:03b}");
+        let got = *counts.get(&key).unwrap_or(&0) as f64 / shots as f64;
         let se = (want * (1.0 - want) / shots as f64).sqrt().max(1e-3);
         assert!(
             (got - want).abs() < 4.5 * se,
-            "state {state_idx:03b}: got={got:.4}, want={want:.4}, se={se:.4}"
+            "state {key}: got={got:.4}, want={want:.4}, se={se:.4}"
         );
     }
 }
@@ -268,11 +269,11 @@ fn mid_circuit_reset_and_dynamic_teleportation() {
     let counts = StabilizerState::zero(2)
         .sample_circuit(&reset_circ, 4000, &mut rng)
         .unwrap();
-    // bit 0 must always be 0; bit 1 is ~50/50 (keys 0b00 and 0b10).
-    assert_eq!(*counts.get(&0b01).unwrap_or(&0), 0);
-    assert_eq!(*counts.get(&0b11).unwrap_or(&0), 0);
-    let c00 = *counts.get(&0b00).unwrap_or(&0);
-    let c10 = *counts.get(&0b10).unwrap_or(&0);
+    // bit 0 must always be 0; bit 1 is ~50/50 (keys "00" and "10").
+    assert_eq!(*counts.get("01").unwrap_or(&0), 0);
+    assert_eq!(*counts.get("11").unwrap_or(&0), 0);
+    let c00 = *counts.get("00").unwrap_or(&0);
+    let c10 = *counts.get("10").unwrap_or(&0);
     assert_eq!(c00 + c10, 4000);
     assert!((c00 as f64 - 2000.0).abs() < 150.0);
 
@@ -312,7 +313,7 @@ fn mid_circuit_reset_and_dynamic_teleportation() {
         .unwrap();
     let total_ones: usize = counts
         .iter()
-        .filter(|&(&bits, _)| (bits >> 2) & 1 == 1)
+        .filter(|(bits, _)| bits.starts_with('1'))
         .map(|(_, &c)| c)
         .sum();
     assert_eq!(total_ones, 1000, "teleported |1⟩ must always read 1");
@@ -390,11 +391,12 @@ fn large_1000_qubit_ghz_stabilizer_scales_cleanly() {
         .sample_circuit(&mid, 20_000, &mut r2)
         .unwrap();
     for bits in 0..4u64 {
-        let p_stab = *c_stab.get(&bits).unwrap_or(&0) as f64 / 20_000.0;
-        let p_sv = *c_sv.get(&bits).unwrap_or(&0) as f64 / 20_000.0;
+        let key = format!("{bits:02b}");
+        let p_stab = *c_stab.get(&key).unwrap_or(&0) as f64 / 20_000.0;
+        let p_sv = *c_sv.get(&key).unwrap_or(&0) as f64 / 20_000.0;
         assert!(
             (p_stab - p_sv).abs() < 0.025,
-            "mid-circuit bits={bits:02b}: stab={p_stab:.4} vs sv={p_sv:.4}"
+            "mid-circuit bits={key}: stab={p_stab:.4} vs sv={p_sv:.4}"
         );
     }
 }

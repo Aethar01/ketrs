@@ -198,36 +198,11 @@ impl BitKey {
         }
         s
     }
-
-    fn as_u64(&self) -> u64 {
-        match self {
-            BitKey::Small(v) => *v,
-            BitKey::Wide(_) => unreachable!("as_u64 only called when n_clbits <= 64"),
-        }
-    }
-}
-
-/// Run `circuit` from `engine`'s state `shots` times, counting each final
-/// value of the classical bits (classical bit 0 least significant).
-pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
-    engine: &E,
-    circuit: &Circuit,
-    shots: usize,
-    rng: &mut R,
-) -> Result<BTreeMap<u64, usize>, Error> {
-    check_runnable(engine, circuit)?;
-    if circuit.n_clbits() > 64 {
-        return Err(Error::InvalidArgument(
-            "u64 outcome counts need at most 64 classical bits; use sample_circuit_counts for arbitrary width".into(),
-        ));
-    }
-    let keys = sample_circuit_keys(engine, circuit, shots, rng)?;
-    Ok(keys.into_iter().map(|(k, v)| (k.as_u64(), v)).collect())
 }
 
 /// Run `circuit` from `engine`'s state `shots` times, returning bitstring
 /// counts (`bit 0` rightmost) for any number of classical bits.
-pub(crate) fn sample_circuit_counts<E: Trajectory, R: Rng>(
+pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
     engine: &E,
     circuit: &Circuit,
     shots: usize,

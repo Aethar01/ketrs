@@ -615,11 +615,11 @@ def test_cv_unified_api_auto_cutoff_and_run_cv():
 
     bm = ketrs.BosonicMps(2, cutoff=10)
     assert bm.run(c_u) is None
-    assert bm.bond_dimensions == bm.bond_dims
+    assert len(bm.bond_dimensions) == 1
 
     fdm = ketrs.FockDensityMatrix(2, cutoff=10)
     assert fdm.run(c_u) is None
-    np.testing.assert_allclose(fdm.to_matrix(), fdm.matrix(), atol=1e-15)
+    assert fdm.to_matrix().shape == (100, 100)
 
     gm = ketrs.GaussianMixture(2)
     assert gm.run(c_u) is None

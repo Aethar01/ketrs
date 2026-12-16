@@ -915,33 +915,22 @@ impl Mps {
         trajectory::run_trajectory(self, circuit, rng)
     }
 
-    /// Run `circuit` from this state `shots` times and count the final
-    /// classical bits (bit 0 least significant); see
+    /// Run `circuit` from this state `shots` times, returning bitstring counts
+    /// (`bit 0` rightmost) for any number of classical bits; see
     /// [`DenseState::sample_circuit`](crate::DenseState::sample_circuit).
     pub fn sample_circuit(
         &self,
         circuit: &Circuit,
         shots: usize,
         rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        trajectory::sample_circuit(self, circuit, shots, rng)
-    }
-
-    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_circuit_counts(
-        &self,
-        circuit: &Circuit,
-        shots: usize,
-        rng: &mut impl Rng,
     ) -> Result<BTreeMap<String, usize>, Error> {
-        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+        trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
     /// Run `circuit` (which may measure, reset, and branch) following one
     /// noisy trajectory on this MPS with `noise` after every gate and on every
     /// measurement's readout. Returns the classical bits.
-    pub fn run_noisy_trajectory(
+    pub fn run_noisy(
         &mut self,
         circuit: &Circuit,
         noise: &crate::density::NoiseModel,
@@ -959,28 +948,9 @@ impl Mps {
         Ok(res)
     }
 
-    /// Run `circuit` from this MPS `shots` times with `noise`, counting final
-    /// classical bit outcomes (`n_clbits <= 64`).
+    /// Run `circuit` from this MPS `shots` times with `noise`, returning
+    /// bitstring counts (`bit 0` rightmost) for any number of classical bits.
     pub fn sample_noisy(
-        &self,
-        circuit: &Circuit,
-        noise: &crate::density::NoiseModel,
-        shots: usize,
-        rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        self.require_dense("noisy trajectories")?;
-        circuit.check_qubit_only("Mps")?;
-        noise.check()?;
-        let noisy = NoisyMps {
-            state: self.clone(),
-            noise: crate::statevector::noise::PreparedNoise::new(noise),
-        };
-        trajectory::sample_circuit(&noisy, circuit, shots, rng)
-    }
-
-    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_noisy_counts(
         &self,
         circuit: &Circuit,
         noise: &crate::density::NoiseModel,
@@ -994,7 +964,7 @@ impl Mps {
             state: self.clone(),
             noise: crate::statevector::noise::PreparedNoise::new(noise),
         };
-        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
     }
 
     /// Apply a general (possibly non-unitary) 2-qubit matrix `m` (bit 0 = `q0`,
@@ -1113,11 +1083,15 @@ impl Mps {
         }
     }
 
-    /// As [`sample`](Self::sample), tallied by basis state.
-    pub fn sample_counts(&mut self, shots: usize, rng: &mut impl Rng) -> BTreeMap<usize, usize> {
+    /// Tally `shots` bitstring samples (`qubit 0` rightmost) for chains of any length.
+    pub fn sample_counts(&mut self, shots: usize, rng: &mut impl Rng) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
-        for j in self.sample(shots, rng) {
-            *counts.entry(j).or_insert(0) += 1;
+        for bits in self.sample_bits(shots, rng) {
+            let mut key = String::with_capacity(bits.len());
+            for &b in bits.iter().rev() {
+                key.push(if b { '1' } else { '0' });
+            }
+            *counts.entry(key).or_insert(0) += 1;
         }
         counts
     }

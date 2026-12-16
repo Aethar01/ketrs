@@ -865,8 +865,8 @@ impl GpuStatevector {
         trajectory::run_trajectory(self, circuit, rng)
     }
 
-    /// Run `circuit` from this state `shots` times and count the final
-    /// classical bits (bit 0 least significant); see
+    /// Run `circuit` from this state `shots` times, returning bitstring counts
+    /// (`bit 0` rightmost) for any number of classical bits; see
     /// [`DenseState::sample_circuit`](crate::DenseState::sample_circuit).
     /// Each shot after the first measurement copies the state on the GPU.
     pub fn sample_circuit(
@@ -874,25 +874,14 @@ impl GpuStatevector {
         circuit: &Circuit,
         shots: usize,
         rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        trajectory::sample_circuit(self, circuit, shots, rng)
-    }
-
-    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_circuit_counts(
-        &self,
-        circuit: &Circuit,
-        shots: usize,
-        rng: &mut impl Rng,
     ) -> Result<BTreeMap<String, usize>, Error> {
-        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+        trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
     /// Run `circuit` (which may measure, reset, and branch) following one
     /// noisy trajectory on the GPU with `noise` after every gate and on every
     /// measurement's readout. Returns the classical bits.
-    pub fn run_noisy_trajectory(
+    pub fn run_noisy(
         &mut self,
         circuit: &Circuit,
         noise: &NoiseModel,
@@ -910,26 +899,9 @@ impl GpuStatevector {
     }
 
     /// Run `circuit` from this state `shots` times with `noise` on the GPU,
-    /// counting final classical bit outcomes (`n_clbits <= 64`).
+    /// returning bitstring counts (`bit 0` rightmost) for any number of
+    /// classical bits.
     pub fn sample_noisy(
-        &self,
-        circuit: &Circuit,
-        noise: &NoiseModel,
-        shots: usize,
-        rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        circuit.check_qubit_only("GpuStatevector")?;
-        noise.check()?;
-        let noisy = NoisyGpu {
-            state: self.try_clone()?,
-            noise: PreparedNoise::new(noise),
-        };
-        trajectory::sample_circuit(&noisy, circuit, shots, rng)
-    }
-
-    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_noisy_counts(
         &self,
         circuit: &Circuit,
         noise: &NoiseModel,
@@ -942,7 +914,7 @@ impl GpuStatevector {
             state: self.try_clone()?,
             noise: PreparedNoise::new(noise),
         };
-        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
     }
 
     /// Overwrite this state's GPU buffers with `source`'s (same layout).
@@ -1088,17 +1060,21 @@ impl GpuStatevector {
             .collect())
     }
 
-    /// As [`sample`](Self::sample), tallied by basis state.
+    /// As [`sample`](Self::sample), tallied into bitstring counts (`qubit 0` rightmost).
     pub fn sample_counts(
         &mut self,
         shots: usize,
         rng: &mut impl Rng,
-    ) -> Result<BTreeMap<usize, usize>, Error> {
-        let mut counts = BTreeMap::new();
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        let n = self.n_qubits;
+        let mut raw = BTreeMap::new();
         for j in self.sample(shots, rng)? {
-            *counts.entry(j).or_insert(0) += 1;
+            *raw.entry(j).or_insert(0) += 1;
         }
-        Ok(counts)
+        Ok(raw
+            .into_iter()
+            .map(|(index, count)| (format!("{index:0n$b}"), count))
+            .collect())
     }
 
     /// Ensure `params` and `output` hold at least `param_bytes` and

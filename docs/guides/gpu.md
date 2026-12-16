@@ -53,7 +53,7 @@ gpu_r32 = ketrs.GpuStatevector.from_circuit(real_circ, dtype="float32")
 
 ### GPU Hamiltonians, Adjoint Gradients & Noisy Trajectories
 
-Exact Krylov time evolution (`evolve`), Hamiltonian application (`apply_pauli_sum`), adjoint differentiation (`expectation_gradient`, `adjoint_gradient`), and quantum trajectories (`run(circuit, noise=...)`, `sample_circuit(circuit, shots, noise=...)` with Kraus/Pauli channels and readout error) all run natively on the GPU:
+Exact Krylov time evolution (`evolve`), Hamiltonian application (`apply_operator`), adjoint differentiation (`expectation_gradient`, `adjoint_gradient`), and quantum trajectories (`run(circuit, noise=...)`, `sample_circuit(circuit, shots, noise=...)` with Kraus/Pauli channels and readout error) all run natively on the GPU:
 
 ```python
 import ketrs

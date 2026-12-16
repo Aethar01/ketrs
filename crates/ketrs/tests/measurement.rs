@@ -73,9 +73,12 @@ fn sampling_bell_state() {
     let mut rng = StdRng::seed_from_u64(1);
     let shots = 10_000;
     let counts = bell().sample_counts(shots, &mut rng);
-    assert_eq!(counts.keys().copied().collect::<Vec<_>>(), [0b00, 0b11]);
+    assert_eq!(
+        counts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["00", "11"]
+    );
     // Binomial σ = 50; allow 5σ.
-    let zeros = counts[&0] as f64;
+    let zeros = counts["00"] as f64;
     assert!((zeros - 5000.0).abs() < 250.0, "{counts:?}");
 }
 

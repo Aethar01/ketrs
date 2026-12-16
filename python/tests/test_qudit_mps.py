@@ -73,7 +73,7 @@ def test_mpo_constructors_and_norm_balancing():
     assert mpo.n_sites == 4
     assert len(mpo) == 4
     assert mpo.site_dims == dims
-    assert len(mpo.bond_dims) == 3
+    assert len(mpo.bond_dimensions) == 3
     assert mpo.is_real
     assert mpo.nnz > 0
 
@@ -145,8 +145,8 @@ def test_mps_utilities_observables_sampling_and_zip_up():
     psi_cp = copy.deepcopy(psi)
     assert abs(psi.inner(psi_cp) - 1.0) < 1e-13
 
-    # Zip-up apply_mpo vs exact dense H @ psi.
-    hpsi = psi.apply_mpo(mpo, max_bond=64, cutoff=0.0)
+    # Zip-up apply_operator vs exact dense H @ psi.
+    hpsi = psi.apply_operator(mpo, max_bond=64, cutoff=0.0)
     assert hpsi.is_real
     np.testing.assert_allclose(
         hpsi.to_statevector().amplitudes(), h_mat @ psi.to_statevector().amplitudes(), atol=1e-11
@@ -556,7 +556,7 @@ def test_qudit_parametric_adjoint_gradients_and_dynamic_trajectories():
     k_decay = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype=np.complex128)
     k_jump = np.array([[0, 0, 0], [0, 0, 1], [0, 0, 0]], dtype=np.complex128)
     sv_k = ketrs.Statevector.product_state([3, 2], [2, 1], seed=7)
-    idx = sv_k.apply_kraus(0, [k_decay, k_jump])
+    idx = sv_k.apply_channel([k_decay, k_jump], 0)
     assert idx == 1
     probs = sv_k.local_probabilities()
     np.testing.assert_allclose(probs[0], [0.0, 1.0, 0.0], atol=1e-12)
@@ -596,7 +596,7 @@ def test_unified_discrete_api_and_lowest_eigenstates():
     assert dm_q.n_qubits == 3
     pmps_q = ketrs.PeriodicMPS.from_circuit(qc_mixed, encoding="binary")
     assert pmps_q.n_qubits == 3
-    assert pmps_q.bond_dims == pmps_q.bond_dimensions
+    assert len(pmps_q.bond_dimensions) == 3
 
     # SectorStatevector.from_circuit + apply_operator
     basis = ketrs.SectorBasis(2, [([0, 1], 1)])
@@ -605,13 +605,13 @@ def test_unified_discrete_api_and_lowest_eigenstates():
     applied = sec.apply_operator("ZZ")
     assert sec.inner(applied) == pytest.approx(-1.0, abs=1e-12)
 
-    # MPS.apply_operator + MPO.dims / bond_dimensions aliases
+    # MPS.apply_operator + MPO.dims / bond_dimensions
     mps = ketrs.MPS.from_circuit(bell, gpu=False)
     mps_z = mps.apply_operator("ZZ")
     assert mps.inner(mps_z) == pytest.approx(1.0, abs=1e-12)
     mpo = ketrs.MPO.from_local_terms([2, 3], one_site_ops={0: spin_z(2), 1: spin_z(3)})
     assert mpo.dims == [2, 3]
-    assert mpo.bond_dimensions == mpo.bond_dims
+    assert len(mpo.bond_dimensions) == 1
 
     # lowest_eigenstates: inferred n_qubits, SparseOperator, and mixed-dim Operator
     es_pauli = ketrs.lowest_eigenstates(ketrs.PauliSum([("ZZ", 1.0)]), k=2)
@@ -657,7 +657,7 @@ def test_review_regressions_statevector_mps_density_and_fusion():
     mps = ketrs.MPS(4, max_bond=16)
     H_q = ketrs.PauliSum([("XXII", 1.0), ("IXXI", 1.0), ("IIXX", 1.0), ("ZZII", 0.5)])
     mps.tdvp(H_q, 0.5, steps=4, max_bond=2)
-    assert max(mps.bond_dims) <= 2
+    assert max(mps.bond_dimensions) <= 2
     assert mps.max_bond == 16
 
     # 5. MPS.expectation(list) supports MPO and mixed Operator on qubit MPS

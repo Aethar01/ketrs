@@ -488,11 +488,15 @@ impl PeriodicMps {
             .collect()
     }
 
-    /// Tally `shots` samples by basis-state index.
-    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<usize, usize> {
+    /// Tally `shots` bitstring samples (`qubit 0` rightmost) for rings of any length.
+    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
-        for j in self.sample(shots, rng) {
-            *counts.entry(j).or_insert(0) += 1;
+        for bits in self.sample_bits(shots, rng) {
+            let mut key = String::with_capacity(bits.len());
+            for &b in bits.iter().rev() {
+                key.push(if b { '1' } else { '0' });
+            }
+            *counts.entry(key).or_insert(0) += 1;
         }
         counts
     }

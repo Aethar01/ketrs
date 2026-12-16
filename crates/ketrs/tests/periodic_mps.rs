@@ -826,8 +826,8 @@ fn periodic_projection_and_sampling_match_statevector() {
     let mut rng = StdRng::seed_from_u64(5);
     let counts = pmps_ghz.sample_counts(100, &mut rng);
     assert_eq!(
-        counts.keys().copied().collect::<Vec<_>>(),
-        vec![0, (1usize << n) - 1]
+        counts.keys().cloned().collect::<Vec<_>>(),
+        vec!["0".repeat(n), "1".repeat(n)]
     );
 }
 

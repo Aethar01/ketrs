@@ -49,7 +49,7 @@ z_profile = mps.expectation(z_ops)
 state_copy = mps.copy()
 p0 = state_copy.project(0, 0)
 
-# Exact sampling (up to 64 qubits for sample_counts)
+# Exact sampling (works for chains of any length)
 counts = mps.sample_counts(1000)
 ```
 
@@ -138,4 +138,4 @@ pmps.tdvp(H_ring, time=0.2, steps=2)
 
 ## Mixed-Dimension MPS (`MPS(dims=...)`)
 
-Passing a sequence of local dimensions (e.g. `ketrs.MPS([2, 3, 2])` or `ketrs.MPS.from_circuit(mixed_circuit)`) automatically dispatches to the native mixed-dimension sparse-MPO engine, with real `float64` fast paths, automatic 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step` for time-dependent ramps, zip-up `apply_operator` / `apply_mpo`, and parallel Ferris–Vidal sampling. Bosonic CV MPS states also bridge cleanly via `BosonicMps.to_mps()` and `BosonicMps.from_mps(mps)`.
+Passing a sequence of local dimensions (e.g. `ketrs.MPS([2, 3, 2])` or `ketrs.MPS.from_circuit(mixed_circuit)`) automatically dispatches to the native mixed-dimension sparse-MPO engine, with real `float64` fast paths, automatic 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step` for time-dependent ramps, zip-up `apply_operator`, and parallel Ferris–Vidal sampling. Bosonic CV MPS states also bridge cleanly via `BosonicMps.to_mps()` and `BosonicMps.from_mps(mps)`.

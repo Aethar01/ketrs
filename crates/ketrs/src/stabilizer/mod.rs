@@ -1185,6 +1185,19 @@ impl StabilizerState {
         Ok(out)
     }
 
+    /// Draw `shots` computational-basis bitstring counts (`qubit 0` rightmost)
+    /// without mutating this state. Supports arbitrary qubit counts via the
+    /// 256-shot SIMD Pauli-frame sampler.
+    pub fn sample_counts(
+        &self,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        let mut circ = Circuit::with_clbits(self.n_qubits, self.n_qubits);
+        circ.measure_all();
+        self.sample_circuit(&circ, shots, rng)
+    }
+
     /// Run `circuit` (which may include measurements, resets, and classical
     /// control flow) following one random history. Returns the classical bits.
     pub fn run_trajectory(
@@ -1197,7 +1210,7 @@ impl StabilizerState {
     }
 
     /// Run `circuit` with Pauli `noise` following one random history.
-    pub fn run_noisy_trajectory(
+    pub fn run_noisy(
         &mut self,
         circuit: &Circuit,
         noise: &NoiseModel,
@@ -1215,24 +1228,9 @@ impl StabilizerState {
         res
     }
 
-    /// Run `circuit` from this state `shots` times, counting final classical
-    /// bit outcomes (classical bit 0 least significant).
+    /// Run `circuit` from this state `shots` times, returning bitstring counts
+    /// (`bit 0` rightmost) for any number of classical bits.
     pub fn sample_circuit(
-        &self,
-        circuit: &Circuit,
-        shots: usize,
-        rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
-        circuit.check_qubit_only("StabilizerState")?;
-        if frame::is_static_clifford_circuit(circuit) {
-            return frame::sample_pauli_frame(self, circuit, None, shots, rng);
-        }
-        trajectory::sample_circuit(self, circuit, shots, rng)
-    }
-
-    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_circuit_counts(
         &self,
         circuit: &Circuit,
         shots: usize,
@@ -1240,21 +1238,21 @@ impl StabilizerState {
     ) -> Result<BTreeMap<String, usize>, Error> {
         circuit.check_qubit_only("StabilizerState")?;
         if frame::is_static_clifford_circuit(circuit) {
-            return frame::sample_pauli_frame_counts(self, circuit, None, shots, rng);
+            return frame::sample_pauli_frame(self, circuit, None, shots, rng);
         }
-        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+        trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
     /// Run `circuit` from this state `shots` times with Pauli `noise`,
-    /// dispatching static circuits through the 256-shot SIMD Pauli-frame
-    /// sampler and dynamic circuits through noisy trajectories.
+    /// returning bitstring counts (`bit 0` rightmost) for any number of
+    /// classical bits.
     pub fn sample_noisy(
         &self,
         circuit: &Circuit,
         noise: &NoiseModel,
         shots: usize,
         rng: &mut impl Rng,
-    ) -> Result<BTreeMap<u64, usize>, Error> {
+    ) -> Result<BTreeMap<String, usize>, Error> {
         circuit.check_qubit_only("StabilizerState")?;
         noise.check()?;
         let prepared = frame::PreparedPauliNoise::new(noise)?;
@@ -1266,28 +1264,6 @@ impl StabilizerState {
             noise: prepared,
         };
         trajectory::sample_circuit(&noisy, circuit, shots, rng)
-    }
-
-    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
-    /// (bit 0 rightmost) for any number of classical bits.
-    pub fn sample_noisy_counts(
-        &self,
-        circuit: &Circuit,
-        noise: &NoiseModel,
-        shots: usize,
-        rng: &mut impl Rng,
-    ) -> Result<BTreeMap<String, usize>, Error> {
-        circuit.check_qubit_only("StabilizerState")?;
-        noise.check()?;
-        let prepared = frame::PreparedPauliNoise::new(noise)?;
-        if frame::is_static_clifford_circuit(circuit) {
-            return frame::sample_pauli_frame_counts(self, circuit, Some(&prepared), shots, rng);
-        }
-        let noisy = NoisyStabilizer {
-            state: self.clone(),
-            noise: prepared,
-        };
-        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
     }
 }
 

@@ -1,8 +1,8 @@
 //! Python bindings for [`StabilizerState`].
 
 use super::{
-    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_counts,
-    clbit_string_counts, rng_from_seed, to_py_err,
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_string_counts, pick_rng,
+    rng_from_seed, to_py_err,
 };
 use crate::density::PyNoiseModel;
 use ketrs::StabilizerState;
@@ -10,7 +10,6 @@ use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rand::rngs::StdRng;
-use std::collections::BTreeMap;
 
 /// Bit-packed stabilizer (Clifford) quantum state simulator.
 ///
@@ -36,22 +35,33 @@ impl PyStabilizerState {
         }
     }
 
-    /// Run a unitary bound Clifford `circuit` from `|0…0⟩`.
+    /// Run a bound Clifford `circuit` from `|0…0⟩`, optionally following a
+    /// noisy trajectory under Pauli `noise`.
     #[staticmethod]
-    #[pyo3(signature = (circuit, seed=None))]
+    #[pyo3(signature = (circuit, seed=None, noise=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         seed: Option<u64>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Self> {
         let circ = &circuit.inner;
-        let inner = py
-            .detach(|| StabilizerState::from_circuit(circ))
-            .map_err(to_py_err)?;
-        Ok(PyStabilizerState {
-            inner,
-            rng: rng_from_seed(seed),
-        })
+        let mut rng = rng_from_seed(seed);
+        let inner = match noise {
+            Some(noise) => {
+                let nm = &noise.inner;
+                py.detach(|| {
+                    let mut st = StabilizerState::zero(circ.n_qubits());
+                    st.run_noisy(circ, nm, &mut rng)?;
+                    Ok::<_, ketrs::Error>(st)
+                })
+                .map_err(to_py_err)?
+            }
+            None => py
+                .detach(|| StabilizerState::from_circuit(circ))
+                .map_err(to_py_err)?,
+        };
+        Ok(PyStabilizerState { inner, rng })
     }
 
     /// Number of qubits.
@@ -96,7 +106,7 @@ impl PyStabilizerState {
         if let Some(noise) = noise {
             let (nm, rng) = (&noise.inner, &mut self.rng);
             let bits = py
-                .detach(|| state.run_noisy_trajectory(circ, nm, rng))
+                .detach(|| state.run_noisy(circ, nm, rng))
                 .map_err(to_py_err)?;
             return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
         }
@@ -203,7 +213,9 @@ impl PyStabilizerState {
         Ok(PyArray1::from_vec(py, samples))
     }
 
-    /// Draw `shots` computational-basis bitstrings as a `{bitstring: count}` dict.
+    /// Draw `shots` computational-basis bitstrings as a `{bitstring: count}` dict
+    /// (qubit 0 rightmost). Works for arbitrary qubit counts via the 256-shot
+    /// SIMD Pauli-frame sampler.
     #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
@@ -211,30 +223,15 @@ impl PyStabilizerState {
         shots: usize,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
         let state = &self.inner;
-        let n = state.n_qubits();
         let counts = py
-            .detach(|| -> Result<BTreeMap<u64, usize>, ketrs::Error> {
-                let mut map = BTreeMap::new();
-                for s in state.sample(shots, rng)? {
-                    *map.entry(s).or_insert(0) += 1;
-                }
-                Ok(map)
-            })
+            .detach(|| state.sample_counts(shots, rng))
             .map_err(to_py_err)?;
-        clbit_counts(py, counts, n)
+        clbit_string_counts(py, counts)
     }
 
-    /// Run `circuit` (which may measure, reset, and branch) following one random
-    /// history, optionally with Pauli `noise`. Returns the classical bits.
     /// Run `circuit` `shots` times from this state (unchanged), optionally with
     /// Pauli `noise`, returning `{bitstring: count}` (classical bit 0 rightmost)
     /// for any number of classical bits.
@@ -247,21 +244,15 @@ impl PyStabilizerState {
         noise: Option<PyRef<'_, PyNoiseModel>>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
         let state = &self.inner;
         let circ = &circuit.inner;
         let noise_ref = noise.as_ref().map(|n| &n.inner);
         let counts = py
             .detach(|| match noise_ref {
-                Some(nm) => state.sample_noisy_counts(circ, nm, shots, rng),
-                None => state.sample_circuit_counts(circ, shots, rng),
+                Some(nm) => state.sample_noisy(circ, nm, shots, rng),
+                None => state.sample_circuit(circ, shots, rng),
             })
             .map_err(to_py_err)?;
         clbit_string_counts(py, counts)

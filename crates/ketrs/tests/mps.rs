@@ -116,8 +116,8 @@ fn large_ghz_state_has_bond_dimension_two() {
     let mut rng = StdRng::seed_from_u64(1);
     let counts = mps.sample_counts(200, &mut rng);
     assert_eq!(
-        counts.keys().copied().collect::<Vec<_>>(),
-        [0, (1usize << n) - 1]
+        counts.keys().cloned().collect::<Vec<_>>(),
+        ["0".repeat(n), "1".repeat(n)]
     );
 }
 

@@ -4,7 +4,7 @@ use super::density::PyNoiseModel;
 use super::{
     CircuitSpec, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State,
     clbit_string_counts, extract_params_input, grads_to_array3, matrix_to_array2,
-    maybe_lower_circuit, qudit, rng_from_seed, to_py_err,
+    maybe_lower_circuit, pick_rng, qudit, rng_from_seed, to_py_err,
 };
 use ketrs::{
     Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PauliSum, PeriodicMps,
@@ -309,9 +309,10 @@ impl PyMps {
     }
 
     /// Run `circuit` on `|0…0⟩` (dispatches automatically between the qubit
-    /// `Mps` fast path and the mixed-dimension `QuditMps` engine).
+    /// `Mps` fast path and the mixed-dimension `QuditMps` engine), optionally
+    /// following a noisy trajectory under `noise`.
     #[staticmethod]
-    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None, *, gpu=false))]
+    #[pyo3(signature = (circuit, max_bond=64, cutoff=1e-14, seed=None, *, gpu=false, noise=None))]
     fn from_circuit(
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
@@ -319,24 +320,40 @@ impl PyMps {
         cutoff: f64,
         seed: Option<u64>,
         gpu: bool,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = &circuit.inner;
+        let mut rng = rng_from_seed(seed);
         let inner = if circ.is_qubit_only() {
-            MpsInner::Qubit(
-                py.detach(|| Mps::from_circuit(circ, opts))
-                    .map_err(to_py_err)?,
-            )
+            if let Some(noise) = noise {
+                let nm = &noise.inner;
+                let m = py
+                    .detach(|| {
+                        let mut mps = Mps::zero(circ.n_qubits(), opts);
+                        mps.run_noisy(circ, nm, &mut rng)?;
+                        Ok::<_, ketrs::Error>(mps)
+                    })
+                    .map_err(to_py_err)?;
+                MpsInner::Qubit(m)
+            } else {
+                MpsInner::Qubit(
+                    py.detach(|| Mps::from_circuit(circ, opts))
+                        .map_err(to_py_err)?,
+                )
+            }
         } else {
+            if noise.is_some() {
+                return Err(PyValueError::new_err(
+                    "NoiseModel is only supported on qubit (d=2) MPS and circuits",
+                ));
+            }
             MpsInner::Qudit(
                 py.detach(|| QuditMps::from_circuit(circ, max_bond, cutoff))
                     .map_err(to_py_err)?,
             )
         };
-        let mut mps = PyMps {
-            inner,
-            rng: rng_from_seed(seed),
-        };
+        let mut mps = PyMps { inner, rng };
         if gpu {
             mps.set_gpu(py, true)?;
         }
@@ -585,12 +602,6 @@ impl PyMps {
             MpsInner::Qubit(m) => m.bond_dimensions(),
             MpsInner::Qudit(q) => q.bond_dims(),
         }
-    }
-
-    /// Alias for `bond_dimensions`.
-    #[getter]
-    fn bond_dims(&self) -> Vec<usize> {
-        self.bond_dimensions()
     }
 
     /// Total discarded weight from truncation: roughly the lost fidelity.
@@ -889,7 +900,7 @@ impl PyMps {
         if let Some(noise) = noise {
             let (nm, rng) = (&noise.inner, &mut self.rng);
             let bits = py
-                .detach(|| mps.run_noisy_trajectory(circ, nm, rng))
+                .detach(|| mps.run_noisy(circ, nm, rng))
                 .map_err(to_py_err)?;
             return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
         }
@@ -908,13 +919,14 @@ impl PyMps {
     /// and count final classical outcomes. Returns `dict[str, int]`
     /// (bitstrings, arbitrary number of classical bits) for qubit MPS and
     /// `dict[tuple[int, ...], int]` for mixed-dimension MPS.
-    #[pyo3(signature = (circuit, shots, noise=None))]
+    #[pyo3(signature = (circuit, shots, noise=None, seed=None))]
     fn sample_circuit<'py>(
         &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
         shots: usize,
         noise: Option<PyRef<'_, PyNoiseModel>>,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let circ = &circuit.inner;
         if matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only() {
@@ -924,22 +936,23 @@ impl PyMps {
                 ));
             }
             let q = self.inner.as_qudit_clone()?;
-            let seed: u64 = self.rng.random();
+            let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
             let rows = py
-                .detach(|| q.sample_circuit(circ, shots, seed))
+                .detach(|| q.sample_circuit(circ, shots, sd))
                 .map_err(to_py_err)?;
             return qudit::qudit_clval_counts(py, rows);
         }
         let MpsInner::Qubit(ref mps) = self.inner else {
             unreachable!()
         };
-        let rng = &mut self.rng;
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
         let counts = match noise {
             Some(noise) => {
                 let nm = &noise.inner;
-                py.detach(|| mps.sample_noisy_counts(circ, nm, shots, rng))
+                py.detach(|| mps.sample_noisy(circ, nm, shots, rng))
             }
-            None => py.detach(|| mps.sample_circuit_counts(circ, shots, rng)),
+            None => py.detach(|| mps.sample_circuit(circ, shots, rng)),
         }
         .map_err(to_py_err)?;
         clbit_string_counts(py, counts)
@@ -1276,27 +1289,6 @@ impl PyMps {
         Ok(list)
     }
 
-    /// Stoudenmire-White zip-up `H|ψ⟩` (accepts `MPO` or `Operator`).
-    #[pyo3(signature = (mpo, max_bond=None, cutoff=0.0))]
-    fn apply_mpo(
-        &self,
-        py: Python<'_>,
-        mpo: qudit::MpoOrOp,
-        max_bond: Option<usize>,
-        cutoff: f64,
-    ) -> PyResult<Self> {
-        let h = mpo.into_mpo(py)?;
-        let q = py.detach(|| self.inner.as_qudit_clone())?;
-        let mb = max_bond.unwrap_or_else(|| q.max_bond_cap());
-        let out = py
-            .detach(|| q.apply_mpo(&h, mb, cutoff))
-            .map_err(to_py_err)?;
-        Ok(PyMps {
-            inner: MpsInner::Qudit(out),
-            rng: self.rng.clone(),
-        })
-    }
-
     /// Apply any linear operator (`PauliSum`, `Operator`, `MPO`, Pauli label,
     /// or term list) via Stoudenmire-White zip-up contraction, returning `O|ψ⟩`.
     #[pyo3(signature = (operator, max_bond=None, cutoff=0.0))]
@@ -1466,29 +1458,25 @@ impl PyMps {
         }
     }
 
-    /// Counts keyed by bitstring (for qubit MPS) or outcome tuple (for
-    /// mixed-dimension MPS).
+    /// Counts keyed by bitstring (for qubit MPS, arbitrary length) or outcome
+    /// tuple (for mixed-dimension MPS).
+    #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let Self { inner, rng } = self;
         match inner {
             MpsInner::Qubit(m) => {
-                if m.n_qubits() > usize::BITS as usize {
-                    return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
-                }
-                let n = m.n_qubits();
-                let counts = py.detach(|| m.sample_counts(shots, rng));
-                let dict = PyDict::new(py);
-                for (index, count) in counts {
-                    dict.set_item(format!("{index:0n$b}"), count)?;
-                }
-                Ok(dict)
+                let mut local_rng = None;
+                let r = pick_rng(rng, seed, &mut local_rng);
+                let counts = py.detach(|| m.sample_counts(shots, r));
+                clbit_string_counts(py, counts)
             }
             MpsInner::Qudit(q) => {
-                let sd: u64 = rng.random();
+                let sd: u64 = seed.unwrap_or_else(|| rng.random());
                 let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
                 let mut counts: std::collections::BTreeMap<Vec<usize>, usize> =
                     std::collections::BTreeMap::new();
@@ -1726,12 +1714,6 @@ impl PyPeriodicMps {
     /// entry being the `(n - 1, 0)` seam bond).
     #[getter]
     fn bond_dimensions(&self) -> Vec<usize> {
-        self.inner.bond_dimensions()
-    }
-
-    /// Alias for `bond_dimensions`.
-    #[getter]
-    fn bond_dims(&self) -> Vec<usize> {
         self.inner.bond_dimensions()
     }
 
@@ -1975,22 +1957,18 @@ impl PyPeriodicMps {
         Ok(PyArray1::from_vec(py, samples))
     }
 
+    #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.inner.n_qubits() > usize::BITS as usize {
-            return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
-        }
-        let n = self.inner.n_qubits();
         let Self { inner, rng } = self;
-        let counts = py.detach(|| inner.sample_counts(shots, rng));
-        let dict = PyDict::new(py);
-        for (index, count) in counts {
-            dict.set_item(format!("{index:0n$b}"), count)?;
-        }
-        Ok(dict)
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let counts = py.detach(|| inner.sample_counts(shots, r));
+        clbit_string_counts(py, counts)
     }
 
     #[pyo3(signature = (seed=None))]

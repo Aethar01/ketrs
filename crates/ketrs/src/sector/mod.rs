@@ -208,13 +208,16 @@ impl<T: Scalar> SectorState<T> {
             .collect()
     }
 
-    /// As [`sample`](Self::sample), tallied by basis state.
-    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<usize, usize> {
-        let mut counts = BTreeMap::new();
+    /// As [`sample`](Self::sample), tallied into bitstring counts (`qubit 0` rightmost).
+    pub fn sample_counts(&self, shots: usize, rng: &mut impl Rng) -> BTreeMap<String, usize> {
+        let n = self.n_qubits();
+        let mut raw = BTreeMap::new();
         for j in self.sample(shots, rng) {
-            *counts.entry(j).or_insert(0) += 1;
+            *raw.entry(j).or_insert(0) += 1;
         }
-        counts
+        raw.into_iter()
+            .map(|(index, count)| (format!("{index:0n$b}"), count))
+            .collect()
     }
 
     /// Apply `circuit`, which must conserve the sector. It is fused first,

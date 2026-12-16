@@ -1,8 +1,8 @@
 //! Python bindings for density matrices and noise.
 
 use super::{
-    Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner, is_writeable,
-    maybe_lower_circuit, rng_from_seed, to_py_err,
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner, clbit_string_counts,
+    is_writeable, maybe_lower_circuit, pick_rng, rng_from_seed, to_py_err,
 };
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -283,34 +283,81 @@ impl PyDensityMatrix {
         format!("DensityMatrix(n_qubits={})", self.inner.n_qubits())
     }
 
-    /// Apply a unitary circuit (`ρ → UρU†`), or with `noise` apply per-gate
-    /// noise channels after every gate.
+    /// Independent copy of this density matrix.
+    #[pyo3(signature = (seed=None))]
+    fn copy(&self, seed: Option<u64>) -> Self {
+        let rng = match seed {
+            Some(s) => rng_from_seed(Some(s)),
+            None => self.rng.clone(),
+        };
+        PyDensityMatrix {
+            inner: self.inner.clone(),
+            rng,
+        }
+    }
+
+    fn __copy__(&self) -> Self {
+        self.copy(None)
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.copy(None)
+    }
+
+    /// Apply `circuit` in place (`ρ → UρU†`), optionally with `noise` after
+    /// every gate. Dynamic circuits (measurements/resets/control flow) return
+    /// the classical bits; unitary circuits return None.
     #[pyo3(signature = (circuit, noise=None))]
     fn run(
         &mut self,
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
         noise: Option<PyRef<'_, PyNoiseModel>>,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<Vec<usize>>> {
         let (rho, circ) = (&mut self.inner, &circuit.inner);
-        match noise {
-            Some(noise) => {
-                let n = &noise.inner;
-                py.detach(|| rho.run_noisy(circ, n)).map_err(to_py_err)
+        if circ.is_unitary() {
+            match noise {
+                Some(noise) => {
+                    let n = &noise.inner;
+                    py.detach(|| rho.run_noisy(circ, n)).map_err(to_py_err)?;
+                }
+                None => py.detach(|| rho.run(circ)).map_err(to_py_err)?,
             }
-            None => py.detach(|| rho.run(circ)).map_err(to_py_err),
+            return Ok(None);
         }
+        let rng = &mut self.rng;
+        let noise_ref = noise.as_ref().map(|n| &n.inner);
+        let bits = py
+            .detach(|| rho.run_trajectory(circ, noise_ref, rng))
+            .map_err(to_py_err)?;
+        Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
-    /// Alias for `run(circuit, noise=noise)`.
-    fn run_noisy(
+    /// Run `circuit` from this density matrix `shots` times (optionally with
+    /// `noise`, including readout error) and return `{bitstring: count}`
+    /// (classical bit 0 rightmost) for any number of classical bits.
+    /// Leaves this state unchanged.
+    #[pyo3(signature = (circuit, shots, noise=None, seed=None))]
+    fn sample_circuit<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
-        noise: PyRef<'_, PyNoiseModel>,
-    ) -> PyResult<()> {
-        let (rho, circ, noise) = (&mut self.inner, &circuit.inner, &noise.inner);
-        py.detach(|| rho.run_noisy(circ, noise)).map_err(to_py_err)
+        shots: usize,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
+        seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (rho, circ) = (&self.inner, &circuit.inner);
+        let mut local_rng = None;
+        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
+        let counts = match noise {
+            Some(noise) => {
+                let nm = &noise.inner;
+                py.detach(|| rho.sample_noisy(circ, nm, shots, rng))
+            }
+            None => py.detach(|| rho.sample_circuit(circ, shots, rng)),
+        }
+        .map_err(to_py_err)?;
+        clbit_string_counts(py, counts)
     }
 
     /// Apply `channel` to `qubits`.
@@ -405,25 +452,18 @@ impl PyDensityMatrix {
 
     /// Counts of `shots` measurements of every qubit, as bitstrings with
     /// qubit 0 rightmost.
+    #[pyo3(signature = (shots, seed=None))]
     fn sample_counts<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
+        seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let n = self.inner.n_qubits();
         let Self { inner, rng } = self;
-        let counts = py.detach(|| {
-            let mut counts = std::collections::BTreeMap::new();
-            for index in inner.sample(shots, rng) {
-                *counts.entry(index).or_insert(0usize) += 1;
-            }
-            counts
-        });
-        let dict = PyDict::new(py);
-        for (index, count) in counts {
-            dict.set_item(format!("{index:0n$b}"), count)?;
-        }
-        Ok(dict)
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let counts = py.detach(|| inner.sample_counts(shots, r));
+        clbit_string_counts(py, counts)
     }
 }
 
