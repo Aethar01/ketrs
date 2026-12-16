@@ -621,6 +621,14 @@ impl GpuStatevector {
         Ok(partials.iter().sum())
     }
 
+    /// `⟨ψ|Hᵢ|ψ⟩` for every Hermitian observable in `observables` on the GPU.
+    pub fn expectations(&mut self, observables: &[PauliSum]) -> Result<Vec<f64>, Error> {
+        observables
+            .iter()
+            .map(|obs| self.expectation(obs))
+            .collect()
+    }
+
     /// Probability that measuring `qubit` gives 1, computed on the GPU.
     pub fn probability_one(&mut self, qubit: usize) -> Result<f64, Error> {
         let (one, total) = self.qubit_weights(qubit)?;

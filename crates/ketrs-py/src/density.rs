@@ -1,8 +1,8 @@
 //! Python bindings for density matrices and noise.
 
 use super::{
-    Observable, PyCircuit, PyStatevector, State, SvInner, is_writeable, maybe_lower_circuit,
-    rng_from_seed, to_py_err,
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner, is_writeable,
+    maybe_lower_circuit, rng_from_seed, to_py_err,
 };
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -338,12 +338,28 @@ impl PyDensityMatrix {
         PyArray1::from_vec(py, probs)
     }
 
-    /// Tr(ρH). Accepts a `PauliSum`, a label, or `(label, coefficient)`
-    /// pairs.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
-        py.detach(|| self.inner.expectation(&sum))
-            .map_err(to_py_err)
+    /// `Tr(ρH)` for a single observable (`float`) or a sequence of observables
+    /// (`ndarray[(m,)]`). Accepts `PauliSum`, labels, or `(label, coeff)` pairs.
+    fn expectation(&self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
+        match observable {
+            ObservableInput::Single(obs) => {
+                let sum = obs.into_sum()?;
+                let val = py
+                    .detach(|| self.inner.expectation(&sum))
+                    .map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(obs_list) => {
+                let sums: Vec<_> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let vals = py
+                    .detach(|| self.inner.expectations(&sums))
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
     /// Tr ρ.

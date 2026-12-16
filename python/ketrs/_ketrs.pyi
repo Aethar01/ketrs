@@ -719,13 +719,15 @@ class Statevector:
         """Inner product `⟨self|other⟩`."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Expectation value `⟨ψ|H|ψ⟩` (accepts `PauliSum`, `SparseOperator`, `Operator`, `MPO`, etc.)."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
-    def expectation_complex(self, observable: Observable) -> complex:
-        """Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩`."""
-        ...
+    @overload
+    def expectation_complex(self, observable: Observable) -> complex: ...
+    @overload
+    def expectation_complex(self, observable: Sequence[Observable]) -> NDArray[np.complex128]: ...
 
     def apply_pauli_sum(self, hamiltonian: Observable) -> Statevector:
         """Return `H|ψ⟩` as a new (generally unnormalised) statevector."""
@@ -739,32 +741,34 @@ class Statevector:
         """Evolve in place by exact `exp(-iHt)` via matrix-free Krylov time-stepping."""
         ...
 
+    @overload
     def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
         observable: Observable,
-    ) -> tuple[float, NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its exact gradient by single-pass adjoint differentiation."""
-        ...
-
-    def expectations_gradient(
+    ) -> tuple[float, NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
-        observables: Sequence[Observable],
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` in one forward pass and shared backward sweep."""
-        ...
-
-    def expectation_gradient_batch(
+        observable: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
-        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
-        observable: Observable,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` in parallel."""
-        ...
+        parameters: Sequence[Sequence[float]],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
+        self,
+        circuit: Circuit,
+        parameters: NDArray[Any],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[float | NDArray[np.float64], NDArray[np.float64]]: ...
 
     @staticmethod
     def adjoint_gradient(
@@ -808,7 +812,7 @@ class StabilizerState:
     """Bit-packed stabilizer (Clifford) quantum state simulator.
 
     Scales to thousands of qubits (`O(n^2)` bits, `O(n / 64)` word ops per
-    Clifford gate), with 64-shot SIMD Pauli-frame sampling for static noisy
+    Clifford gate), with 256-shot SIMD Pauli-frame sampling for static noisy
     Clifford circuits.
     """
 
@@ -824,7 +828,10 @@ class StabilizerState:
     def measure(self, qubit: int, seed: int | None = None) -> bool: ...
     def reset(self, qubit: int, seed: int | None = None) -> None: ...
     def probability_one(self, qubit: int) -> float: ...
+    @overload
     def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
     def stabilizers(self) -> list[str]: ...
     def destabilizers(self) -> list[str]: ...
     def to_statevector(self) -> Statevector: ...
@@ -979,9 +986,10 @@ class SectorStatevector:
         """Inner product `⟨self|other⟩` (same sector and dtype required)."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Expectation value `⟨ψ|H|ψ⟩`; terms leaving the sector contribute zero."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
     def apply_pauli_sum(self, hamiltonian: Observable) -> SectorStatevector:
         """Return `H|ψ⟩` for a sector-conserving Hamiltonian (alias for `apply_operator`)."""
@@ -1127,9 +1135,10 @@ class DensityMatrix:
         """Diagonal measurement probabilities of every basis state."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Return `Tr(ρ H)`."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
     def trace(self) -> float:
         """Return `Tr(ρ)`."""
@@ -1420,44 +1429,44 @@ class MPS:
         """Run `circuit` `shots` times from this MPS (unchanged) and return outcome counts."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Return `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
-    def expectation_complex(self, observable: Observable) -> complex:
-        """Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩`."""
-        ...
+    @overload
+    def expectation_complex(self, observable: Observable) -> complex: ...
+    @overload
+    def expectation_complex(self, observable: Sequence[Observable]) -> NDArray[np.complex128]: ...
 
-    def expectations(self, observables: Sequence[Observable]) -> list[float]:
-        """Evaluate many expectation values at once."""
-        ...
-
+    @overload
     def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
         observable: Observable,
-    ) -> tuple[float, NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its parameter-shift gradient on this MPS."""
-        ...
-
-    def expectations_gradient(
+    ) -> tuple[float, NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
-        observables: Sequence[Observable],
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` reusing shifted MPS states across observables."""
-        ...
-
-    def expectation_gradient_batch(
+        observable: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
-        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
-        observable: Observable,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` in parallel."""
-        ...
+        parameters: Sequence[Sequence[float]],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
+        self,
+        circuit: Circuit,
+        parameters: NDArray[Any],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[float | NDArray[np.float64], NDArray[np.float64]]: ...
 
     def local_probabilities(self) -> list[NDArray[np.float64]]:
         """Exact single-site diagonal probabilities `p_i(s)` at every site."""
@@ -1729,13 +1738,10 @@ class PeriodicMPS:
         """Apply a unitary `circuit` in place on the periodic ring."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Exact expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`."""
-        ...
-
-    def expectations(self, observables: Sequence[Observable]) -> list[float]:
-        """Exact batched expectation values for every observable."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
     def amplitude(self, state: BasisState) -> complex:
         """Exact periodic trace amplitude of a basis state."""
@@ -1852,9 +1858,10 @@ class GpuStatevector:
         """Download into a CPU `Statevector`."""
         ...
 
-    def expectation(self, observable: Observable) -> float:
-        """Compute `⟨ψ|H|ψ⟩` directly on the GPU (only partial sums are read back)."""
-        ...
+    @overload
+    def expectation(self, observable: Observable) -> float: ...
+    @overload
+    def expectation(self, observable: Sequence[Observable]) -> NDArray[np.float64]: ...
 
     def evolve(self, hamiltonian: Observable, time: float) -> None:
         """Evolve in place by exact `exp(-iHt)` on the GPU via Krylov time-stepping."""
@@ -1874,32 +1881,34 @@ class GpuStatevector:
 
     def __copy__(self) -> GpuStatevector: ...
 
+    @overload
     def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
         observable: Observable,
-    ) -> tuple[float, NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H|ψ(θ)⟩` and its gradient by adjoint differentiation on the GPU."""
-        ...
-
-    def expectations_gradient(
+    ) -> tuple[float, NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
         parameters: Sequence[float],
-        observables: Sequence[Observable],
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Compute `⟨ψ(θ)|H_i|ψ(θ)⟩` and its Jacobian `(m, p)` on the GPU."""
-        ...
-
-    def expectation_gradient_batch(
+        observable: Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
         self,
         circuit: Circuit,
-        parameters_batch: Sequence[Sequence[float]] | NDArray[np.float64],
-        observable: Observable,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Evaluate `expectation_gradient` over a 2-D batch `(b, p)` on the GPU."""
-        ...
+        parameters: Sequence[Sequence[float]],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    @overload
+    def expectation_gradient(
+        self,
+        circuit: Circuit,
+        parameters: NDArray[Any],
+        observable: Observable | Sequence[Observable],
+    ) -> tuple[float | NDArray[np.float64], NDArray[np.float64]]: ...
 
     @staticmethod
     def adjoint_gradient(

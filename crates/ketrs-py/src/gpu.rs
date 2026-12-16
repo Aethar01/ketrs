@@ -1,9 +1,9 @@
 //! Python bindings for GPU statevectors.
 
 use super::{
-    Observable, PyCircuit, PyStatevector, State, ValuesAndGrads, clbit_counts,
-    extract_params_batch, grads_to_array2, is_writeable, maybe_lower_circuit, rng_from_seed,
-    to_py_err,
+    Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State, clbit_counts,
+    extract_params_input, grads_to_array3, is_writeable, matrix_to_array2, maybe_lower_circuit,
+    rng_from_seed, to_py_err,
 };
 use ketrs::{Circuit, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector, PauliSum};
 use numpy::{PyArray1, PyReadonlyArray1};
@@ -222,11 +222,25 @@ impl PyGpuStatevector {
         ))
     }
 
-    /// `⟨ψ|H|ψ⟩`, computed on the GPU (only partial sums are downloaded).
-    fn expectation(&mut self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
+    /// `⟨ψ|H|ψ⟩` on the GPU for a single observable (`float`) or a sequence of
+    /// observables (`ndarray[(m,)]`). Only partial sums are downloaded.
+    fn expectation(&mut self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
         let state = &mut self.inner;
-        py.detach(|| state.expectation(&sum)).map_err(to_py_err)
+        match observable {
+            ObservableInput::Single(obs) => {
+                let sum = obs.into_sum()?;
+                let val = py.detach(|| state.expectation(&sum)).map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(obs_list) => {
+                let sums: Vec<PauliSum> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let vals = py.detach(|| state.expectations(&sums)).map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
     /// Evolve by exp(-iHt) exactly (Krylov time-stepping) on the GPU,
@@ -271,71 +285,79 @@ impl PyGpuStatevector {
         self.copy(py, None)
     }
 
-    /// `⟨ψ(θ)|H|ψ(θ)⟩` and its gradient by adjoint differentiation on the
-    /// GPU, where `ψ(θ)` is `circuit` bound to `parameters` applied to this
-    /// state (which is unchanged). Returns `(value, gradient)`.
-    fn expectation_gradient<'py>(
+    /// `⟨ψ(θ)|H|ψ(θ)⟩` and its exact adjoint gradient on the GPU.
+    ///
+    /// Accepts 1-D `(p,)` or 2-D `(b, p)` parameters and a single observable or
+    /// a sequence of `m` observables:
+    /// - `(p,)` + single → `(float, ndarray[(p,)])`
+    /// - `(p,)` + `m` observables → `(ndarray[(m,)], ndarray[(m, p)])`
+    /// - `(b, p)` + single → `(ndarray[(b,)], ndarray[(b, p)])`
+    /// - `(b, p)` + `m` observables → `(ndarray[(b, m)], ndarray[(b, m, p)])`
+    fn expectation_gradient(
         &self,
-        py: Python<'py>,
+        py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
-        parameters: Vec<f64>,
-        observable: Observable,
-    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
-        let sum = observable.into_sum()?;
-        let (state, circ) = (&self.inner, &circuit.inner);
-        let (value, gradient) = py
-            .detach(|| state.expectation_gradient(circ, &parameters, &sum))
-            .map_err(to_py_err)?;
-        Ok((value, PyArray1::from_vec(py, gradient)))
-    }
-
-    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian `(m, p)` for every observable in
-    /// `observables`, running the forward pass once on the GPU.
-    fn expectations_gradient<'py>(
-        &self,
-        py: Python<'py>,
-        circuit: PyRef<'_, PyCircuit>,
-        parameters: Vec<f64>,
-        observables: Vec<Observable>,
-    ) -> PyResult<ValuesAndGrads<'py>> {
-        let sums: Vec<PauliSum> = observables
-            .into_iter()
-            .map(Observable::into_sum)
-            .collect::<PyResult<_>>()?;
-        let sum_refs: Vec<&PauliSum> = sums.iter().collect();
-        let n_params = parameters.len();
-        let (state, circ) = (&self.inner, &circuit.inner);
-        let (values, grads) = py
-            .detach(|| state.expectations_gradient(circ, &parameters, &sum_refs))
-            .map_err(to_py_err)?;
-        Ok((
-            PyArray1::from_vec(py, values),
-            grads_to_array2(py, grads, n_params)?,
-        ))
-    }
-
-    /// Evaluate `expectation_gradient` over a 2-D batch `(b, p)` of parameter
-    /// vectors on the GPU, returning `(values, grads)` with shapes `(b,)` and
-    /// `(b, p)`.
-    fn expectation_gradient_batch<'py>(
-        &self,
-        py: Python<'py>,
-        circuit: PyRef<'_, PyCircuit>,
-        parameters_batch: &Bound<'_, PyAny>,
-        observable: Observable,
-    ) -> PyResult<ValuesAndGrads<'py>> {
+        parameters: &Bound<'_, PyAny>,
+        observable: ObservableInput,
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let (state, circ) = (&self.inner, &circuit.inner);
         let n_params = circ.n_parameters();
-        let batch = extract_params_batch(parameters_batch, n_params)?;
-        let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
-        let sum = observable.into_sum()?;
-        let (values, grads) = py
-            .detach(|| state.expectation_gradient_batch(circ, &batch_refs, &sum))
-            .map_err(to_py_err)?;
-        Ok((
-            PyArray1::from_vec(py, values),
-            grads_to_array2(py, grads, n_params)?,
-        ))
+        let params = extract_params_input(parameters, n_params)?;
+        match (params, observable) {
+            (ParamsInput::Single(p), ObservableInput::Single(obs)) => {
+                let sum = obs.into_sum()?;
+                let (value, gradient) = py
+                    .detach(|| state.expectation_gradient(circ, &p, &sum))
+                    .map_err(to_py_err)?;
+                Ok((
+                    value.into_pyobject(py)?.into_any().unbind(),
+                    PyArray1::from_vec(py, gradient).into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Single(p), ObservableInput::Many(obs_list)) => {
+                let sums: Vec<PauliSum> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+                let (values, grads) = py
+                    .detach(|| state.expectations_gradient(circ, &p, &sum_refs))
+                    .map_err(to_py_err)?;
+                Ok((
+                    PyArray1::from_vec(py, values).into_any().unbind(),
+                    matrix_to_array2(py, grads, n_params)?.into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Batch(batch), ObservableInput::Single(obs)) => {
+                let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+                let sum = obs.into_sum()?;
+                let (values, grads) = py
+                    .detach(|| state.expectation_gradient_batch(circ, &batch_refs, &sum))
+                    .map_err(to_py_err)?;
+                Ok((
+                    PyArray1::from_vec(py, values).into_any().unbind(),
+                    matrix_to_array2(py, grads, n_params)?.into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Batch(batch), ObservableInput::Many(obs_list)) => {
+                let n_obs = obs_list.len();
+                let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+                let sums: Vec<PauliSum> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+                let (values, grads) = py
+                    .detach(|| state.expectations_gradient_batch(circ, &batch_refs, &sum_refs))
+                    .map_err(to_py_err)?;
+                Ok((
+                    matrix_to_array2(py, values, n_obs)?.into_any().unbind(),
+                    grads_to_array3(py, grads, n_obs, n_params)?
+                        .into_any()
+                        .unbind(),
+                ))
+            }
+        }
     }
 
     /// Gradient of a real loss of the output of `circuit` on the GPU; see

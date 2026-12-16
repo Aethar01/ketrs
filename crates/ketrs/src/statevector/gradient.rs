@@ -652,6 +652,19 @@ impl<T: Scalar> DenseState<T> {
             let flat = circuit.flatten()?;
             return self.expectations_gradient(&flat, parameters, observables);
         }
+        let compiled_obs: Vec<CompiledPauliSum<T>> = observables
+            .iter()
+            .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
+            .collect::<Result<_, _>>()?;
+        self.expectations_gradient_compiled(circuit, parameters, &compiled_obs)
+    }
+
+    fn expectations_gradient_compiled(
+        &self,
+        circuit: &Circuit,
+        parameters: &[f64],
+        compiled_obs: &[CompiledPauliSum<T>],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
         let bound = circuit.bind(parameters)?;
         if bound.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {
@@ -660,12 +673,8 @@ impl<T: Scalar> DenseState<T> {
             });
         }
         bound.check_unitary()?;
-        if observables.is_empty() {
+        if compiled_obs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
-        }
-        if observables.len() == 1 {
-            let (v, g) = self.expectation_gradient(circuit, parameters, observables[0])?;
-            return Ok((vec![v], vec![g]));
         }
         let mut final_state = self.clone();
         final_state.run(&bound)?;
@@ -674,12 +683,7 @@ impl<T: Scalar> DenseState<T> {
         // For states that fit comfortably in L2/L3 cache (<= 2^17 amplitudes),
         // running each observable's tiled backward sweep in parallel across
         // Rayon workers saturates all CPU cores with minimal overhead.
-        if self.n_qubits <= 17 {
-            let compiled_obs: Result<Vec<_>, Error> = observables
-                .iter()
-                .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
-                .collect();
-            let compiled_obs = compiled_obs?;
+        if compiled_obs.len() >= 2 && self.n_qubits <= 17 {
             let results: Vec<(f64, Vec<f64>)> = compiled_obs
                 .par_iter()
                 .map(|op| {
@@ -701,17 +705,26 @@ impl<T: Scalar> DenseState<T> {
             return Ok((values, gradients));
         }
 
-        let mut values = Vec::with_capacity(observables.len());
-        let mut lambdas: Vec<Vec<T>> = Vec::with_capacity(observables.len());
-        for &observable in observables {
-            let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
+        let mut values = Vec::with_capacity(compiled_obs.len());
+        let mut lambdas: Vec<Vec<T>> = Vec::with_capacity(compiled_obs.len());
+        for op in compiled_obs {
             let mut h_psi = vec![T::ZERO; self.amps.len()];
             op.apply(&final_state.amps, &mut h_psi);
             values.push(dot(&final_state.amps, &h_psi).to_complex().re);
             lambdas.push(h_psi);
         }
 
-        let mut gradients = vec![vec![0.0; parameters.len()]; observables.len()];
+        if compiled_obs.len() == 1 {
+            let mut gradient = vec![0.0; parameters.len()];
+            sweep(
+                &steps,
+                &mut final_state.amps,
+                &mut lambdas[0],
+                &mut gradient,
+            );
+            return Ok((values, vec![gradient]));
+        }
+        let mut gradients = vec![vec![0.0; parameters.len()]; compiled_obs.len()];
         sweep_multi(&steps, &mut final_state.amps, &mut lambdas, &mut gradients);
         Ok((values, gradients))
     }
@@ -728,26 +741,84 @@ impl<T: Scalar> DenseState<T> {
             let flat = circuit.flatten()?;
             return self.expectation_gradient_batch(&flat, parameters_batch, observable);
         }
+        if circuit.n_qubits() != self.n_qubits {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits,
+                found: circuit.n_qubits(),
+            });
+        }
+        circuit.check_unitary()?;
         let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
-        let results: Result<Vec<(f64, Vec<f64>)>, Error> = parameters_batch
-            .par_iter()
-            .map(|&parameters| {
-                let bound = circuit.bind(parameters)?;
-                let mut final_state = self.clone();
-                final_state.run(&bound)?;
-                let mut h_psi = vec![T::ZERO; self.amps.len()];
-                op.apply(&final_state.amps, &mut h_psi);
-                let value = dot(&final_state.amps, &h_psi).to_complex().re;
-                let gradient = adjoint_gradient_in_place(
-                    circuit,
-                    &bound,
-                    parameters.len(),
-                    &mut final_state.amps,
-                    &mut h_psi,
-                )?;
-                Ok((value, gradient))
-            })
-            .collect();
+        let eval_one = |parameters: &[f64]| -> Result<(f64, Vec<f64>), Error> {
+            let bound = circuit.bind(parameters)?;
+            let mut final_state = self.clone();
+            final_state.run(&bound)?;
+            let mut h_psi = vec![T::ZERO; self.amps.len()];
+            op.apply(&final_state.amps, &mut h_psi);
+            let value = dot(&final_state.amps, &h_psi).to_complex().re;
+            let gradient = adjoint_gradient_in_place(
+                circuit,
+                &bound,
+                parameters.len(),
+                &mut final_state.amps,
+                &mut h_psi,
+            )?;
+            Ok((value, gradient))
+        };
+        let results: Result<Vec<(f64, Vec<f64>)>, Error> = if self.n_qubits >= 20 {
+            parameters_batch.iter().map(|&p| eval_one(p)).collect()
+        } else {
+            parameters_batch.par_iter().map(|&p| eval_one(p)).collect()
+        };
+        let results = results?;
+        let mut values = Vec::with_capacity(results.len());
+        let mut grads = Vec::with_capacity(results.len());
+        for (v, g) in results {
+            values.push(v);
+            grads.push(g);
+        }
+        Ok((values, grads))
+    }
+
+    /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
+    /// batch of parameter vectors, pre-compiling every observable once.
+    ///
+    /// Runs batch items in parallel for `n_qubits < 20` and serially for
+    /// `n_qubits >= 20` (where each item already saturates Rayon internally)
+    /// to avoid multiplying peak statevector memory by thread count.
+    #[allow(clippy::type_complexity)]
+    pub fn expectations_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        observables: &[&PauliSum],
+    ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient_batch(&flat, parameters_batch, observables);
+        }
+        if circuit.n_qubits() != self.n_qubits {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits,
+                found: circuit.n_qubits(),
+            });
+        }
+        circuit.check_unitary()?;
+        let compiled_obs: Vec<CompiledPauliSum<T>> = observables
+            .iter()
+            .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
+            .collect::<Result<_, _>>()?;
+        let results: Result<Vec<(Vec<f64>, Vec<Vec<f64>>)>, Error> = if self.n_qubits >= 20 {
+            parameters_batch
+                .iter()
+                .map(|&p| self.expectations_gradient_compiled(circuit, p, &compiled_obs))
+                .collect()
+        } else {
+            parameters_batch
+                .par_iter()
+                .map(|&p| self.expectations_gradient_compiled(circuit, p, &compiled_obs))
+                .collect()
+        };
         let results = results?;
         let mut values = Vec::with_capacity(results.len());
         let mut grads = Vec::with_capacity(results.len());

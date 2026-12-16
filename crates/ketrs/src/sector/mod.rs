@@ -387,6 +387,14 @@ impl<T: Scalar> SectorState<T> {
         Ok(op.expectation(&self.amps))
     }
 
+    /// `⟨ψ|Hᵢ|ψ⟩` for every observable in `observables`.
+    pub fn expectations(&self, observables: &[PauliSum]) -> Result<Vec<f64>, Error> {
+        observables
+            .iter()
+            .map(|obs| self.expectation(obs))
+            .collect()
+    }
+
     /// `H|ψ⟩`; `H` must conserve the sector.
     pub fn apply_pauli_sum(&self, hamiltonian: &PauliSum) -> Result<Self, Error> {
         let op =

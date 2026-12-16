@@ -696,6 +696,22 @@ impl<T: Scalar> DenseState<T> {
         Ok(op.expectation(&self.amps))
     }
 
+    /// `⟨ψ|Hᵢ|ψ⟩` for every observable in `observables`. Evaluates observables
+    /// in parallel when `n_qubits <= 17` and `observables.len() >= 2`.
+    pub fn expectations(&self, observables: &[PauliSum]) -> Result<Vec<f64>, Error> {
+        if observables.len() >= 2 && self.n_qubits <= 17 {
+            observables
+                .par_iter()
+                .map(|obs| self.expectation(obs))
+                .collect()
+        } else {
+            observables
+                .iter()
+                .map(|obs| self.expectation(obs))
+                .collect()
+        }
+    }
+
     /// `H|ψ⟩`, computed without forming a matrix. The result is generally
     /// not normalised.
     pub fn apply_pauli_sum(&self, hamiltonian: &PauliSum) -> Result<Self, Error> {

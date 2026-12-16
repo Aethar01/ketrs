@@ -10,11 +10,15 @@ Wire ordering: each PennyLane wire ``wires[i]`` maps to ketrs qubit ``i``.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+import sys
+from typing import Any, Literal
+import warnings
 
 import numpy as np
 
-from ketrs import Circuit, PauliSum
+from ketrs import Circuit, Parameter, PauliSum
+
+__all__ = ["from_pennylane", "pauli_sum_from_pennylane"]
 
 # PennyLane gate name -> (ketrs method name, expected param count, expected wire count)
 _DIRECT: dict[str, tuple[str, int, int]] = {
@@ -53,13 +57,376 @@ _DIRECT: dict[str, tuple[str, int, int]] = {
 _IGNORED = {"Identity", "I", "Barrier", "WireCut", "Snapshot"}
 
 
+class _ParamBox:
+    """Float64-like symbolic wrapper around a ``ketrs.Parameter`` expression.
+
+    Exposes ``dtype = np.float64``, ``shape = ()``, ``ndim = 0`` and disables
+    NumPy ufunc hijacking (``__array_ufunc__ = None``) so PennyLane 2.0's
+    ``autoray`` / ``arg_specs`` validation and left-hand NumPy constants work
+    seamlessly inside gates and templates (e.g. ``StronglyEntanglingLayers``).
+    """
+
+    __array_ufunc__ = None
+    dtype = np.dtype(np.float64)
+    shape: tuple[int, ...] = ()
+    ndim = 0
+    size = 1
+
+    def __init__(self, expr: Parameter):
+        self.expr = expr
+
+    @staticmethod
+    def _unwrap(other: Any) -> Parameter | float:
+        if isinstance(other, _ParamBox):
+            return other.expr
+        if isinstance(other, Parameter):
+            return other
+        arr = np.asarray(other)
+        if arr.ndim > 0:
+            raise TypeError("cannot combine scalar _ParamBox with non-scalar array directly")
+        return float(arr.astype(np.float64).item())
+
+    def _binop_maybe_array(self, other: Any, scalar_fn, array_fn) -> _ParamBox | _ParamArray:
+        if isinstance(other, _ParamArray):
+            return array_fn(other)
+        if isinstance(other, np.ndarray) and other.ndim > 0:
+            out = np.empty(other.shape, dtype=object)
+            for idx, val in np.ndenumerate(other):
+                out[idx] = scalar_fn(float(val))
+            return _ParamArray(out)
+        return scalar_fn(self._unwrap(other))
+
+    def __add__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(self.expr + x), lambda a: a.__radd__(self)
+        )
+
+    def __radd__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(x + self.expr), lambda a: a.__add__(self)
+        )
+
+    def __sub__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(self.expr - x), lambda a: a.__rsub__(self)
+        )
+
+    def __rsub__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(x - self.expr), lambda a: a.__sub__(self)
+        )
+
+    def __mul__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(self.expr * x), lambda a: a.__rmul__(self)
+        )
+
+    def __rmul__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other, lambda x: _ParamBox(x * self.expr), lambda a: a.__mul__(self)
+        )
+
+    def __truediv__(self, other: Any) -> _ParamBox | _ParamArray:
+        return self._binop_maybe_array(
+            other,
+            lambda x: _ParamBox(self.expr / float(x)),
+            lambda _a: (_ for _ in ()).throw(TypeError("division by symbolic parameter is not affine")),
+        )
+
+    def __neg__(self) -> _ParamBox:
+        return _ParamBox(-self.expr)
+
+    def __pos__(self) -> _ParamBox:
+        return self
+
+
+class _ParamArray:
+    """Float64-like N-D container of ``_ParamBox`` symbolic parameters."""
+
+    __array_ufunc__ = None
+    dtype = np.dtype(np.float64)
+
+    def __init__(self, arr: np.ndarray):
+        self._arr = arr
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._arr.shape
+
+    @property
+    def ndim(self) -> int:
+        return self._arr.ndim
+
+    @property
+    def size(self) -> int:
+        return self._arr.size
+
+    @property
+    def T(self) -> _ParamArray:
+        return _ParamArray(self._arr.T)
+
+    def transpose(self, *axes: Any) -> _ParamArray:
+        return _ParamArray(self._arr.transpose(*axes))
+
+    def copy(self) -> _ParamArray:
+        return _ParamArray(self._arr.copy())
+
+    def astype(self, _dtype: Any, copy: bool = True) -> _ParamArray:
+        return self.copy() if copy else self
+
+    def __len__(self) -> int:
+        return len(self._arr)
+
+    def __iter__(self):
+        for item in self._arr:
+            yield item if isinstance(item, _ParamBox) else _ParamArray(item)
+
+    @staticmethod
+    def _wrap(out: Any) -> Any:
+        if isinstance(out, np.ndarray):
+            if out.ndim == 0:
+                return out.item()
+            return _ParamArray(out)
+        return out
+
+    def __getitem__(self, idx: Any) -> Any:
+        return self._wrap(self._arr[idx])
+
+    def reshape(self, *shape: Any) -> Any:
+        return self._wrap(self._arr.reshape(*shape))
+
+    def ravel(self) -> _ParamArray:
+        return _ParamArray(self._arr.ravel())
+
+    def flatten(self) -> _ParamArray:
+        return _ParamArray(self._arr.flatten())
+
+    def tolist(self) -> Any:
+        return self._arr.tolist()
+
+    def _binop(self, other: Any, fn) -> Any:
+        rhs = other._arr if isinstance(other, _ParamArray) else other
+        return self._wrap(fn(self._arr, rhs))
+
+    def __add__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a + b)
+
+    def __radd__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: b + a)
+
+    def __sub__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a - b)
+
+    def __rsub__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: b - a)
+
+    def __mul__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a * b)
+
+    def __rmul__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: b * a)
+
+    def __truediv__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a / b)
+
+    def __neg__(self) -> _ParamArray:
+        return _ParamArray(-self._arr)
+
+    def __pos__(self) -> _ParamArray:
+        return self
+
+
 def _wire_list(wires: Any) -> list[Any]:
     if hasattr(wires, "tolist"):
         return list(wires.tolist())
     return list(wires)
 
 
-def _extract_operations(source: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> tuple[list[Any], list[Any]]:
+def _is_sympy_expr(val: Any) -> bool:
+    return hasattr(val, "free_symbols") and hasattr(val, "diff") and hasattr(val, "subs")
+
+
+def _is_trainable_value(val: Any) -> bool:
+    """Return True if ``val`` (or a nested list/tuple element) carries an
+    explicit trainable marker (``requires_grad=True`` or symbolic param).
+    """
+    if isinstance(val, (_ParamBox, _ParamArray, Parameter)):
+        return True
+    if getattr(val, "requires_grad", False):
+        return True
+    if _is_sympy_expr(val):
+        return True
+    if isinstance(val, (list, tuple)):
+        return any(_is_trainable_value(v) for v in val)
+    return False
+
+
+def _is_numeric_param_arg(val: Any) -> bool:
+    """Return True if ``val`` is a floating-point scalar or numeric ndarray
+    eligible for symbolic tracing when ``parametric=True`` on a QNode/function.
+    """
+    if isinstance(val, (bool, str, bytes)):
+        return False
+    if isinstance(val, (float, np.floating)):
+        return True
+    if isinstance(val, (_ParamBox, _ParamArray, Parameter)):
+        return True
+    if hasattr(val, "dtype") and hasattr(val, "shape"):
+        try:
+            dt = np.dtype(val.dtype)
+            return np.issubdtype(dt, np.floating)
+        except TypeError:
+            return False
+    return False
+
+
+def _symbolize_arg(
+    val: Any, alloc_circ: Circuit, *, all_numeric: bool, state: dict[str, bool]
+) -> Any:
+    """Replace trainable (or all floating-point when ``all_numeric=True``)
+    arguments with ``_ParamBox`` / ``_ParamArray`` backed by ``alloc_circ``.
+    """
+    if isinstance(val, (_ParamBox, _ParamArray)):
+        state["did_symbolize"] = True
+        return val
+    if isinstance(val, Parameter):
+        state["did_symbolize"] = True
+        return _ParamBox(val)
+    if _is_sympy_expr(val):
+        state["did_symbolize"] = True
+        return val
+    should_trace = (all_numeric and _is_numeric_param_arg(val)) or bool(
+        getattr(val, "requires_grad", False)
+    )
+    if should_trace:
+        arr = np.asarray(
+            val.detach().cpu().numpy() if hasattr(val, "detach") else val,
+            dtype=np.float64,
+        )
+        state["did_symbolize"] = True
+        if arr.ndim == 0:
+            return _ParamBox(alloc_circ.parameter())
+        params = alloc_circ.parameters(int(arr.size))
+        boxes = np.empty(arr.size, dtype=object)
+        for i, p in enumerate(params):
+            boxes[i] = _ParamBox(p)
+        return _ParamArray(boxes.reshape(arr.shape))
+    if isinstance(val, list):
+        return [_symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state) for v in val]
+    if isinstance(val, tuple):
+        return tuple(
+            _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state) for v in val
+        )
+    return val
+
+
+def _pennylane_module_order(source: Any = None) -> list[str]:
+    """Order ``pennylane2`` / ``pennylane`` candidates using the owner module
+    of ``source`` first, then already-loaded packages in ``sys.modules``, so we
+    never trace a Classic QNode inside PennyLane 2.0's queue or import both
+    packages unnecessarily.
+    """
+    ordered: list[str] = []
+    if source is not None:
+        owner = type(source).__module__.split(".")[0]
+        if owner in ("pennylane2", "pennylane"):
+            ordered.append(owner)
+        fn = getattr(source, "func", source)
+        globs = getattr(fn, "__globals__", None)
+        if isinstance(globs, dict):
+            for val in globs.values():
+                mod_name = getattr(val, "__name__", "")
+                if mod_name in ("pennylane2", "pennylane") and mod_name not in ordered:
+                    ordered.append(mod_name)
+    for name in ("pennylane2", "pennylane"):
+        if name in sys.modules and name not in ordered:
+            ordered.append(name)
+    if not ordered:
+        ordered = ["pennylane2", "pennylane"]
+    return ordered
+
+
+def _get_pennylane_queuing_candidates(source: Any = None) -> list[tuple[Any, Any]]:
+    out: list[tuple[Any, Any]] = []
+    for mod_name in _pennylane_module_order(source):
+        try:
+            qml = __import__(mod_name)
+            q_cls = getattr(getattr(qml, "queuing", None), "AnnotatedQueue", None)
+            ts_cls = getattr(getattr(qml, "tape", None), "QuantumScript", None)
+            if q_cls is not None:
+                out.append((q_cls, ts_cls))
+        except Exception:
+            pass
+    return out
+
+
+def _trace_callable_symbolically(
+    source: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    all_numeric: bool,
+) -> tuple[list[Any], list[Any], int] | None:
+    """Trace a PennyLane QNode or quantum function with symbolic ``_ParamBox`` /
+    ``_ParamArray`` inputs so shared parameters and affine expressions survive.
+    """
+    candidates = _get_pennylane_queuing_candidates(source)
+    if not candidates:
+        return None
+    fn = getattr(source, "func", source)
+    if not callable(fn):
+        return None
+    alloc_circ = Circuit(1)
+    state = {"did_symbolize": False}
+    sym_args = tuple(
+        _symbolize_arg(a, alloc_circ, all_numeric=all_numeric, state=state) for a in args
+    )
+    sym_kwargs = {
+        k: _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state)
+        for k, v in kwargs.items()
+    }
+    if not state["did_symbolize"]:
+        return None
+
+    last_res: tuple[list[Any], list[Any], int] | None = None
+    for q_cls, ts_cls in candidates:
+        with q_cls() as q:
+            fn(*sym_args, **sym_kwargs)
+        if ts_cls is not None and hasattr(ts_cls, "from_queue"):
+            tape = ts_cls.from_queue(q)
+            ops = list(tape.operations)
+            wires = _wire_list(tape.wires) if hasattr(tape, "wires") else _infer_wires(ops)
+        else:
+            ops = [op for op in q.queue if not _is_measurement_process(op)]
+            wires = _infer_wires(ops)
+        last_res = (ops, wires, alloc_circ.n_parameters)
+        if ops:
+            return last_res
+    return last_res
+
+
+def _is_measurement_process(obj: Any) -> bool:
+    cls_names = [c.__name__ for c in type(obj).__mro__]
+    return any(
+        n
+        in (
+            "MeasurementProcess",
+            "ExpectationMP",
+            "SampleMP",
+            "CountsMP",
+            "StateMP",
+            "ProbabilityMP",
+            "VarianceMP",
+        )
+        for n in cls_names
+    )
+
+
+def _extract_operations(
+    source: Any,
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+) -> tuple[list[Any], list[Any]]:
     """Return ``(operations, wire_order)`` from a tape, QNode, or op sequence."""
     kwargs = kwargs or {}
     if hasattr(source, "operations"):
@@ -67,22 +434,44 @@ def _extract_operations(source: Any, args: tuple[Any, ...] = (), kwargs: dict[st
         wires = _wire_list(source.wires) if hasattr(source, "wires") else _infer_wires(ops)
         return ops, wires
     if callable(source):
-        # Prefer PennyLane >= 0.37 / 2.0 workflow.construct_tape over deprecated QNode.construct.
-        for mod_name in ("pennylane2.workflow", "pennylane.workflow"):
-            try:
-                wf = __import__(mod_name, fromlist=["construct_tape"])
-                construct_tape = getattr(wf, "construct_tape", None)
+        # Prefer PennyLane >= 0.37 / 2.0 workflow.construct_tape for QNodes.
+        is_qnode = hasattr(source, "func") and (
+            hasattr(source, "device") or hasattr(source, "construct")
+        )
+        if is_qnode:
+            for mod_name in _pennylane_module_order(source):
+                try:
+                    qml = __import__(mod_name)
+                    construct_tape = getattr(
+                        getattr(qml, "workflow", None), "construct_tape", None
+                    )
+                except Exception:
+                    construct_tape = None
                 if construct_tape is not None:
                     tape = construct_tape(source)(*args, **kwargs)
                     return _extract_operations(tape)
-            except Exception:
-                pass
-        if hasattr(source, "construct"):
-            source.construct(args, kwargs)
-            tape = getattr(source, "tape", None) or getattr(source, "qtape", None)
-            if tape is None:
-                raise ValueError("could not extract tape from PennyLane QNode")
-            return _extract_operations(tape)
+            if hasattr(source, "construct"):
+                source.construct(args, kwargs)
+                tape = getattr(source, "tape", None) or getattr(source, "qtape", None)
+                if tape is None:
+                    raise ValueError("could not extract tape from PennyLane QNode")
+                return _extract_operations(tape)
+        # Plain quantum function without QNode wrapper.
+        candidates = _get_pennylane_queuing_candidates(source)
+        last_pair: tuple[list[Any], list[Any]] | None = None
+        for q_cls, ts_cls in candidates:
+            with q_cls() as q:
+                source(*args, **kwargs)
+            if ts_cls is not None and hasattr(ts_cls, "from_queue"):
+                ops, wires = _extract_operations(ts_cls.from_queue(q))
+            else:
+                ops = [op for op in q.queue if not _is_measurement_process(op)]
+                wires = _infer_wires(ops)
+            last_pair = (ops, wires)
+            if ops:
+                return last_pair
+        if last_pair is not None:
+            return last_pair
     if isinstance(source, Sequence):
         ops = list(source)
         return ops, _infer_wires(ops)
@@ -116,8 +505,114 @@ def _infer_wires(ops: Sequence[Any]) -> list[Any]:
     return seen
 
 
+def _max_existing_param_index(ops: Sequence[Any]) -> int:
+    """Return the highest ``ketrs.Parameter`` index already present in ``ops``
+    (or ``-1`` if none), so fresh ``circ.parameter()`` allocations never collide
+    with pre-existing parameter indices.
+    """
+    max_idx = -1
+
+    def _visit_val(val: Any) -> None:
+        nonlocal max_idx
+        if isinstance(val, _ParamBox):
+            val = val.expr
+        if isinstance(val, Parameter):
+            for idx, _ in val.terms:
+                if idx > max_idx:
+                    max_idx = idx
+        elif isinstance(val, _ParamArray):
+            for item in val._arr.flat:
+                _visit_val(item)
+
+    def _visit_op(op: Any) -> None:
+        for p in getattr(op, "parameters", getattr(op, "data", ())):
+            _visit_val(p)
+        base = getattr(op, "base", None)
+        if base is not None:
+            _visit_op(base)
+
+    for op in ops:
+        _visit_op(op)
+    return max_idx
+
+
 def _scalar(val: Any) -> float:
+    if hasattr(val, "detach"):
+        val = val.detach().cpu().numpy()
     return float(np.asarray(val, dtype=np.float64).item())
+
+
+def _sympy_real_float(expr: Any) -> float:
+    val = complex(expr.evalf()) if hasattr(expr, "evalf") else complex(expr)
+    if abs(val.imag) > 1e-12:
+        raise TypeError(f"complex symbolic angle coefficient {expr!r} is not supported")
+    return float(val.real)
+
+
+def _ensure_param_capacity(circ: Circuit, expr: Parameter) -> None:
+    terms = expr.terms
+    if terms:
+        need = max(idx for idx, _ in terms) + 1
+        if need > circ.n_parameters:
+            circ.parameters(need - circ.n_parameters)
+
+
+def _angle(
+    val: Any,
+    circ: Circuit,
+    param_mode: Literal["auto", "all", "none"],
+    sym_map: dict[Any, Parameter],
+) -> float | Parameter:
+    """Convert a PennyLane gate angle into a float or affine ``ketrs.Parameter``."""
+    if isinstance(val, _ParamBox):
+        if param_mode == "none":
+            raise ValueError("cannot bind symbolic ketrs.Parameter with parametric=False")
+        _ensure_param_capacity(circ, val.expr)
+        return val.expr
+    if isinstance(val, Parameter):
+        if param_mode == "none":
+            raise ValueError("cannot bind symbolic ketrs.Parameter with parametric=False")
+        _ensure_param_capacity(circ, val)
+        return val
+    # SymPy-style symbolic expressions: convert any affine expression (including
+    # symbolic constants like `pi * x + sqrt(2)`) to affine ketrs.Parameters.
+    if _is_sympy_expr(val):
+        free = sorted(val.free_symbols, key=lambda s: str(s))
+        if not free:
+            return _sympy_real_float(val)
+        if param_mode == "none":
+            raise ValueError(f"cannot bind symbolic expression {val!r} with parametric=False")
+        expanded = val.expand() if hasattr(val, "expand") else val
+        const_expr = expanded.subs({s: 0 for s in free})
+        if const_expr.free_symbols:
+            raise TypeError(
+                f"nonlinear symbolic angle {val!r} is not supported; ketrs supports affine parameter expressions"
+            )
+        const_val = _sympy_real_float(const_expr)
+        reconstructed = const_expr
+        acc: float | Parameter = const_val
+        for sym in free:
+            coeff_expr = expanded.diff(sym)
+            if coeff_expr.free_symbols:
+                raise TypeError(
+                    f"nonlinear symbolic angle {val!r} is not supported; ketrs supports affine parameter expressions"
+                )
+            cf = _sympy_real_float(coeff_expr)
+            reconstructed = reconstructed + coeff_expr * sym
+            if sym not in sym_map:
+                sym_map[sym] = circ.parameter()
+            acc = acc + sym_map[sym] * cf
+        residual = (expanded - reconstructed).simplify() if hasattr(expanded, "simplify") else (expanded - reconstructed)
+        if residual != 0:
+            raise TypeError(
+                f"nonlinear symbolic angle {val!r} is not supported; ketrs supports affine parameter expressions"
+            )
+        return acc
+    if param_mode == "all":
+        return circ.parameter()
+    if param_mode == "auto" and getattr(val, "requires_grad", False):
+        return circ.parameter()
+    return _scalar(val)
 
 
 def _normalize_control_values(raw: Any, n_controls: int) -> list[bool]:
@@ -146,7 +641,13 @@ def _normalize_control_values(raw: Any, n_controls: int) -> list[bool]:
     return out
 
 
-def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
+def _append_op(
+    circ: Circuit,
+    op: Any,
+    wire_map: dict[Any, int],
+    param_mode: Literal["auto", "all", "none"],
+    sym_map: dict[Any, Parameter],
+) -> None:
     name = getattr(op, "name", type(op).__name__)
     if name in _IGNORED:
         return
@@ -154,12 +655,18 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
     wires = [wire_map[w] for w in _wire_list(getattr(op, "wires", ()))]
     params = list(getattr(op, "parameters", getattr(op, "data", ())))
 
-    # Adjoint wrapper: invert inner operation cleanly.
-    if name.startswith("Adjoint(") or (hasattr(op, "base") and type(op).__name__ == "Adjoint"):
+    # Adjoint wrapper: invert inner operation cleanly while preserving parameter indices.
+    if name.startswith("Adjoint(") or (
+        hasattr(op, "base") and type(op).__name__ in ("Adjoint", "Adjoint2")
+    ):
         base = getattr(op, "base", None)
         if base is not None:
             sub = Circuit(circ.n_qubits)
-            _append_op(sub, base, wire_map)
+            if circ.n_parameters > 0:
+                sub.parameters(circ.n_parameters)
+            _append_op(sub, base, wire_map, param_mode, sym_map)
+            if sub.n_parameters > circ.n_parameters:
+                circ.parameters(sub.n_parameters - circ.n_parameters)
             if not sub.is_unitary:
                 raise ValueError(f"cannot take Adjoint of non-unitary PennyLane operation {name!r}")
             circ.extend(sub.inverse())
@@ -167,7 +674,7 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
 
     # Controlled wrapper: delegate to Circuit.control with optional 0-control X wrappers.
     if (
-        type(op).__name__ in ("Controlled", "ControlledOp")
+        type(op).__name__ in ("Controlled", "ControlledOp", "Controlled2", "ControlledOp2")
         and hasattr(op, "base")
         and hasattr(op, "control_wires")
     ):
@@ -180,7 +687,11 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
         for q in zeros:
             circ.x(q)
         sub = Circuit(circ.n_qubits)
-        _append_op(sub, op.base, wire_map)
+        if circ.n_parameters > 0:
+            sub.parameters(circ.n_parameters)
+        _append_op(sub, op.base, wire_map, param_mode, sym_map)
+        if sub.n_parameters > circ.n_parameters:
+            circ.parameters(sub.n_parameters - circ.n_parameters)
         circ.extend(sub.control(ctrl_wires))
         for q in zeros:
             circ.x(q)
@@ -189,7 +700,7 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
     if name in _DIRECT:
         method, n_p, n_w = _DIRECT[name]
         if len(params) == n_p and len(wires) == n_w:
-            args = [_scalar(p) for p in params] + wires
+            args = [_angle(p, circ, param_mode, sym_map) for p in params] + wires
             getattr(circ, method)(*args)
             return
 
@@ -200,7 +711,7 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
 
     if name == "Rot" and len(params) == 3 and len(wires) == 1:
         # PennyLane Rot(phi, theta, omega) = RZ(omega) RY(theta) RZ(phi).
-        phi, theta, omega = (_scalar(p) for p in params)
+        phi, theta, omega = (_angle(p, circ, param_mode, sym_map) for p in params)
         circ.rz(phi, wires[0]).ry(theta, wires[0]).rz(omega, wires[0])
         return
 
@@ -228,7 +739,7 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
                 raise ValueError(
                     f"PauliRot word {word_str!r} length ({len(word_str)}) does not match wires ({len(wires)})"
                 )
-            theta = _scalar(params[0])
+            theta = _angle(params[0], circ, param_mode, sym_map)
             label = ["I"] * circ.n_qubits
             for p_char, q in zip(word_str, wires):
                 label[circ.n_qubits - 1 - q] = p_char
@@ -237,7 +748,10 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
 
     if name == "GlobalPhase" and len(params) == 1:
         # PennyLane GlobalPhase(phi) applies exp(-i phi) I.
-        circ.global_phase -= _scalar(params[0])
+        val = params[0]
+        if isinstance(val, (_ParamBox, Parameter)) or _is_sympy_expr(val):
+            raise ValueError("symbolic GlobalPhase is not supported in ketrs")
+        circ.global_phase -= _scalar(val)
         return
 
     if name == "QubitUnitary" and len(params) == 1 and len(wires) in (1, 2):
@@ -260,7 +774,7 @@ def _append_op(circ: Circuit, op: Any, wire_map: dict[Any, int]) -> None:
         decomp = op.decomposition()
         if decomp:
             for sub_op in decomp:
-                _append_op(circ, sub_op, wire_map)
+                _append_op(circ, sub_op, wire_map, param_mode, sym_map)
             return
 
     raise NotImplementedError(f"unsupported PennyLane operation {name!r} on wires {wires}")
@@ -272,25 +786,79 @@ def from_pennylane(
     *,
     args: tuple[Any, ...] = (),
     kwargs: dict[str, Any] | None = None,
+    parametric: Literal["auto"] | bool = "auto",
 ) -> Circuit:
-    """Convert a PennyLane tape, QNode, or operation list into a ketrs ``Circuit``.
-
-    Numeric gate parameters on the tape/QNode are converted as bound floats.
+    """Convert a PennyLane tape, QNode, quantum function, or operation list
+    into a ketrs ``Circuit``.
 
     Parameters
     ----------
     source:
-        A PennyLane ``QuantumTape`` / ``QuantumScript``, a ``QNode``, or a
-        sequence of PennyLane operations.
+        A PennyLane ``QuantumTape`` / ``QuantumScript``, a ``QNode``, a
+        quantum function, or a sequence of PennyLane operations.
     wires:
         Optional explicit wire ordering mapping ``wires[i]`` to ketrs qubit ``i``.
         When omitted and all wire labels are non-negative integers, wire ``k``
         maps directly to ketrs qubit ``k`` (width ``max(wires) + 1``), matching
         ``pauli_sum_from_pennylane``.
     args, kwargs:
-        Arguments forwarded when ``source`` is a ``QNode``.
+        Arguments forwarded when ``source`` is a ``QNode`` or quantum function.
+    parametric:
+        Controls how gate angles are converted:
+        - ``"auto"`` (default): preserves ``ketrs.Parameter``, SymPy affine
+          expressions, and tensors/arrays marked ``requires_grad=True`` as
+          ``ketrs.Parameter``s; plain floats and plain NumPy arrays stay bound.
+        - ``True``: traces QNodes / quantum functions symbolically (invoking
+          the underlying quantum function directly, bypassing QNode-level
+          transform pipelines, while preserving parameter sharing, weight array
+          shapes, affine expressions like ``2*w[0] - w[1] + 0.5``, and templates
+          such as ``StronglyEntanglingLayers``) or promotes all rotation angles
+          on a tape / op sequence into ``ketrs.Parameter``s.
+        - ``False``: binds all parameters to concrete floats (raises
+          ``ValueError`` if symbolic parameters with no numeric value appear).
     """
-    ops, inferred_wires = _extract_operations(source, args=args, kwargs=kwargs)
+    if parametric not in ("auto", True, False):
+        raise ValueError(f"parametric must be 'auto', True, or False, got {parametric!r}")
+    kwargs = kwargs or {}
+
+    prealloc_params = 0
+    traced_symbolically = False
+    if callable(source) and not hasattr(source, "operations") and parametric is not False:
+        want_symbolic = (
+            parametric is True
+            or any(_is_trainable_value(a) for a in args)
+            or any(_is_trainable_value(v) for v in kwargs.values())
+        )
+        if want_symbolic:
+            try:
+                traced = _trace_callable_symbolically(
+                    source, args, kwargs, all_numeric=(parametric is True)
+                )
+            except (TypeError, ValueError, AttributeError) as exc:
+                if parametric is True:
+                    raise ValueError(
+                        f"symbolic tracing failed with parametric=True: {exc}. "
+                        "Use parametric=False to convert bound floats, or express "
+                        "gate angles as affine functions of the arguments."
+                    ) from exc
+                warnings.warn(
+                    f"symbolic PennyLane tracing fell back to tape extraction: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                traced = None
+            if traced is not None:
+                ops, inferred_wires, prealloc_params = traced
+                traced_symbolically = True
+
+    if not traced_symbolically:
+        ops, inferred_wires = _extract_operations(source, args=args, kwargs=kwargs)
+
+    # Preallocate up to the highest pre-existing Parameter index across ops so
+    # fresh circ.parameter() calls never collide with existing indices.
+    existing_max = _max_existing_param_index(ops)
+    prealloc_params = max(prealloc_params, existing_max + 1)
+
     wire_order = (
         list(wires)
         if wires is not None
@@ -298,8 +866,23 @@ def from_pennylane(
     )
     wire_map = {w: i for i, w in enumerate(wire_order)}
     circ = Circuit(len(wire_order))
+    if prealloc_params > 0:
+        circ.parameters(prealloc_params)
+
+    if traced_symbolically:
+        # Symbolic arguments are already `_ParamBox` expressions; keep any other
+        # constant gate angles inside the QNode body as concrete floats.
+        param_mode: Literal["auto", "all", "none"] = "auto"
+    elif parametric is True:
+        param_mode = "all"
+    elif parametric is False:
+        param_mode = "none"
+    else:
+        param_mode = "auto"
+
+    sym_map: dict[Any, Parameter] = {}
     for op in ops:
-        _append_op(circ, op, wire_map)
+        _append_op(circ, op, wire_map, param_mode, sym_map)
     return circ
 
 
@@ -320,8 +903,8 @@ def _extract_pauli_terms(obs: Any) -> list[tuple[float, dict[Any, str]]]:
     name = getattr(obs, "name", type(obs).__name__)
     cls_name = type(obs).__name__
 
-    # LinearCombination / Hamiltonian: has .terms() -> (coeffs, ops)
-    if cls_name in ("LinearCombination", "Hamiltonian") or (
+    # LinearCombination / Hamiltonian: has .coeffs and .ops
+    if cls_name in ("LinearCombination", "LinearCombination2", "Hamiltonian") or (
         hasattr(obs, "coeffs") and hasattr(obs, "ops")
     ):
         coeffs = obs.coeffs
@@ -334,19 +917,25 @@ def _extract_pauli_terms(obs: Any) -> list[tuple[float, dict[Any, str]]]:
         return out
 
     # Sum: has .operands
-    if cls_name == "Sum" and hasattr(obs, "operands"):
+    if (cls_name in ("Sum", "Sum2") or name == "Sum") and hasattr(obs, "operands"):
         out = []
         for sub in obs.operands:
             out.extend(_extract_pauli_terms(sub))
         return out
 
     # SProd: has .scalar and .base
-    if cls_name == "SProd" and hasattr(obs, "scalar") and hasattr(obs, "base"):
+    if (
+        (cls_name in ("SProd", "SProd2") or name == "SProd")
+        and hasattr(obs, "scalar")
+        and hasattr(obs, "base")
+    ):
         sf = _scalar(obs.scalar)
         return [(sf * sc, mapping) for sc, mapping in _extract_pauli_terms(obs.base)]
 
     # Prod / Tensor: has .operands or .obs
-    if cls_name in ("Prod", "Tensor") and (hasattr(obs, "operands") or hasattr(obs, "obs")):
+    if (cls_name in ("Prod", "Prod2", "Tensor") or name in ("Prod", "Tensor")) and (
+        hasattr(obs, "operands") or hasattr(obs, "obs")
+    ):
         factors = list(getattr(obs, "operands", getattr(obs, "obs", ())))
         acc: list[tuple[float, dict[Any, str]]] = [(1.0, {})]
         for factor in factors:
@@ -404,18 +993,14 @@ def pauli_sum_from_pennylane(
         wire_order = list(wires)
     n = len(wire_order)
     if n == 0:
-        # Pure scalar identity term.
-        return PauliSum([("I", sum(c for c, _ in terms))])
+        return PauliSum()
     wire_map = {w: i for i, w in enumerate(wire_order)}
-    ketrs_terms: list[tuple[str, float]] = []
+    pairs: list[tuple[str, float]] = []
     for coeff, mapping in terms:
         chars = ["I"] * n
         for w, ch in mapping.items():
             if w not in wire_map:
-                raise ValueError(f"wire {w!r} not in wire mapping {wire_order!r}")
+                raise ValueError(f"observable wire {w!r} not in wires={wire_order!r}")
             chars[n - 1 - wire_map[w]] = ch
-        ketrs_terms.append(("".join(chars), coeff))
-    return PauliSum(ketrs_terms)
-
-
-__all__ = ["from_pennylane", "pauli_sum_from_pennylane"]
+        pairs.append(("".join(chars), coeff))
+    return PauliSum(pairs)

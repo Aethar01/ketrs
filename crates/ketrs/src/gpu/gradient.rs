@@ -135,10 +135,47 @@ impl GpuStatevector {
             let flat = circuit.flatten()?;
             return self.expectation_gradient_batch(&flat, parameters_batch, observable);
         }
+        if circuit.n_qubits() != self.n_qubits() {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits(),
+                found: circuit.n_qubits(),
+            });
+        }
+        circuit.check_unitary()?;
         let mut values = Vec::with_capacity(parameters_batch.len());
         let mut grads = Vec::with_capacity(parameters_batch.len());
         for &parameters in parameters_batch {
             let (v, g) = self.expectation_gradient(circuit, parameters, observable)?;
+            values.push(v);
+            grads.push(g);
+        }
+        Ok((values, grads))
+    }
+
+    /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
+    /// batch of parameter vectors on the GPU.
+    #[allow(clippy::type_complexity)]
+    pub fn expectations_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        observables: &[&PauliSum],
+    ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient_batch(&flat, parameters_batch, observables);
+        }
+        if circuit.n_qubits() != self.n_qubits() {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits(),
+                found: circuit.n_qubits(),
+            });
+        }
+        circuit.check_unitary()?;
+        let mut values = Vec::with_capacity(parameters_batch.len());
+        let mut grads = Vec::with_capacity(parameters_batch.len());
+        for &parameters in parameters_batch {
+            let (v, g) = self.expectations_gradient(circuit, parameters, observables)?;
             values.push(v);
             grads.push(g);
         }

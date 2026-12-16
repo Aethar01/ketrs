@@ -1,6 +1,9 @@
 //! Python bindings for [`StabilizerState`].
 
-use super::{Observable, PyCircuit, PyStatevector, State, clbit_counts, rng_from_seed, to_py_err};
+use super::{
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_counts, rng_from_seed,
+    to_py_err,
+};
 use crate::density::PyNoiseModel;
 use ketrs::StabilizerState;
 use numpy::PyArray1;
@@ -13,7 +16,7 @@ use std::collections::BTreeMap;
 ///
 /// Scales to thousands of qubits (`O(n²)` bits of memory, `O(n / 64)` word
 /// operations per Clifford gate). Static Clifford circuits with Pauli noise
-/// automatically dispatch `sample_circuit` through a 64-shot word-packed
+/// automatically dispatch `sample_circuit` through a 256-shot SIMD-packed
 /// Pauli-frame sampler.
 #[pyclass(name = "StabilizerState", module = "ketrs")]
 pub(crate) struct PyStabilizerState {
@@ -118,12 +121,25 @@ impl PyStabilizerState {
         self.inner.probability_one(qubit).map_err(to_py_err)
     }
 
-    /// Exact expectation value `⟨ψ|H|ψ⟩` for a Pauli string, `PauliSum`, or
-    /// qubit `Operator`.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
+    /// Exact expectation value `⟨ψ|H|ψ⟩` for a single observable (`float`) or
+    /// a sequence of observables (`ndarray[(m,)]`).
+    fn expectation(&self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
         let state = &self.inner;
-        py.detach(|| state.expectation(&sum)).map_err(to_py_err)
+        match observable {
+            ObservableInput::Single(obs) => {
+                let sum = obs.into_sum()?;
+                let val = py.detach(|| state.expectation(&sum)).map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(obs_list) => {
+                let sums: Vec<_> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let vals = py.detach(|| state.expectations(&sums)).map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
     /// The `n` signed stabilizer generators (qubit 0 rightmost).

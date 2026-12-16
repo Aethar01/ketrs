@@ -709,9 +709,57 @@ impl QuditStatevector {
         mpo: &QuditMpo,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
         use rayon::prelude::*;
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient_batch(&flat, values_batch, mpo);
+        }
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match statevector dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        circuit.check_unitary()?;
         let results: Result<Vec<(f64, Vec<f64>)>, Error> = values_batch
             .par_iter()
             .map(|&vals| self.expectation_gradient(circuit, vals, mpo))
+            .collect();
+        let results = results?;
+        let mut energies = Vec::with_capacity(results.len());
+        let mut grads = Vec::with_capacity(results.len());
+        for (e, g) in results {
+            energies.push(e);
+            grads.push(g);
+        }
+        Ok((energies, grads))
+    }
+
+    /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
+    /// batch of parameter vectors in parallel.
+    #[allow(clippy::type_complexity)]
+    pub fn expectations_gradient_batch(
+        &self,
+        circuit: &Circuit,
+        values_batch: &[&[f64]],
+        mpos: &[&QuditMpo],
+    ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
+        use rayon::prelude::*;
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient_batch(&flat, values_batch, mpos);
+        }
+        if circuit.dims() != self.dims.as_slice() {
+            return Err(Error::InvalidArgument(format!(
+                "circuit dims {:?} do not match statevector dims {:?}",
+                circuit.dims(),
+                self.dims
+            )));
+        }
+        circuit.check_unitary()?;
+        let results: Result<Vec<(Vec<f64>, Vec<Vec<f64>>)>, Error> = values_batch
+            .par_iter()
+            .map(|&vals| self.expectations_gradient(circuit, vals, mpos))
             .collect();
         let results = results?;
         let mut energies = Vec::with_capacity(results.len());

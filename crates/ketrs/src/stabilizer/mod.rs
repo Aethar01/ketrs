@@ -916,6 +916,14 @@ impl StabilizerState {
         Ok(total)
     }
 
+    /// Exact expectation values `⟨ψ|Hᵢ|ψ⟩` for every [`PauliSum`] in `observables`.
+    pub fn expectations(&self, observables: &[PauliSum]) -> Result<Vec<f64>, Error> {
+        observables
+            .iter()
+            .map(|obs| self.expectation(obs))
+            .collect()
+    }
+
     fn format_row(&self, row: usize) -> String {
         let mut s = String::with_capacity(self.n_qubits + 1);
         s.push(if Self::get_bit(&self.r, row) {

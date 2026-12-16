@@ -43,10 +43,38 @@ def test_multi_parameter_arithmetic_and_properties():
     with pytest.raises(ZeroDivisionError):
         _ = a / 0.0
 
-    # Empty batch with wrong column count must still validate n_parameters.
+    # Empty batch with wrong column count must still validate n_parameters,
+    # and empty batch with mismatched qubit count must still raise.
     sv = ketrs.Statevector(2)
     with pytest.raises(ValueError, match="columns"):
-        sv.expectation_gradient_batch(circ, np.empty((0, 99), dtype=np.float64), "ZZ")
+        sv.expectation_gradient(circ, np.empty((0, 99), dtype=np.float64), "ZZ")
+    sv3 = ketrs.Statevector(3)
+    with pytest.raises(ValueError):
+        sv3.expectation_gradient(circ, np.empty((0, 2), dtype=np.float64), "ZZZ")
+
+    # Plain Python list of 0-D NumPy scalars must be treated as 1-D, not 2-D!
+    c2 = ketrs.Circuit(2)
+    p0, p1 = c2.parameters(2)
+    c2.ry(p0, 0).cx(0, 1).rz(p1, 1)
+    v_arr, g_arr = sv.expectation_gradient(c2, np.array([0.3, -0.5]), "ZZ")
+    v_lst, g_lst = sv.expectation_gradient(c2, [np.float64(0.3), np.float64(-0.5)], "ZZ")
+    assert v_lst == pytest.approx(v_arr, abs=1e-12)
+    np.testing.assert_allclose(g_lst, g_arr, atol=1e-12)
+
+    # 1-D NumPy array of observable labels returns (2,), and bool coeffs are not PauliSum pairs.
+    sv_b = ketrs.Statevector.from_circuit(c2.bind([0.3, -0.5]))
+    np.testing.assert_allclose(
+        sv_b.expectation(np.array(["ZZ", "XI"])),
+        [sv_b.expectation("ZZ"), sv_b.expectation("XI")],
+        atol=1e-12,
+    )
+    with pytest.raises(TypeError):
+        sv_b.expectation([("ZZ", True), ("XI", 0.5)])
+    with pytest.raises(TypeError):
+        sv_b.expectation(iter(["ZZ", "XI"]))
+    c0 = ketrs.Circuit(2).h(0)
+    with pytest.raises(TypeError):
+        sv.expectation_gradient(c0, "", "ZZ")
 
 
 def test_uniform_gradients_statevector_and_mps():
@@ -59,34 +87,58 @@ def test_uniform_gradients_statevector_and_mps():
     sv = ketrs.Statevector(3)
     mps = ketrs.MPS(3, max_bond=32, cutoff=0.0)
 
+    # Unified expectation(single) vs expectation(list) across engines.
+    sv_b = ketrs.Statevector.from_circuit(circ.bind(params))
+    dm_b = ketrs.DensityMatrix.from_circuit(circ.bind(params))
+    mps_b = ketrs.MPS.from_circuit(circ.bind(params), max_bond=32, cutoff=0.0)
+    stab = ketrs.StabilizerState.from_circuit(ketrs.Circuit(3).h(0).cx(0, 1).cx(1, 2))
+    assert isinstance(sv_b.expectation(h0), float)
+    assert isinstance(sv_b.expectation([("ZZI", 0.7), ("IXZ", -0.4)]), float)
+    for eng in (sv_b, dm_b, mps_b):
+        pair = eng.expectation([h0, h1])
+        assert pair.shape == (2,)
+        np.testing.assert_allclose(pair, [sv_b.expectation(h0), sv_b.expectation(h1)], atol=1e-11)
+    np.testing.assert_allclose(stab.expectation(["ZZI", "IZZ", "XXX"]), [1.0, 1.0, 1.0], atol=1e-12)
+
+    # Unified expectation_gradient: all 4 (1D|2D) x (single|list) combinations!
     v_sv, g_sv = sv.expectation_gradient(circ, params, h0)
     v_mps, g_mps = mps.expectation_gradient(circ, params, h0)
+    assert isinstance(v_sv, float)
     assert v_mps == pytest.approx(v_sv, abs=1e-11)
     np.testing.assert_allclose(g_mps, g_sv, atol=1e-10)
 
-    vs_sv, jac_sv = sv.expectations_gradient(circ, params, [h0, h1])
-    vs_mps, jac_mps = mps.expectations_gradient(circ, params, [h0, h1])
+    vs_sv, jac_sv = sv.expectation_gradient(circ, params, [h0, h1])
+    vs_mps, jac_mps = mps.expectation_gradient(circ, params, [h0, h1])
     assert vs_sv.shape == (2,)
     assert jac_sv.shape == (2, 3)
     np.testing.assert_allclose(vs_mps, vs_sv, atol=1e-11)
     np.testing.assert_allclose(jac_mps, jac_sv, atol=1e-10)
 
-    bv_sv, bg_sv = sv.expectation_gradient_batch(circ, batch, h0)
-    bv_mps, bg_mps = mps.expectation_gradient_batch(circ, batch, h0)
+    bv_sv, bg_sv = sv.expectation_gradient(circ, batch, h0)
+    bv_mps, bg_mps = mps.expectation_gradient(circ, batch, h0)
     assert bv_sv.shape == (3,)
     assert bg_sv.shape == (3, 3)
     np.testing.assert_allclose(bv_mps, bv_sv, atol=1e-11)
     np.testing.assert_allclose(bg_mps, bg_sv, atol=1e-10)
 
+    bmv_sv, bmg_sv = sv.expectation_gradient(circ, batch, [h0, h1])
+    bmv_mps, bmg_mps = mps.expectation_gradient(circ, batch, [h0, h1])
+    assert bmv_sv.shape == (3, 2)
+    assert bmg_sv.shape == (3, 2, 3)
+    np.testing.assert_allclose(bmv_sv[:, 0], bv_sv, atol=1e-12)
+    np.testing.assert_allclose(bmg_sv[:, 0, :], bg_sv, atol=1e-12)
+    np.testing.assert_allclose(bmv_mps, bmv_sv, atol=1e-11)
+    np.testing.assert_allclose(bmg_mps, bmg_sv, atol=1e-10)
+
     if hasattr(ketrs, "GpuStatevector") and ketrs.gpu_device() is not None:
         gpu = ketrs.GpuStatevector(3)
         v0_g, g0_g = gpu.expectation_gradient(circ, params, h0)
         v1_g, g1_g = gpu.expectation_gradient(circ, params, h1)
-        vs_g, jac_g = gpu.expectations_gradient(circ, params, [h0, h1])
+        vs_g, jac_g = gpu.expectation_gradient(circ, params, [h0, h1])
         np.testing.assert_allclose(vs_g, [v0_g, v1_g], atol=1e-6)
         np.testing.assert_allclose(jac_g, np.vstack([g0_g, g1_g]), atol=1e-6)
 
-        bv_g, bg_g = gpu.expectation_gradient_batch(circ, batch, h0)
+        bv_g, bg_g = gpu.expectation_gradient(circ, batch, h0)
         for k, bp in enumerate(batch):
             vk, gk = gpu.expectation_gradient(circ, bp.tolist(), h0)
             assert bv_g[k] == pytest.approx(vk, abs=1e-6)
@@ -250,3 +302,100 @@ def test_from_pennylane_and_observable_conversion():
     # PauliRot word/wire length mismatch raises ValueError.
     with pytest.raises(ValueError, match="length"):
         from_pennylane([_FakeOp("PauliRot", [0, 1], [0.5], hyperparameters={"pauli_word": "X"})])
+
+
+def test_from_pennylane_parametric_conversion():
+    # 1. Explicit parametric=True on a tape promotes rotation angles to Parameters,
+    #    including inside Adjoint and Controlled wrappers.
+    tape = _FakeTape(
+        operations=[
+            _FakeOp("RY", [0], [0.3]),
+            _FakeOp("CNOT", [0, 1]),
+            Adjoint(_FakeOp("RZ", [1], [0.7])),
+            Controlled(_FakeOp("RX", [1], [0.5]), control_wires=[0]),
+        ],
+        wires=[0, 1],
+    )
+    pcirc = from_pennylane(tape, parametric=True)
+    assert pcirc.n_parameters == 3
+    vals = [0.3, 0.7, 0.5]
+    bound_ref = from_pennylane(tape, parametric=False)
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(pcirc.bind(vals)).amplitudes(),
+        ketrs.Statevector.from_circuit(bound_ref).amplitudes(),
+        atol=1e-12,
+    )
+    val, grad = ketrs.Statevector(2).expectation_gradient(pcirc, vals, "ZZ")
+    assert grad.shape == (3,)
+    assert val == pytest.approx(ketrs.Statevector.from_circuit(bound_ref).expectation("ZZ"), abs=1e-12)
+
+    # 2. Auto mode preserves requires_grad=True scalars and ketrs.Parameter expressions.
+    class _TrainableScalar:
+        requires_grad = True
+        def __init__(self, v):
+            self._v = float(v)
+        def __array__(self, dtype=None):
+            return np.asarray(self._v, dtype=dtype)
+
+    auto_tape = _FakeTape(
+        operations=[
+            _FakeOp("RY", [0], [_TrainableScalar(0.4)]),
+            _FakeOp("RZ", [0], [0.9]),  # constant float stays bound!
+        ],
+        wires=[0],
+    )
+    auto_circ = from_pennylane(auto_tape)
+    assert auto_circ.n_parameters == 1
+    ref_auto = ketrs.Circuit(1).ry(0.4, 0).rz(0.9, 0)
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(auto_circ.bind([0.4])).amplitudes(),
+        ketrs.Statevector.from_circuit(ref_auto).amplitudes(),
+        atol=1e-12,
+    )
+
+    # 3. Direct ketrs.Parameter affine expressions in a PennyLane op list survive intact.
+    tmp = ketrs.Circuit(2)
+    a, b = tmp.parameters(2)
+    sym_circ = from_pennylane(
+        [
+            _FakeOp("RY", [0], [2.0 * a - 0.5 * b + 0.1]),
+            _FakeOp("CNOT", [0, 1]),
+            _FakeOp("RZ", [1], [a + b]),
+        ],
+        wires=[0, 1],
+    )
+    assert sym_circ.n_parameters == 2
+    ref_sym = ketrs.Circuit(2).ry(2.0 * 0.4 - 0.5 * (-0.7) + 0.1, 0).cx(0, 1).rz(0.4 - 0.7, 1)
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(sym_circ.bind([0.4, -0.7])).amplitudes(),
+        ketrs.Statevector.from_circuit(ref_sym).amplitudes(),
+        atol=1e-12,
+    )
+
+    # 4. Pre-existing Parameter index + earlier requires_grad scalar must NOT collide!
+    mixed_circ = from_pennylane(
+        [
+            _FakeOp("RX", [0], [_TrainableScalar(0.2)]),
+            _FakeOp("RY", [1], [a]),  # index 0 already taken!
+        ],
+        wires=[0, 1],
+    )
+    assert mixed_circ.n_parameters == 2  # 0 (a), 1 (trainable)
+    ref_mixed = ketrs.Circuit(2).rx(0.2, 0).ry(0.5, 1)
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(mixed_circ.bind([0.5, 0.2])).amplitudes(),
+        ketrs.Statevector.from_circuit(ref_mixed).amplitudes(),
+        atol=1e-12,
+    )
+
+    # 5. parametric=False must reject purely symbolic ketrs.Parameter.
+    with pytest.raises(ValueError, match="parametric=False"):
+        from_pennylane([_FakeOp("RY", [0], [a])], wires=[0], parametric=False)
+
+    # 6. _ParamBox / _ParamArray support left-hand NumPy scaling without ufunc hijacking.
+    from ketrs.pennylane import _ParamArray, _ParamBox
+    pa = _ParamArray(np.array([_ParamBox(a), _ParamBox(b)], dtype=object))
+    scaled = np.array([2.0, -3.0]) * pa
+    assert isinstance(scaled, _ParamArray)
+    assert scaled[0].expr.terms == [(0, 2.0)]
+    assert scaled[1].expr.terms == [(1, -3.0)]

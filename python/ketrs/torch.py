@@ -14,31 +14,27 @@ from typing import Any
 
 import numpy as np
 
-from ketrs import Circuit, Statevector
+from ketrs import Circuit, Statevector, _ketrs
+
+__all__ = ["expectation"]
 
 
 def _default_state(circuit: Circuit, state: Any) -> Any:
     if state is not None:
         return state
-    if circuit.is_qubit_only:
-        return Statevector(circuit.n_qubits)
-    return Statevector(list(circuit.dims))
+    dims = list(circuit.dims)
+    if all(d == 2 for d in dims):
+        return Statevector(len(dims))
+    return Statevector(dims)
 
 
-def _forward_only_single(backend: Any, circuit: Circuit, params: list[float], observable: Any) -> float:
+def _forward_only(backend: Any, circuit: Circuit, params: list[float], observable: Any) -> Any:
     st = backend.copy()
     st.run(circuit.bind(params))
-    return float(st.expectation(observable))
-
-
-def _forward_only_multi(backend: Any, circuit: Circuit, params: list[float], observables: list[Any]) -> np.ndarray:
-    st = backend.copy()
-    st.run(circuit.bind(params))
-    return np.asarray([float(st.expectation(obs)) for obs in observables], dtype=np.float64)
+    return st.expectation(observable)
 
 
 _EXPECTATION_FN_CLS = None
-_EXPECTATIONS_FN_CLS = None
 
 
 def _get_expectation_fn():
@@ -50,44 +46,64 @@ def _get_expectation_fn():
 
     class _ExpectationFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, p, circuit, observable, backend):
+        def forward(ctx, p, circuit, observable, obs_count, backend):
+            if p.is_complex():
+                raise TypeError(f"circuit parameters must be real-valued, got dtype {p.dtype}")
             n_params = circuit.n_parameters
             p_np = p.detach().to(device="cpu", dtype=torch.float64).numpy()
             if p_np.ndim < 1 or p_np.shape[-1] != n_params:
                 raise ValueError(
                     f"expected parameter tensor with trailing dim {n_params}, got shape {tuple(p.shape)}"
                 )
+            is_multi = obs_count is not None
+            obs_shape = (obs_count,) if is_multi else ()
+            out_dtype = p.dtype if p.is_floating_point() else torch.get_default_dtype()
             need_grad = ctx.needs_input_grad[0]
+            ctx.is_multi = is_multi
+
             if p_np.ndim == 1:
                 if need_grad:
-                    val, grad = backend.expectation_gradient(circuit, p_np.tolist(), observable)
+                    val, grad = backend.expectation_gradient(circuit, p_np, observable)
                     grad_t = torch.as_tensor(
-                        np.asarray(grad, dtype=np.float64), dtype=p.dtype, device=p.device
+                        np.asarray(grad, dtype=np.float64).reshape(obs_shape + (n_params,)),
+                        dtype=out_dtype,
+                        device=p.device,
                     )
                     ctx.save_for_backward(grad_t)
                 else:
-                    val = _forward_only_single(backend, circuit, p_np.tolist(), observable)
-                return torch.tensor(val, dtype=p.dtype, device=p.device)
+                    val = _forward_only(backend, circuit, p_np.tolist(), observable)
+                if not is_multi:
+                    return torch.tensor(float(val), dtype=out_dtype, device=p.device)
+                return torch.as_tensor(
+                    np.asarray(val, dtype=np.float64).reshape(obs_shape),
+                    dtype=out_dtype,
+                    device=p.device,
+                )
 
             leading = p_np.shape[:-1]
             flat_batch = int(np.prod(leading)) if leading else 1
             flat = p_np.reshape((flat_batch, n_params))
             if need_grad:
-                vals, grads = backend.expectation_gradient_batch(circuit, flat, observable)
+                vals, grads = backend.expectation_gradient(circuit, flat, observable)
                 grad_t = torch.as_tensor(
-                    np.asarray(grads, dtype=np.float64).reshape(leading + (n_params,)),
-                    dtype=p.dtype,
+                    np.asarray(grads, dtype=np.float64).reshape(
+                        leading + obs_shape + (n_params,)
+                    ),
+                    dtype=out_dtype,
                     device=p.device,
                 )
                 ctx.save_for_backward(grad_t)
             else:
-                vals = [
-                    _forward_only_single(backend, circuit, row.tolist(), observable)
-                    for row in flat
-                ]
+                if flat_batch == 0:
+                    vals = np.empty(leading + obs_shape, dtype=np.float64)
+                else:
+                    vals = [
+                        _forward_only(backend, circuit, row.tolist(), observable)
+                        for row in flat
+                    ]
             return torch.as_tensor(
-                np.asarray(vals, dtype=np.float64).reshape(leading),
-                dtype=p.dtype,
+                np.asarray(vals, dtype=np.float64).reshape(leading + obs_shape),
+                dtype=out_dtype,
                 device=p.device,
             )
 
@@ -95,68 +111,31 @@ def _get_expectation_fn():
         @torch.autograd.function.once_differentiable
         def backward(ctx, grad_output):
             (grad_t,) = ctx.saved_tensors
-            return grad_output.unsqueeze(-1) * grad_t, None, None, None
+            if ctx.is_multi:
+                grad_p = (grad_output.unsqueeze(-1) * grad_t).sum(dim=-2)
+            else:
+                grad_p = grad_output.unsqueeze(-1) * grad_t
+            return grad_p, None, None, None, None
 
     _EXPECTATION_FN_CLS = _ExpectationFn
     return _EXPECTATION_FN_CLS
 
 
-def _get_expectations_fn():
-    global _EXPECTATIONS_FN_CLS
-    if _EXPECTATIONS_FN_CLS is not None:
-        return _EXPECTATIONS_FN_CLS
-
-    import torch
-
-    class _ExpectationsFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, p, circuit, obs_list, backend):
-            n_params = circuit.n_parameters
-            p_np = p.detach().to(device="cpu", dtype=torch.float64).numpy()
-            if p_np.ndim != 1 or p_np.shape[0] != n_params:
-                raise ValueError(
-                    f"expected 1-D parameter tensor of length {n_params}, got shape {tuple(p.shape)}"
-                )
-            if ctx.needs_input_grad[0]:
-                vals, jac = backend.expectations_gradient(circuit, p_np.tolist(), obs_list)
-                jac_t = torch.as_tensor(
-                    np.asarray(jac, dtype=np.float64), dtype=p.dtype, device=p.device
-                )
-                ctx.save_for_backward(jac_t)
-            else:
-                vals = _forward_only_multi(backend, circuit, p_np.tolist(), obs_list)
-            return torch.as_tensor(
-                np.asarray(vals, dtype=np.float64), dtype=p.dtype, device=p.device
-            )
-
-        @staticmethod
-        @torch.autograd.function.once_differentiable
-        def backward(ctx, grad_output):
-            (jac_t,) = ctx.saved_tensors
-            return grad_output @ jac_t, None, None, None
-
-    _EXPECTATIONS_FN_CLS = _ExpectationsFn
-    return _EXPECTATIONS_FN_CLS
-
-
 def expectation(circuit: Circuit, params: Any, observable: Any, state: Any = None):
     """Evaluate ``⟨ψ(params)|H|ψ(params)⟩`` with exact PyTorch autograd.
 
-    ``params`` may be a 1-D tensor ``(p,)`` (returning a scalar tensor) or a
-    batched tensor ``(*batch, p)`` (returning shape ``(*batch,)`` evaluated in
-    parallel via ``expectation_gradient_batch``). Skips gradient computation
-    under ``torch.no_grad()`` or when ``params.requires_grad`` is ``False``.
+    Automatically handles single or multiple observables and single or batched
+    parameter tensors:
+
+    - Single ``observable`` + ``(*batch, p)`` tensor → shape ``(*batch,)``.
+    - Sequence of ``m`` observables + ``(*batch, p)`` tensor → shape ``(*batch, m)``.
+
+    Skips gradient computation under ``torch.no_grad()`` or when
+    ``params.requires_grad`` is ``False``.
     """
+    import torch
+
     backend = _default_state(circuit, state)
-    return _get_expectation_fn().apply(params, circuit, observable, backend)
-
-
-def expectations(circuit: Circuit, params: Any, observables: list[Any], state: Any = None):
-    """Evaluate ``⟨ψ(params)|Hᵢ|ψ(params)⟩`` for every observable in
-    ``observables`` with exact PyTorch autograd via ``expectations_gradient``.
-    """
-    backend = _default_state(circuit, state)
-    return _get_expectations_fn().apply(params, circuit, list(observables), backend)
-
-
-__all__ = ["expectation", "expectations"]
+    obs_count = _ketrs._observable_count(observable)
+    p = params if isinstance(params, torch.Tensor) else torch.as_tensor(params)
+    return _get_expectation_fn().apply(p, circuit, observable, obs_count, backend)

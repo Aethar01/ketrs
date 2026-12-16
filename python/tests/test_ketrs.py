@@ -1203,10 +1203,10 @@ def test_mps_expectations_match_expectation():
     observables += [[(z(q), 0.5), (z(q, q + 2), -0.25), ("I" * n, 0.25)] for q in range(n - 2)]
     observables += [_heisenberg(n), ketrs.PauliSum([(z(0, 5), 1.0)])]
     for state in [mps, mps.with_charges([ketrs.Charge.weights([1] * n)])]:
-        got = state.expectations(observables)
+        got = state.expectation(observables)
         want = [state.expectation(o) for o in observables]
         np.testing.assert_allclose(got, want, atol=1e-12)
-    assert mps.expectations([]) == []
+    assert len(mps.expectation([])) == 0
 
 
 def test_circuit_optimize_lossless_against_qiskit():
@@ -1341,7 +1341,7 @@ def test_periodic_mps_basics_circuits_tebd_sampling():
     h = _periodic_heisenberg(n, 0.4)
     seam_zz = ketrs.PauliSum([("Z" + "I" * (n - 2) + "Z", 1.0)])
     assert abs(pmps.expectation(h) - sv.expectation(h)) < 1e-12
-    batch = pmps.expectations([h, seam_zz])
+    batch = pmps.expectation([h, seam_zz])
     np.testing.assert_allclose(batch, [sv.expectation(h), sv.expectation(seam_zz)], atol=1e-12)
     other = ketrs.PeriodicMPS.random(n, bond=3, seed=11)
     ov_sv = np.vdot(pmps.to_statevector().amplitudes(), other.to_statevector().amplitudes())
@@ -1466,9 +1466,9 @@ def test_periodic_mps_tdvp_multisite_long_range_and_wrap_around():
         m_open.tdvp(h, 0.5, steps=4)
         m_pbc.tdvp(h, 0.5, steps=4)
 
-        ze = np.array([sv.expectation(o) for o in z_ops])
-        zo = np.array(m_open.expectations(z_ops))
-        zp = np.array(m_pbc.expectations(z_ops))
+        ze = sv.expectation(z_ops)
+        zo = m_open.expectation(z_ops)
+        zp = m_pbc.expectation(z_ops)
         np.testing.assert_allclose(zp, ze, atol=1e-6, err_msg=f"{name} vs exact")
         np.testing.assert_allclose(zp, zo, atol=1e-6, err_msg=f"{name} vs open MPS")
         np.testing.assert_allclose(

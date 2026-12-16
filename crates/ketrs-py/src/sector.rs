@@ -1,8 +1,8 @@
 //! Python bindings for symmetry-sector simulation.
 
 use super::{
-    DType, Observable, PyCircuit, PyStatevector, State, SvInner, maybe_lower_circuit,
-    rng_from_seed, to_py_err,
+    DType, Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner,
+    maybe_lower_circuit, rng_from_seed, to_py_err,
 };
 use ketrs::statevector::Eigenstate;
 use ketrs::{
@@ -298,10 +298,26 @@ impl PySectorStatevector {
         })
     }
 
-    /// `⟨ψ|H|ψ⟩`; terms leaving the sector contribute nothing.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
-        dispatch!(Kind, &self.state, s => py.detach(|| s.expectation(&sum))).map_err(to_py_err)
+    /// `⟨ψ|H|ψ⟩` for a single observable (`float`) or a sequence of observables
+    /// (`ndarray[(m,)]`); terms leaving the sector contribute nothing.
+    fn expectation(&self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
+        match observable {
+            ObservableInput::Single(obs) => {
+                let sum = obs.into_sum()?;
+                let val = dispatch!(Kind, &self.state, s => py.detach(|| s.expectation(&sum)))
+                    .map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(obs_list) => {
+                let sums: Vec<_> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let vals = dispatch!(Kind, &self.state, s => py.detach(|| s.expectations(&sums)))
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
     /// `H|ψ⟩`; `H` must conserve the sector.

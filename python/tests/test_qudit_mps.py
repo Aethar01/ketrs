@@ -660,10 +660,10 @@ def test_review_regressions_statevector_mps_density_and_fusion():
     assert max(mps.bond_dims) <= 2
     assert mps.max_bond == 16
 
-    # 5. MPS.expectations supports MPO and mixed Operator on qubit MPS
+    # 5. MPS.expectation(list) supports MPO and mixed Operator on qubit MPS
     mpo_q = ketrs.MPO.from_local_terms([2, 2], one_site_ops={0: spin_z(2), 1: spin_z(2)})
     bell_mps = ketrs.MPS.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
-    vals = bell_mps.expectations(["ZZ", mpo_q])
+    vals = bell_mps.expectation(["ZZ", mpo_q])
     assert vals[0] == pytest.approx(1.0, abs=1e-12)
     assert vals[1] == pytest.approx(0.0, abs=1e-12)
 

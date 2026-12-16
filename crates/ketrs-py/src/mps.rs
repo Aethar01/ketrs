@@ -1,8 +1,9 @@
 //! Python bindings for matrix product states.
 
 use super::{
-    CircuitSpec, Observable, PyCircuit, PyStatevector, State, ValuesAndGrads, clbit_counts,
-    extract_params_batch, grads_to_array2, maybe_lower_circuit, qudit, rng_from_seed, to_py_err,
+    CircuitSpec, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State,
+    clbit_counts, extract_params_input, grads_to_array3, matrix_to_array2, maybe_lower_circuit,
+    qudit, rng_from_seed, to_py_err,
 };
 use ketrs::{
     Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PauliSum, PeriodicMps,
@@ -1042,125 +1043,195 @@ impl PyMps {
             .map_err(to_py_err)
     }
 
-    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`. Accepts `PauliSum`, `Operator`, `MPO`, label,
-    /// or `(label, coeff)` list.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        match &self.inner {
-            MpsInner::Qudit(q) => {
-                let mpo = observable.into_mpo(py, &q.dims())?;
-                py.detach(|| q.expectation(&mpo)).map_err(to_py_err)
-            }
-            MpsInner::Qubit(mps) => match observable {
-                Observable::Mpo(mpo) => {
-                    let q = py.detach(|| self.inner.as_qudit_clone())?;
-                    py.detach(|| q.expectation(&mpo.inner)).map_err(to_py_err)
-                }
-                Observable::Op(op) => {
-                    if let Some(sum) = op.inner.as_pauli_sum() {
-                        py.detach(|| mps.expectation(sum)).map_err(to_py_err)
-                    } else {
-                        let q = py.detach(|| self.inner.as_qudit_clone())?;
-                        py.detach(|| {
-                            let mpo = op.inner.mpo()?;
-                            q.expectation(mpo)
-                        })
-                        .map_err(to_py_err)
+    /// `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩` for a single observable (`float`) or a sequence of
+    /// observables (`ndarray[(m,)]`, evaluated in a single batched sweep on
+    /// qubit MPS). Accepts `PauliSum`, `Operator`, `MPO`, label, or
+    /// `(label, coeff)` list.
+    fn expectation(&self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
+        match observable {
+            ObservableInput::Single(obs) => {
+                let val = match &self.inner {
+                    MpsInner::Qudit(q) => {
+                        let mpo = obs.into_mpo(py, &q.dims())?;
+                        py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?
                     }
-                }
-                other => {
-                    let sum = other.into_sum()?;
-                    py.detach(|| mps.expectation(&sum)).map_err(to_py_err)
-                }
-            },
+                    MpsInner::Qubit(mps) => match obs {
+                        Observable::Mpo(mpo) => {
+                            let q = py.detach(|| self.inner.as_qudit_clone())?;
+                            py.detach(|| q.expectation(&mpo.inner)).map_err(to_py_err)?
+                        }
+                        Observable::Op(op) => {
+                            if let Some(sum) = op.inner.as_pauli_sum() {
+                                py.detach(|| mps.expectation(sum)).map_err(to_py_err)?
+                            } else {
+                                let q = py.detach(|| self.inner.as_qudit_clone())?;
+                                py.detach(|| {
+                                    let mpo = op.inner.mpo()?;
+                                    q.expectation(mpo)
+                                })
+                                .map_err(to_py_err)?
+                            }
+                        }
+                        other => {
+                            let sum = other.into_sum()?;
+                            py.detach(|| mps.expectation(&sum)).map_err(to_py_err)?
+                        }
+                    },
+                };
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(observables) => {
+                let vals = match &self.inner {
+                    MpsInner::Qubit(mps) => {
+                        let needs_qudit = observables.iter().any(|obs| {
+                            matches!(obs, Observable::Mpo(_))
+                                || matches!(obs, Observable::Op(o) if o.inner.as_pauli_sum().is_none())
+                        });
+                        if !needs_qudit {
+                            let sums = observables
+                                .into_iter()
+                                .map(Observable::into_sum)
+                                .collect::<PyResult<Vec<_>>>()?;
+                            py.detach(|| mps.expectations(&sums)).map_err(to_py_err)?
+                        } else {
+                            let q = py.detach(|| self.inner.as_qudit_clone())?;
+                            let dims = q.dims();
+                            let mut out = Vec::with_capacity(observables.len());
+                            for obs in observables {
+                                let mpo = obs.into_mpo(py, &dims)?;
+                                out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
+                            }
+                            out
+                        }
+                    }
+                    MpsInner::Qudit(q) => {
+                        let dims = q.dims();
+                        let mut out = Vec::with_capacity(observables.len());
+                        for obs in observables {
+                            let mpo = obs.into_mpo(py, &dims)?;
+                            out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
+                        }
+                        out
+                    }
+                };
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
         }
     }
 
-    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for an `Operator` or `MPO`.
-    fn expectation_complex(&self, py: Python<'_>, observable: Observable) -> PyResult<C64> {
+    /// Complex expectation value `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for a single observable
+    /// (`complex`) or a sequence of observables (`ndarray[(m,), complex128]`).
+    fn expectation_complex(
+        &self,
+        py: Python<'_>,
+        observable: ObservableInput,
+    ) -> PyResult<Py<PyAny>> {
         let q = py.detach(|| self.inner.as_qudit_clone())?;
-        let mpo = observable.into_mpo(py, &q.dims())?;
-        py.detach(|| q.expectation_complex(&mpo)).map_err(to_py_err)
+        let dims = q.dims();
+        match observable {
+            ObservableInput::Single(obs) => {
+                let mpo = obs.into_mpo(py, &dims)?;
+                let val = py
+                    .detach(|| q.expectation_complex(&mpo))
+                    .map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(obs_list) => {
+                let mpos: Vec<_> = obs_list
+                    .into_iter()
+                    .map(|o| o.into_mpo(py, &dims))
+                    .collect::<PyResult<_>>()?;
+                let vals = py
+                    .detach(|| {
+                        mpos.iter()
+                            .map(|mpo| q.expectation_complex(mpo))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
-    /// `⟨ψ(θ)|H|ψ(θ)⟩` and its exact parameter-shift gradient, where `ψ(θ)` is
+    /// `⟨ψ(θ)|H|ψ(θ)⟩` and its parameter-shift gradient, where `ψ(θ)` is
     /// `circuit` bound to `parameters` applied to this MPS (which is unchanged).
-    fn expectation_gradient<'py>(
+    ///
+    /// Automatically dispatches to multi-observable and/or parallel batched
+    /// evaluation when given a sequence of observables or a 2-D `(b, p)` batch:
+    /// - `(p,)` + single → `(float, ndarray[(p,)])`
+    /// - `(p,)` + `m` observables → `(ndarray[(m,)], ndarray[(m, p)])`
+    /// - `(b, p)` + single → `(ndarray[(b,)], ndarray[(b, p)])`
+    /// - `(b, p)` + `m` observables → `(ndarray[(b, m)], ndarray[(b, m, p)])`
+    fn expectation_gradient(
         &self,
-        py: Python<'py>,
+        py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
-        parameters: Vec<f64>,
-        observable: Observable,
-    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        parameters: &Bound<'_, PyAny>,
+        observable: ObservableInput,
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let MpsInner::Qubit(ref mps) = self.inner else {
             return Err(PyValueError::new_err(
                 "expectation_gradient on MPS currently requires a qubit (d = 2) MPS",
             ));
         };
-        let sum = observable.into_sum()?;
-        let circ = &circuit.inner;
-        let (value, gradient) = py
-            .detach(|| mps.expectation_gradient(circ, &parameters, &sum))
-            .map_err(to_py_err)?;
-        Ok((value, PyArray1::from_vec(py, gradient)))
-    }
-
-    /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its Jacobian `(m, p)` for every observable in
-    /// `observables`, reusing every shifted MPS across all observables.
-    fn expectations_gradient<'py>(
-        &self,
-        py: Python<'py>,
-        circuit: PyRef<'_, PyCircuit>,
-        parameters: Vec<f64>,
-        observables: Vec<Observable>,
-    ) -> PyResult<ValuesAndGrads<'py>> {
-        let MpsInner::Qubit(ref mps) = self.inner else {
-            return Err(PyValueError::new_err(
-                "expectations_gradient on MPS currently requires a qubit (d = 2) MPS",
-            ));
-        };
-        let sums: Vec<PauliSum> = observables
-            .into_iter()
-            .map(Observable::into_sum)
-            .collect::<PyResult<_>>()?;
-        let sum_refs: Vec<&PauliSum> = sums.iter().collect();
-        let n_params = parameters.len();
-        let circ = &circuit.inner;
-        let (values, grads) = py
-            .detach(|| mps.expectations_gradient(circ, &parameters, &sum_refs))
-            .map_err(to_py_err)?;
-        Ok((
-            PyArray1::from_vec(py, values),
-            grads_to_array2(py, grads, n_params)?,
-        ))
-    }
-
-    /// Evaluate `expectation_gradient` over a 2-D batch `(b, p)` of parameter
-    /// vectors in parallel, returning `(values, grads)` with shapes `(b,)` and
-    /// `(b, p)`.
-    fn expectation_gradient_batch<'py>(
-        &self,
-        py: Python<'py>,
-        circuit: PyRef<'_, PyCircuit>,
-        parameters_batch: &Bound<'_, PyAny>,
-        observable: Observable,
-    ) -> PyResult<ValuesAndGrads<'py>> {
-        let MpsInner::Qubit(ref mps) = self.inner else {
-            return Err(PyValueError::new_err(
-                "expectation_gradient_batch on MPS currently requires a qubit (d = 2) MPS",
-            ));
-        };
         let circ = &circuit.inner;
         let n_params = circ.n_parameters();
-        let batch = extract_params_batch(parameters_batch, n_params)?;
-        let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
-        let sum = observable.into_sum()?;
-        let (values, grads) = py
-            .detach(|| mps.expectation_gradient_batch(circ, &batch_refs, &sum))
-            .map_err(to_py_err)?;
-        Ok((
-            PyArray1::from_vec(py, values),
-            grads_to_array2(py, grads, n_params)?,
-        ))
+        let params = extract_params_input(parameters, n_params)?;
+        match (params, observable) {
+            (ParamsInput::Single(p), ObservableInput::Single(obs)) => {
+                let sum = obs.into_sum()?;
+                let (value, gradient) = py
+                    .detach(|| mps.expectation_gradient(circ, &p, &sum))
+                    .map_err(to_py_err)?;
+                Ok((
+                    value.into_pyobject(py)?.into_any().unbind(),
+                    PyArray1::from_vec(py, gradient).into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Single(p), ObservableInput::Many(obs_list)) => {
+                let sums: Vec<PauliSum> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+                let (values, grads) = py
+                    .detach(|| mps.expectations_gradient(circ, &p, &sum_refs))
+                    .map_err(to_py_err)?;
+                Ok((
+                    PyArray1::from_vec(py, values).into_any().unbind(),
+                    matrix_to_array2(py, grads, n_params)?.into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Batch(batch), ObservableInput::Single(obs)) => {
+                let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+                let sum = obs.into_sum()?;
+                let (values, grads) = py
+                    .detach(|| mps.expectation_gradient_batch(circ, &batch_refs, &sum))
+                    .map_err(to_py_err)?;
+                Ok((
+                    PyArray1::from_vec(py, values).into_any().unbind(),
+                    matrix_to_array2(py, grads, n_params)?.into_any().unbind(),
+                ))
+            }
+            (ParamsInput::Batch(batch), ObservableInput::Many(obs_list)) => {
+                let n_obs = obs_list.len();
+                let batch_refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+                let sums: Vec<PauliSum> = obs_list
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<_>>()?;
+                let sum_refs: Vec<&PauliSum> = sums.iter().collect();
+                let (values, grads) = py
+                    .detach(|| mps.expectations_gradient_batch(circ, &batch_refs, &sum_refs))
+                    .map_err(to_py_err)?;
+                Ok((
+                    matrix_to_array2(py, values, n_obs)?.into_any().unbind(),
+                    grads_to_array3(py, grads, n_obs, n_params)?
+                        .into_any()
+                        .unbind(),
+                ))
+            }
+        }
     }
 
     /// Exact single-site diagonal probabilities `p_i(s)` at every site.
@@ -1287,42 +1358,6 @@ impl PyMps {
             inner: MpsInner::Qudit(out),
             rng: self.rng.clone(),
         })
-    }
-
-    fn expectations(&self, py: Python<'_>, observables: Vec<Observable>) -> PyResult<Vec<f64>> {
-        match &self.inner {
-            MpsInner::Qubit(mps) => {
-                let needs_qudit = observables.iter().any(|obs| {
-                    matches!(obs, Observable::Mpo(_))
-                        || matches!(obs, Observable::Op(o) if o.inner.as_pauli_sum().is_none())
-                });
-                if !needs_qudit {
-                    let sums = observables
-                        .into_iter()
-                        .map(Observable::into_sum)
-                        .collect::<PyResult<Vec<_>>>()?;
-                    py.detach(|| mps.expectations(&sums)).map_err(to_py_err)
-                } else {
-                    let q = py.detach(|| self.inner.as_qudit_clone())?;
-                    let dims = q.dims();
-                    let mut out = Vec::with_capacity(observables.len());
-                    for obs in observables {
-                        let mpo = obs.into_mpo(py, &dims)?;
-                        out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
-                    }
-                    Ok(out)
-                }
-            }
-            MpsInner::Qudit(q) => {
-                let dims = q.dims();
-                let mut out = Vec::with_capacity(observables.len());
-                for obs in observables {
-                    let mpo = obs.into_mpo(py, &dims)?;
-                    out.push(py.detach(|| q.expectation(&mpo)).map_err(to_py_err)?);
-                }
-                Ok(out)
-            }
-        }
     }
 
     /// The amplitude of a basis state, given as a Qiskit-style bitstring
@@ -1776,21 +1811,26 @@ impl PyPeriodicMps {
         py.detach(|| a.inner(b)).map_err(to_py_err)
     }
 
-    /// Exact expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`.
-    fn expectation(&self, py: Python<'_>, observable: Observable) -> PyResult<f64> {
-        let sum = observable.into_sum()?;
+    /// Exact expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩` for a single observable
+    /// (`float`) or a sequence of observables (`ndarray[(m,)]`, evaluated in a
+    /// single batched sweep).
+    fn expectation(&self, py: Python<'_>, observable: ObservableInput) -> PyResult<Py<PyAny>> {
         let pmps = &self.inner;
-        py.detach(|| pmps.expectation(&sum)).map_err(to_py_err)
-    }
-
-    /// Exact batched expectation values `⟨ψ|O|ψ⟩ / ⟨ψ|ψ⟩` for every observable.
-    fn expectations(&self, py: Python<'_>, observables: Vec<Observable>) -> PyResult<Vec<f64>> {
-        let sums = observables
-            .into_iter()
-            .map(Observable::into_sum)
-            .collect::<PyResult<Vec<_>>>()?;
-        let pmps = &self.inner;
-        py.detach(|| pmps.expectations(&sums)).map_err(to_py_err)
+        match observable {
+            ObservableInput::Single(obs) => {
+                let sum = obs.into_sum()?;
+                let val = py.detach(|| pmps.expectation(&sum)).map_err(to_py_err)?;
+                Ok(val.into_pyobject(py)?.into_any().unbind())
+            }
+            ObservableInput::Many(observables) => {
+                let sums = observables
+                    .into_iter()
+                    .map(Observable::into_sum)
+                    .collect::<PyResult<Vec<_>>>()?;
+                let vals = py.detach(|| pmps.expectations(&sums)).map_err(to_py_err)?;
+                Ok(PyArray1::from_vec(py, vals).into_any().unbind())
+            }
+        }
     }
 
     /// Exact amplitude `Tr(A[0][b₀] ⋯ A[n−1][bₙ₋₁])` of a basis state.

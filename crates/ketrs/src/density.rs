@@ -559,6 +559,14 @@ impl DensityMatrix {
         Ok(sum)
     }
 
+    /// `Tr(ρHᵢ)` for every observable in `observables`.
+    pub fn expectations(&self, observables: &[PauliSum]) -> Result<Vec<f64>, Error> {
+        observables
+            .iter()
+            .map(|obs| self.expectation(obs))
+            .collect()
+    }
+
     /// Draw `shots` basis-state indices from the diagonal.
     pub fn sample(&self, shots: usize, rng: &mut impl Rng) -> Vec<usize> {
         let cumulative: Vec<f64> = self
