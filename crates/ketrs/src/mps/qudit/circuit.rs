@@ -635,6 +635,13 @@ impl Circuit {
                             .into(),
                     ));
                 }
+                Operation::Repeat { body, count } => {
+                    let lowered = body.to_qubit_circuit_with(encoding)?;
+                    out.push(Operation::Repeat {
+                        body: std::sync::Arc::new(lowered),
+                        count: *count,
+                    })?;
+                }
             }
         }
 
@@ -960,5 +967,16 @@ pub(crate) fn dispatch_operation<E: QuditExecutor>(
             }
         }
         Operation::Evolve { mpo, time, steps } => exec.exec_evolve(mpo, *time, *steps),
+        Operation::Repeat { body, count } => {
+            for _ in 0..*count {
+                for inner in body.ops() {
+                    dispatch_operation(inner, dims, exec)?;
+                }
+                if body.global_phase() != 0.0 {
+                    exec.exec_phase(body.global_phase());
+                }
+            }
+            Ok(())
+        }
     }
 }

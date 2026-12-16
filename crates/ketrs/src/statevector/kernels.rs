@@ -199,6 +199,11 @@ impl<T: Scalar> Prepared<T> {
                         .into(),
                 ));
             }
+            Operation::Repeat { .. } => {
+                return Err(Error::InvalidArgument(
+                    "Repeat operations must be executed through DenseState::run or apply".into(),
+                ));
+            }
         })
     }
 

@@ -201,7 +201,8 @@ fn as_unitary2(op: &Operation) -> Option<Operation> {
         | Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
         | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => None,
+        | Operation::Evolve { .. }
+        | Operation::Repeat { .. } => None,
     }
 }
 

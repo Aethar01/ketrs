@@ -398,6 +398,28 @@ impl StabilizerState {
                 self.apply_swap(*a, *b);
                 Ok(())
             }
+            Operation::Repeat { body, count } => {
+                body.check_qubit_only("StabilizerState")?;
+                body.check_unitary()?;
+                if body.n_parameters() > 0 {
+                    return Err(Error::InvalidArgument(format!(
+                        "circuit has {} unbound parameters; call bind first",
+                        body.n_parameters()
+                    )));
+                }
+                if body.n_qubits() != self.n_qubits {
+                    return Err(Error::QubitCountMismatch {
+                        expected: self.n_qubits,
+                        found: body.n_qubits(),
+                    });
+                }
+                for _ in 0..*count {
+                    for inner in body.ops() {
+                        self.apply(inner)?;
+                    }
+                }
+                Ok(())
+            }
             _ => Err(Error::InvalidArgument(format!(
                 "operation {op:?} is not supported by StabilizerState (Clifford gates only)"
             ))),
@@ -1271,6 +1293,12 @@ impl Trajectory for NoisyStabilizer {
             )));
         }
         for op in gates.ops() {
+            if let Operation::Repeat { body, count } = op {
+                for _ in 0..*count {
+                    self.run_gates_in(body, rng)?;
+                }
+                continue;
+            }
             self.state.apply(op)?;
             self.noise.apply_after_op(&mut self.state, op, rng);
         }

@@ -67,6 +67,10 @@ impl GpuStatevector {
         parameters: &[f64],
         observable: &PauliSum,
     ) -> Result<(f64, Vec<f64>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient(&flat, parameters, observable);
+        }
         let mut psi = self.try_clone()?;
         psi.run(&circuit.bind(parameters)?)?;
         let lambda = psi.apply_pauli_sum(observable)?;
@@ -81,6 +85,10 @@ impl GpuStatevector {
         parameters: &[f64],
         observables: &[&PauliSum],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient(&flat, parameters, observables);
+        }
         let bound = circuit.bind(parameters)?;
         if bound.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {
@@ -123,6 +131,10 @@ impl GpuStatevector {
         parameters_batch: &[&[f64]],
         observable: &PauliSum,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient_batch(&flat, parameters_batch, observable);
+        }
         let mut values = Vec::with_capacity(parameters_batch.len());
         let mut grads = Vec::with_capacity(parameters_batch.len());
         for &parameters in parameters_batch {
@@ -144,6 +156,10 @@ impl GpuStatevector {
         final_state: &Self,
         cotangent: &Self,
     ) -> Result<Vec<f64>, Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return Self::adjoint_gradient(&flat, parameters, final_state, cotangent);
+        }
         for state in [final_state, cotangent] {
             if state.n_qubits != circuit.n_qubits() {
                 return Err(Error::QubitCountMismatch {

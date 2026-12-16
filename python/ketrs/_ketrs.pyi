@@ -60,6 +60,33 @@ class Parameter:
     def __neg__(self) -> Parameter: ...
     def __repr__(self) -> str: ...
 
+class ResourceEstimate:
+    """Fault-tolerant (Clifford+T) resource estimate for a `Circuit`."""
+
+    @property
+    def logical_qubits(self) -> int: ...
+    @property
+    def t_count(self) -> int: ...
+    @property
+    def t_depth(self) -> int: ...
+    @property
+    def toffoli_count(self) -> int: ...
+    @property
+    def clifford_count(self) -> int: ...
+    @property
+    def rotation_count(self) -> int: ...
+    @property
+    def measurement_count(self) -> int: ...
+    @property
+    def reset_count(self) -> int: ...
+    @property
+    def total_gates(self) -> int: ...
+    @property
+    def gate_counts(self) -> dict[str, int]: ...
+    @property
+    def eps(self) -> float: ...
+    def __repr__(self) -> str: ...
+
 class Circuit:
     """A quantum circuit on qubits (`d = 2`, default) or mixed-dimension qudits (`dims`).
 
@@ -184,15 +211,32 @@ class Circuit:
         """Gate and instruction counts keyed by lowercase name (e.g. `"cx"`, `"rz"`)."""
         ...
 
+    def repeat(self, count: int) -> Circuit:
+        """Repeat this unitary circuit `count` times in O(1) memory."""
+        ...
+
+    def __mul__(self, count: int) -> Circuit: ...
+    def __rmul__(self, count: int) -> Circuit: ...
+    def __pow__(self, count: int, modulo: None = None) -> Circuit: ...
+
+    def flatten(self) -> Circuit:
+        """Expand any internal compressed repeat blocks into a flat circuit."""
+        ...
+
+    def estimate_resources(self, eps: float = 1e-10) -> ResourceEstimate:
+        """Estimate fault-tolerant Clifford+T resources without simulating or flattening."""
+        ...
+
     def optimize(
         self,
         level: int = 2,
-        basis: Literal["native", "cx"] = "native",
+        basis: Literal["native", "cx", "clifford+t", "clifford_t"] = "native",
         tolerance: float = 1e-12,
         remove_diagonal_before_measure: bool = True,
         preserve_real: bool | None = None,
+        eps: float = 1e-6,
     ) -> Circuit:
-        """Return a losslessly optimized equivalent circuit.
+        """Return an optimized equivalent circuit.
 
         Args:
             level: Optimization level from `0` (no-op) to `3` (heavy).
@@ -201,14 +245,20 @@ class Circuit:
                 exact 2-qubit KAK synthesis, and smart Pauli-gadget lowering under `basis="cx"`;
                 `3` adds multi-qubit Clifford/Pauli propagation, Pauli-rotation conjugation,
                 and GF(2) CNOT subcircuit optimization.
-            basis: `"native"` (default, ketrs's full standard gate set) or `"cx"`
-                (lowers two-qubit gates and Pauli rotations to `{CX, 1q}`).
+            basis: `"native"` (default, ketrs's full standard gate set), `"cx"`
+                (lowers two-qubit gates and Pauli rotations to `{CX, 1q}`), or
+                `"clifford+t"` (synthesizes into `{H, S, Sdg, T, Tdg, X, Y, Z, CX}`
+                to per-rotation operator-norm precision `eps`).
             tolerance: Numerical tolerance for equivalence checks.
             remove_diagonal_before_measure: Remove diagonal gates immediately preceding
                 measurement or reset at `level >= 2`.
             preserve_real: Keep real circuits compatible with `dtype="real"`.
                 `None` (default) preserves realness under `basis="native"` and allows
                 general complex `{U, CX}` synthesis under `basis="cx"`.
+            eps: Target per-gate operator-norm accuracy in `[1e-10, 0.5]` when
+                `basis="clifford+t"`. Uses Matsumoto–Amano + Solovay–Kitaev synthesis,
+                which produces longer sequences than the Ross–Selinger estimates from
+                `estimate_resources()`.
         """
         ...
 

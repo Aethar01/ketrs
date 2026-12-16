@@ -834,6 +834,63 @@ impl GpuStatevector {
                 circuit.n_parameters()
             )));
         }
+        if circuit.has_repeats() {
+            let mut flat = Circuit::new(self.n_qubits);
+            for op in circuit.ops() {
+                match op {
+                    Operation::Repeat { body, count } => {
+                        if !flat.is_empty() {
+                            self.run(&flat)?;
+                            flat = Circuit::new(self.n_qubits);
+                        }
+                        if *count == 0 {
+                            continue;
+                        }
+                        if !body.has_repeats() {
+                            body.check_qubit_only("GpuStatevector")?;
+                            body.check_unitary()?;
+                            if body.n_qubits() != self.n_qubits {
+                                return Err(Error::QubitCountMismatch {
+                                    expected: self.n_qubits,
+                                    found: body.n_qubits(),
+                                });
+                            }
+                            if body.n_parameters() > 0 {
+                                return Err(Error::InvalidArgument(format!(
+                                    "circuit has {} unbound parameters; call bind first",
+                                    body.n_parameters()
+                                )));
+                            }
+                            let relabeled = relabel_swaps(body);
+                            let mut ops: Vec<GpuOp> =
+                                GpuOp::plan(&fuse(&relabeled, self.precision));
+                            if body.global_phase() != 0.0 {
+                                fold_global_phase(&mut ops, body.global_phase());
+                            }
+                            for _ in 0..*count {
+                                self.run_ops(&ops)?;
+                            }
+                        } else {
+                            for _ in 0..*count {
+                                self.run(body)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        flat.push(op.clone())?;
+                    }
+                }
+            }
+            if !flat.is_empty() {
+                self.run(&flat)?;
+            }
+            if circuit.global_phase() != 0.0 {
+                let mut phase_ops = Vec::new();
+                fold_global_phase(&mut phase_ops, circuit.global_phase());
+                self.run_ops(&phase_ops)?;
+            }
+            return Ok(());
+        }
         let relabeled = relabel_swaps(circuit);
         let mut ops: Vec<GpuOp> = GpuOp::plan(&fuse(&relabeled, self.precision));
         if circuit.global_phase() != 0.0 {
@@ -1260,8 +1317,9 @@ impl GpuOp {
             Operation::QuditUnitary1 { .. }
             | Operation::QuditUnitary2 { .. }
             | Operation::QuditRotation { .. }
-            | Operation::Evolve { .. } => {
-                unreachable!("rejected by check_qubit_only")
+            | Operation::Evolve { .. }
+            | Operation::Repeat { .. } => {
+                unreachable!("rejected by check_qubit_only or handled by GpuStatevector::run")
             }
         }
     }

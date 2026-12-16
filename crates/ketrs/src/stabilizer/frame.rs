@@ -200,6 +200,47 @@ enum FrameStep {
         /// Pre-collapse pivot stabilizer on qubits `j != qubit` if random.
         random_flip: Option<(Vec<usize>, Vec<usize>)>,
     },
+    Repeat {
+        body: Vec<FrameStep>,
+        count: u64,
+    },
+}
+
+fn compile_unitary_steps(
+    ops: &[Operation],
+    has_1q_noise: bool,
+    has_2q_noise: bool,
+) -> Result<Vec<FrameStep>, Error> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            Operation::Repeat { body, count } => {
+                body.check_qubit_only("StabilizerState")?;
+                body.check_unitary()?;
+                if *count == 0 {
+                    continue;
+                }
+                let inner = compile_unitary_steps(body.ops(), has_1q_noise, has_2q_noise)?;
+                out.push(FrameStep::Repeat {
+                    body: inner,
+                    count: *count,
+                });
+            }
+            _ => {
+                let fgate = compile_frame_gate(op)?;
+                let qubits = op.qubits();
+                let fnoise = if qubits.len() == 2 && has_2q_noise {
+                    Some(FrameNoise::TwoQ([qubits[0], qubits[1]]))
+                } else if has_1q_noise && !qubits.is_empty() {
+                    Some(FrameNoise::OneQ(qubits))
+                } else {
+                    None
+                };
+                out.push(FrameStep::Gate(fgate, fnoise));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn compile_frame_gate(op: &Operation) -> Result<FrameGate, Error> {
@@ -441,16 +482,26 @@ pub(crate) fn sample_pauli_frame(
             push_inst(inst, &mut ref_state, &mut steps)?;
         }
         ref_state.apply(op)?;
-        let fgate = compile_frame_gate(op)?;
-        let qubits = op.qubits();
-        let fnoise = if qubits.len() == 2 && has_2q_noise {
-            Some(FrameNoise::TwoQ([qubits[0], qubits[1]]))
-        } else if has_1q_noise && !qubits.is_empty() {
-            Some(FrameNoise::OneQ(qubits))
+        if let Operation::Repeat { body, count } = op {
+            if *count > 0 {
+                let inner = compile_unitary_steps(body.ops(), has_1q_noise, has_2q_noise)?;
+                steps.push(FrameStep::Repeat {
+                    body: inner,
+                    count: *count,
+                });
+            }
         } else {
-            None
-        };
-        steps.push(FrameStep::Gate(fgate, fnoise));
+            let fgate = compile_frame_gate(op)?;
+            let qubits = op.qubits();
+            let fnoise = if qubits.len() == 2 && has_2q_noise {
+                Some(FrameNoise::TwoQ([qubits[0], qubits[1]]))
+            } else if has_1q_noise && !qubits.is_empty() {
+                Some(FrameNoise::OneQ(qubits))
+            } else {
+                None
+            };
+            steps.push(FrameStep::Gate(fgate, fnoise));
+        }
     }
     for (_, inst) in inst_iter {
         push_inst(inst, &mut ref_state, &mut steps)?;
@@ -474,123 +525,147 @@ pub(crate) fn sample_pauli_frame(
         let mut fz = vec![0u64; n_qubits];
         let mut clbits = vec![0u64; n_clbits];
 
-        for step in &steps {
-            match step {
-                FrameStep::Gate(fgate, fnoise) => {
-                    match fgate {
-                        FrameGate::Noop => {}
-                        FrameGate::H(q) => std::mem::swap(&mut fx[*q], &mut fz[*q]),
-                        FrameGate::S(q) => fz[*q] ^= fx[*q],
-                        FrameGate::Sx(q) => fx[*q] ^= fz[*q],
-                        FrameGate::Cx(c, t) => {
-                            fx[*t] ^= fx[*c];
-                            fz[*c] ^= fz[*t];
-                        }
-                        FrameGate::Cz(a, b) => {
-                            fz[*a] ^= fx[*b];
-                            fz[*b] ^= fx[*a];
-                        }
-                        FrameGate::Cy(c, t) => {
-                            fz[*t] ^= fx[*t];
-                            fx[*t] ^= fx[*c];
-                            fz[*c] ^= fz[*t];
-                            fz[*t] ^= fx[*t];
-                        }
-                        FrameGate::Swap(a, b) => {
-                            fx.swap(*a, *b);
-                            fz.swap(*a, *b);
-                        }
-                        FrameGate::Symp1(q, xx, xz, zx, zz) => {
-                            let (ox, oz) = (fx[*q], fz[*q]);
-                            fx[*q] = (if *xx { ox } else { 0 }) ^ (if *zx { oz } else { 0 });
-                            fz[*q] = (if *xz { ox } else { 0 }) ^ (if *zz { oz } else { 0 });
-                        }
-                        FrameGate::PauliQuarter(ops) => {
-                            let mut ac = 0u64;
-                            for &(q, p) in ops {
-                                if matches!(p, Pauli::X | Pauli::Y) {
-                                    ac ^= fz[q];
-                                }
-                                if matches!(p, Pauli::Z | Pauli::Y) {
-                                    ac ^= fx[q];
-                                }
-                            }
-                            for &(q, p) in ops {
-                                if matches!(p, Pauli::X | Pauli::Y) {
-                                    fx[q] ^= ac;
-                                }
-                                if matches!(p, Pauli::Z | Pauli::Y) {
-                                    fz[q] ^= ac;
-                                }
-                            }
+        fn exec_steps(
+            steps: &[FrameStep],
+            noise: Option<&PreparedPauliNoise>,
+            chunk: usize,
+            fx: &mut [u64],
+            fz: &mut [u64],
+            clbits: &mut [u64],
+            crng: &mut ChunkRng,
+        ) {
+            for step in steps {
+                match step {
+                    FrameStep::Repeat { body, count } => {
+                        for _ in 0..*count {
+                            exec_steps(body, noise, chunk, fx, fz, clbits, crng);
                         }
                     }
-                    if let (Some(n), Some(fn_op)) = (noise, fnoise) {
-                        match fn_op {
-                            FrameNoise::TwoQ(qs) => {
-                                if let Some(ref ch) = n.two_qubit {
-                                    ch.apply_frame(qs, chunk, &mut fx, &mut fz, &mut crng);
+                    FrameStep::Gate(fgate, fnoise) => {
+                        match fgate {
+                            FrameGate::Noop => {}
+                            FrameGate::H(q) => std::mem::swap(&mut fx[*q], &mut fz[*q]),
+                            FrameGate::S(q) => fz[*q] ^= fx[*q],
+                            FrameGate::Sx(q) => fx[*q] ^= fz[*q],
+                            FrameGate::Cx(c, t) => {
+                                fx[*t] ^= fx[*c];
+                                fz[*c] ^= fz[*t];
+                            }
+                            FrameGate::Cz(a, b) => {
+                                fz[*a] ^= fx[*b];
+                                fz[*b] ^= fx[*a];
+                            }
+                            FrameGate::Cy(c, t) => {
+                                fz[*t] ^= fx[*t];
+                                fx[*t] ^= fx[*c];
+                                fz[*c] ^= fz[*t];
+                                fz[*t] ^= fx[*t];
+                            }
+                            FrameGate::Swap(a, b) => {
+                                fx.swap(*a, *b);
+                                fz.swap(*a, *b);
+                            }
+                            FrameGate::Symp1(q, xx, xz, zx, zz) => {
+                                let (ox, oz) = (fx[*q], fz[*q]);
+                                fx[*q] = (if *xx { ox } else { 0 }) ^ (if *zx { oz } else { 0 });
+                                fz[*q] = (if *xz { ox } else { 0 }) ^ (if *zz { oz } else { 0 });
+                            }
+                            FrameGate::PauliQuarter(ops) => {
+                                let mut ac = 0u64;
+                                for &(q, p) in ops {
+                                    if matches!(p, Pauli::X | Pauli::Y) {
+                                        ac ^= fz[q];
+                                    }
+                                    if matches!(p, Pauli::Z | Pauli::Y) {
+                                        ac ^= fx[q];
+                                    }
+                                }
+                                for &(q, p) in ops {
+                                    if matches!(p, Pauli::X | Pauli::Y) {
+                                        fx[q] ^= ac;
+                                    }
+                                    if matches!(p, Pauli::Z | Pauli::Y) {
+                                        fz[q] ^= ac;
+                                    }
                                 }
                             }
-                            FrameNoise::OneQ(qs) => {
-                                if let Some(ref ch) = n.one_qubit {
-                                    for &q in qs {
-                                        ch.apply_frame(&[q], chunk, &mut fx, &mut fz, &mut crng);
+                        }
+                        if let (Some(n), Some(fn_op)) = (noise, fnoise) {
+                            match fn_op {
+                                FrameNoise::TwoQ(qs) => {
+                                    if let Some(ref ch) = n.two_qubit {
+                                        ch.apply_frame(qs, chunk, fx, fz, crng);
+                                    }
+                                }
+                                FrameNoise::OneQ(qs) => {
+                                    if let Some(ref ch) = n.one_qubit {
+                                        for &q in qs {
+                                            ch.apply_frame(&[q], chunk, fx, fz, crng);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                FrameStep::Measure {
-                    qubit,
-                    clbit,
-                    ref_outcome,
-                    random_flip,
-                } => {
-                    if let Some((xs, zs)) = random_flip {
-                        let rbits = crng.next_u64();
-                        for &j in xs {
-                            fx[j] ^= rbits;
-                        }
-                        for &j in zs {
-                            fz[j] ^= rbits;
-                        }
-                    }
-                    let base = if *ref_outcome { !0u64 } else { 0u64 };
-                    let true_out = base ^ fx[*qubit];
-                    // Z error on a collapsed computational-basis qubit is a pure global phase.
-                    fz[*qubit] = 0;
-                    let recorded = if let Some([p01, p10]) = noise.and_then(|n| n.readout) {
-                        let mut flip_mask = 0u64;
-                        for s in 0..chunk {
-                            let b = (true_out >> s) & 1 != 0;
-                            let p = if b { p10 } else { p01 };
-                            if crng.random::<f64>() < p {
-                                flip_mask |= 1u64 << s;
+                    FrameStep::Measure {
+                        qubit,
+                        clbit,
+                        ref_outcome,
+                        random_flip,
+                    } => {
+                        if let Some((xs, zs)) = random_flip {
+                            let rbits = crng.next_u64();
+                            for &j in xs {
+                                fx[j] ^= rbits;
+                            }
+                            for &j in zs {
+                                fz[j] ^= rbits;
                             }
                         }
-                        true_out ^ flip_mask
-                    } else {
-                        true_out
-                    };
-                    clbits[*clbit] = recorded;
-                }
-                FrameStep::Reset { qubit, random_flip } => {
-                    if let Some((xs, zs)) = random_flip {
-                        let rbits = crng.next_u64();
-                        for &j in xs {
-                            fx[j] ^= rbits;
-                        }
-                        for &j in zs {
-                            fz[j] ^= rbits;
-                        }
+                        let base = if *ref_outcome { !0u64 } else { 0u64 };
+                        let true_out = base ^ fx[*qubit];
+                        // Z error on a collapsed computational-basis qubit is a pure global phase.
+                        fz[*qubit] = 0;
+                        let recorded = if let Some([p01, p10]) = noise.and_then(|n| n.readout) {
+                            let mut flip_mask = 0u64;
+                            for s in 0..chunk {
+                                let b = (true_out >> s) & 1 != 0;
+                                let p = if b { p10 } else { p01 };
+                                if crng.random::<f64>() < p {
+                                    flip_mask |= 1u64 << s;
+                                }
+                            }
+                            true_out ^ flip_mask
+                        } else {
+                            true_out
+                        };
+                        clbits[*clbit] = recorded;
                     }
-                    fx[*qubit] = 0;
-                    fz[*qubit] = 0;
+                    FrameStep::Reset { qubit, random_flip } => {
+                        if let Some((xs, zs)) = random_flip {
+                            let rbits = crng.next_u64();
+                            for &j in xs {
+                                fx[j] ^= rbits;
+                            }
+                            for &j in zs {
+                                fz[j] ^= rbits;
+                            }
+                        }
+                        fx[*qubit] = 0;
+                        fz[*qubit] = 0;
+                    }
                 }
             }
         }
+        exec_steps(
+            &steps,
+            noise,
+            chunk,
+            &mut fx,
+            &mut fz,
+            &mut clbits,
+            &mut crng,
+        );
 
         let mut local = BTreeMap::new();
         for s in 0..chunk {

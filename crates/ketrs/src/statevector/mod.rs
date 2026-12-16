@@ -167,6 +167,16 @@ impl<T: Scalar> DenseState<T> {
 
     /// Apply one operation.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
+        if let Operation::Repeat { body, count } = op {
+            if *count == 0 {
+                return Ok(());
+            }
+            let compiled = compile_circuit::<T>(body, self.n_qubits)?;
+            for _ in 0..*count {
+                run_compiled(&mut self.amps, &compiled);
+            }
+            return Ok(());
+        }
         op.validate(self.n_qubits)?;
         Prepared::new(op)?.apply(&mut self.amps);
         Ok(())
@@ -175,6 +185,11 @@ impl<T: Scalar> DenseState<T> {
     /// Apply every operation in `circuit`, which must have the same width.
     /// Nothing is applied if an operation can't be represented in `T`.
     pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        if circuit.has_repeats() {
+            let compiled = compile_circuit::<T>(circuit, self.n_qubits)?;
+            run_compiled(&mut self.amps, &compiled);
+            return Ok(());
+        }
         circuit.check_qubit_only("Statevector")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits {
@@ -197,27 +212,10 @@ impl<T: Scalar> DenseState<T> {
         })?;
         // Circuit operations are validated on insertion, so only the width
         // needed checking.
-        let circuit = relabel_swaps(circuit);
-        let prepared = if fuses(self.n_qubits) {
-            // Gates on low qubits are already cheap through cache blocking,
-            // so only fuse gates that need a full pass over memory.
-            let k = kernels::cache_block_qubits::<T>()
-                .min(self.n_qubits.saturating_sub(kernels::SPLIT_QUBITS));
-            let fused = circuit.fused_where(|op| op.max_qubit() >= k);
-            prepare(fused.ops())?
-        } else {
-            prepare(circuit.ops())?
-        };
-        let prepared = fuse_single_qubit(prepared, self.n_qubits);
+        let prepared = compile_flat_circuit::<T>(circuit, self.n_qubits)?;
         kernels::run(&mut self.amps, &prepared);
         if phase != T::ONE {
-            if self.amps.len() >= kernels::PARALLEL_THRESHOLD {
-                self.amps
-                    .par_chunks_mut(kernels::BLOCK)
-                    .for_each(|chunk| T::scale_slice(chunk, phase));
-            } else {
-                T::scale_slice(&mut self.amps, phase);
-            }
+            scale_amps(&mut self.amps, phase);
         }
         Ok(())
     }
@@ -332,6 +330,116 @@ fn relabel_swaps(circuit: &Circuit) -> Cow<'_, Circuit> {
 
 fn prepare<T: Scalar>(ops: &[Operation]) -> Result<Vec<Prepared<T>>, Error> {
     ops.iter().map(Prepared::new).collect()
+}
+
+fn scale_amps<T: Scalar>(amps: &mut [T], phase: T) {
+    if amps.len() >= kernels::PARALLEL_THRESHOLD {
+        amps.par_chunks_mut(kernels::BLOCK)
+            .for_each(|chunk| T::scale_slice(chunk, phase));
+    } else {
+        T::scale_slice(amps, phase);
+    }
+}
+
+fn compile_flat_circuit<T: Scalar>(
+    circuit: &Circuit,
+    n_qubits: usize,
+) -> Result<Vec<Prepared<T>>, Error> {
+    let circuit = relabel_swaps(circuit);
+    let prepared = if fuses(n_qubits) {
+        let k =
+            kernels::cache_block_qubits::<T>().min(n_qubits.saturating_sub(kernels::SPLIT_QUBITS));
+        let fused = circuit.fused_where(|op| op.max_qubit() >= k);
+        prepare(fused.ops())?
+    } else {
+        prepare(circuit.ops())?
+    };
+    Ok(fuse_single_qubit(prepared, n_qubits))
+}
+
+enum CompiledChunk<T> {
+    Flat(Vec<Prepared<T>>),
+    Repeat {
+        body: CompiledCircuit<T>,
+        count: u64,
+    },
+}
+
+struct CompiledCircuit<T> {
+    chunks: Vec<CompiledChunk<T>>,
+    phase: T,
+}
+
+fn compile_circuit<T: Scalar>(
+    circuit: &Circuit,
+    n_qubits: usize,
+) -> Result<CompiledCircuit<T>, Error> {
+    circuit.check_qubit_only("Statevector")?;
+    circuit.check_unitary()?;
+    if circuit.n_qubits() != n_qubits {
+        return Err(Error::QubitCountMismatch {
+            expected: n_qubits,
+            found: circuit.n_qubits(),
+        });
+    }
+    if circuit.n_parameters() > 0 {
+        return Err(Error::InvalidArgument(format!(
+            "circuit has {} unbound parameters; call bind first",
+            circuit.n_parameters()
+        )));
+    }
+    let phase = T::from_complex(C64::cis(circuit.global_phase())).ok_or_else(|| {
+        Error::NotReal(format!(
+            "global phase {} is not real",
+            circuit.global_phase()
+        ))
+    })?;
+    let mut chunks = Vec::new();
+    let mut flat = Circuit::new(n_qubits);
+    for op in circuit.ops() {
+        match op {
+            Operation::Repeat { body, count } => {
+                if !flat.is_empty() {
+                    chunks.push(CompiledChunk::Flat(compile_flat_circuit::<T>(
+                        &flat, n_qubits,
+                    )?));
+                    flat = Circuit::new(n_qubits);
+                }
+                if *count > 0 {
+                    let compiled_body = compile_circuit::<T>(body, n_qubits)?;
+                    chunks.push(CompiledChunk::Repeat {
+                        body: compiled_body,
+                        count: *count,
+                    });
+                }
+            }
+            _ => {
+                flat.push(op.clone())?;
+            }
+        }
+    }
+    if !flat.is_empty() {
+        chunks.push(CompiledChunk::Flat(compile_flat_circuit::<T>(
+            &flat, n_qubits,
+        )?));
+    }
+    Ok(CompiledCircuit { chunks, phase })
+}
+
+fn run_compiled<T: Scalar>(amps: &mut [T], compiled: &CompiledCircuit<T>) {
+    for chunk in &compiled.chunks {
+        match chunk {
+            CompiledChunk::Flat(prepared) => kernels::run(amps, prepared),
+            CompiledChunk::Repeat { body, count } => {
+                for _ in 0..*count {
+                    run_compiled(amps, body);
+                }
+            }
+        }
+    }
+    if compiled.phase != T::ONE {
+        scale_amps(amps, compiled.phase);
+    }
 }
 
 /// Merge consecutive single-qubit `Prepared::Pair` operations acting on the

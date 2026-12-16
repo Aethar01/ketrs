@@ -575,6 +575,10 @@ impl QuditStatevector {
         mpo: &QuditMpo,
     ) -> Result<(f64, Vec<f64>), Error> {
         circuit.check_unitary()?;
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient(&flat, values, mpo);
+        }
         self.check_mpo(mpo)?;
         if circuit.dims() != self.dims.as_slice() {
             return Err(Error::InvalidArgument(format!(
@@ -633,6 +637,10 @@ impl QuditStatevector {
             return Err(Error::InvalidArgument(
                 "expectations_gradient requires a unitary circuit".into(),
             ));
+        }
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient(&flat, values, mpos);
         }
         if circuit.dims() != self.dims.as_slice() {
             return Err(Error::InvalidArgument(format!(

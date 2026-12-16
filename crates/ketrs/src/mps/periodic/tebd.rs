@@ -114,6 +114,68 @@ impl PeriodicMps {
                 circuit.n_parameters()
             )));
         }
+        if circuit.has_repeats() {
+            let mut flat = Circuit::new(n);
+            for op in circuit.ops() {
+                match op {
+                    Operation::Repeat { body, count } => {
+                        if !flat.is_empty() {
+                            self.run(&flat)?;
+                            flat = Circuit::new(n);
+                        }
+                        if *count == 0 {
+                            continue;
+                        }
+                        if !body.has_repeats() {
+                            body.check_qubit_only("PeriodicMps")?;
+                            body.check_unitary()?;
+                            if body.n_qubits() != n {
+                                return Err(Error::QubitCountMismatch {
+                                    expected: n,
+                                    found: body.n_qubits(),
+                                });
+                            }
+                            if body.n_parameters() > 0 {
+                                return Err(Error::InvalidArgument(format!(
+                                    "circuit has {} unbound parameters; call bind first",
+                                    body.n_parameters()
+                                )));
+                            }
+                            let mut steps = Vec::new();
+                            for inner in body.fused().ops() {
+                                ring_steps(inner, n, &mut steps);
+                            }
+                            let body_phase = if body.global_phase() != 0.0 {
+                                Some(C64::cis(body.global_phase()))
+                            } else {
+                                None
+                            };
+                            for _ in 0..*count {
+                                self.run_ring_layers(&steps);
+                                if let Some(phase) = body_phase {
+                                    self.tensors[0].data.iter_mut().for_each(|a| *a *= phase);
+                                }
+                            }
+                        } else {
+                            for _ in 0..*count {
+                                self.run(body)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        flat.push(op.clone())?;
+                    }
+                }
+            }
+            if !flat.is_empty() {
+                self.run(&flat)?;
+            }
+            if circuit.global_phase() != 0.0 {
+                let phase = C64::cis(circuit.global_phase());
+                self.tensors[0].data.iter_mut().for_each(|a| *a *= phase);
+            }
+            return Ok(());
+        }
         let mut steps = Vec::new();
         for op in circuit.fused().ops() {
             ring_steps(op, n, &mut steps);
@@ -129,6 +191,12 @@ impl PeriodicMps {
     /// Apply one unitary operation on the periodic ring.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         self.require_dense("applying gates")?;
+        if let Operation::Repeat { body, count } = op {
+            for _ in 0..*count {
+                self.run(body)?;
+            }
+            return Ok(());
+        }
         if !op.is_qubit_op() {
             return Err(Error::InvalidArgument(
                 "PeriodicMps requires qubit (d=2) operations".into(),

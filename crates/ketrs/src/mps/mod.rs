@@ -376,6 +376,74 @@ impl Mps {
                 circuit.n_parameters()
             )));
         }
+        if circuit.has_repeats() {
+            let mut flat = Circuit::new(self.n_qubits());
+            for op in circuit.ops() {
+                match op {
+                    Operation::Repeat { body, count } => {
+                        if !flat.is_empty() {
+                            self.run(&flat)?;
+                            flat = Circuit::new(self.n_qubits());
+                        }
+                        if *count == 0 {
+                            continue;
+                        }
+                        if !body.has_repeats() {
+                            body.check_qubit_only("Mps")?;
+                            body.check_unitary()?;
+                            if body.n_qubits() != self.n_qubits() {
+                                return Err(Error::QubitCountMismatch {
+                                    expected: self.n_qubits(),
+                                    found: body.n_qubits(),
+                                });
+                            }
+                            if body.n_parameters() > 0 {
+                                return Err(Error::InvalidArgument(format!(
+                                    "circuit has {} unbound parameters; call bind first",
+                                    body.n_parameters()
+                                )));
+                            }
+                            let mut steps = Vec::new();
+                            for inner in body.fused().ops() {
+                                layers::steps(inner, &mut steps);
+                            }
+                            let body_phase = if body.global_phase() != 0.0 {
+                                Some(C64::cis(body.global_phase()))
+                            } else {
+                                None
+                            };
+                            for _ in 0..*count {
+                                self.run_layers(&steps);
+                                if let Some(phase) = body_phase {
+                                    self.tensors[self.center]
+                                        .data
+                                        .iter_mut()
+                                        .for_each(|a| *a *= phase);
+                                }
+                            }
+                        } else {
+                            for _ in 0..*count {
+                                self.run(body)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        flat.push(op.clone())?;
+                    }
+                }
+            }
+            if !flat.is_empty() {
+                self.run(&flat)?;
+            }
+            if circuit.global_phase() != 0.0 {
+                let phase = C64::cis(circuit.global_phase());
+                self.tensors[self.center]
+                    .data
+                    .iter_mut()
+                    .for_each(|a| *a *= phase);
+            }
+            return Ok(());
+        }
         let mut steps = Vec::new();
         for op in circuit.fused().ops() {
             layers::steps(op, &mut steps);
@@ -394,6 +462,50 @@ impl Mps {
     /// Apply one operation.
     pub fn apply(&mut self, op: &Operation) -> Result<(), Error> {
         self.require_dense("applying gates")?;
+        if let Operation::Repeat { body, count } = op {
+            if *count == 0 {
+                return Ok(());
+            }
+            if !body.has_repeats() {
+                body.check_qubit_only("Mps")?;
+                body.check_unitary()?;
+                if body.n_qubits() != self.n_qubits() {
+                    return Err(Error::QubitCountMismatch {
+                        expected: self.n_qubits(),
+                        found: body.n_qubits(),
+                    });
+                }
+                if body.n_parameters() > 0 {
+                    return Err(Error::InvalidArgument(format!(
+                        "circuit has {} unbound parameters; call bind first",
+                        body.n_parameters()
+                    )));
+                }
+                let mut steps = Vec::new();
+                for inner in body.fused().ops() {
+                    layers::steps(inner, &mut steps);
+                }
+                let body_phase = if body.global_phase() != 0.0 {
+                    Some(C64::cis(body.global_phase()))
+                } else {
+                    None
+                };
+                for _ in 0..*count {
+                    self.run_layers(&steps);
+                    if let Some(phase) = body_phase {
+                        self.tensors[self.center]
+                            .data
+                            .iter_mut()
+                            .for_each(|a| *a *= phase);
+                    }
+                }
+            } else {
+                for _ in 0..*count {
+                    self.run(body)?;
+                }
+            }
+            return Ok(());
+        }
         if !op.is_qubit_op() {
             return Err(Error::InvalidArgument(
                 "Mps requires qubit (d=2) operations; use QuditMps".into(),

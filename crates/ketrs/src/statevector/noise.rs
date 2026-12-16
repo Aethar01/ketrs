@@ -153,6 +153,15 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
     fn run_gates_in<R: Rng>(&mut self, gates: &Circuit, rng: &mut R) -> Result<(), Error> {
         let mut steps = Vec::new();
         for op in gates.ops() {
+            if let crate::circuit::Operation::Repeat { body, count } = op {
+                if !steps.is_empty() {
+                    self.state.apply_steps(&std::mem::take(&mut steps))?;
+                }
+                for _ in 0..*count {
+                    self.run_gates_in(body, rng)?;
+                }
+                continue;
+            }
             steps.push(Step::Gate(Box::new(op.clone())));
             for (channel, qubits) in self.noise.model.channels_after(op) {
                 match self.noise.prepared(channel) {

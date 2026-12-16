@@ -191,6 +191,10 @@ impl Mps {
         observables: &[&PauliSum],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
         self.require_dense("expectation_gradient")?;
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient(&flat, parameters, observables);
+        }
         circuit.check_qubit_only("Mps")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits() {

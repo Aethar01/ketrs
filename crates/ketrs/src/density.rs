@@ -586,8 +586,17 @@ impl DensityMatrix {
         self.check(circuit)?;
         let mut doubled = Circuit::new(2 * self.n_qubits);
         for op in circuit.ops() {
-            doubled.push(op.clone())?;
-            doubled.push(conjugate(op, self.n_qubits))?;
+            if let Operation::Repeat { body, count } = op {
+                let mut inner = Circuit::new(2 * self.n_qubits);
+                push_doubled_ops(&mut inner, body, self.n_qubits)?;
+                doubled.push(Operation::Repeat {
+                    body: std::sync::Arc::new(inner),
+                    count: *count,
+                })?;
+            } else {
+                doubled.push(op.clone())?;
+                doubled.push(conjugate(op, self.n_qubits))?;
+            }
         }
         self.vec.run(&doubled)
     }
@@ -599,6 +608,16 @@ impl DensityMatrix {
         let n = self.n_qubits;
         let mut steps = Vec::new();
         for op in circuit.ops() {
+            if let Operation::Repeat { body, count } = op {
+                if !steps.is_empty() {
+                    self.vec.apply_steps(&steps)?;
+                    steps.clear();
+                }
+                for _ in 0..*count {
+                    self.run_noisy(body, noise)?;
+                }
+                continue;
+            }
             let channels = noise.channels_after(op);
             match local_matrix(op) {
                 Some((local, u)) if !channels.is_empty() => {
@@ -782,8 +801,26 @@ fn conjugate(op: &Operation, shift: usize) -> Operation {
         Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
         | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => {
-            unreachable!("rejected by check_qubit_only")
+        | Operation::Evolve { .. }
+        | Operation::Repeat { .. } => {
+            unreachable!("rejected by check_qubit_only or handled via push_doubled_ops")
         }
     }
+}
+
+fn push_doubled_ops(doubled: &mut Circuit, circuit: &Circuit, n: usize) -> Result<(), Error> {
+    for op in circuit.ops() {
+        if let Operation::Repeat { body, count } = op {
+            let mut inner = Circuit::new(2 * n);
+            push_doubled_ops(&mut inner, body, n)?;
+            doubled.push(Operation::Repeat {
+                body: std::sync::Arc::new(inner),
+                count: *count,
+            })?;
+        } else {
+            doubled.push(op.clone())?;
+            doubled.push(conjugate(op, n))?;
+        }
+    }
+    Ok(())
 }

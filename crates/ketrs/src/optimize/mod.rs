@@ -36,6 +36,7 @@
 //! (preserving all measurement distributions and post-measurement reduced
 //! states).
 
+mod clifford_t;
 mod commute;
 mod kak;
 mod one_qubit;
@@ -90,8 +91,8 @@ impl TryFrom<u8> for OptimizationLevel {
     }
 }
 
-/// Target two-qubit gate basis for synthesis passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Target gate basis for synthesis passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Basis {
     /// Ketrs's full standard gate set (`CX`, `CZ`, `CP`, `SWAP`, `Rzz`, `Rxx`,
     /// named single-qubit gates, and `U`). Minimizes total and two-qubit
@@ -101,6 +102,20 @@ pub enum Basis {
     /// Synthesize two-qubit blocks using only `CX` and single-qubit gates
     /// (matching Qiskit's `{u, cx}` target basis).
     Cx,
+    /// Synthesize the circuit into the discrete fault-tolerant Clifford+T
+    /// basis `{H, S, Sdg, T, Tdg, X, Y, Z, CX}` targeting per-rotation
+    /// operator-norm accuracy `<= eps` (up to global phase).
+    ///
+    /// Uses a 294k-point Matsumoto–Amano `SU(2)` net plus Dawson–Nielsen
+    /// Solovay–Kitaev recursion (polylogarithmic gate count in `1 / eps`, so
+    /// very small `eps` produces longer sequences than the Ross–Selinger
+    /// estimates returned by [`Circuit::estimate_resources`]). `eps` is clamped
+    /// to `[1e-10, 0.5]`.
+    CliffordT {
+        /// Target per-gate operator-norm approximation error in `[1e-10, 0.5]`
+        /// (default `1e-6`).
+        eps: f64,
+    },
 }
 
 /// Options controlling [`Circuit::optimize_with`].
@@ -168,10 +183,17 @@ impl Circuit {
         self.optimize_with(&OptimizeOptions::with_level(level))
     }
 
-    /// Return a losslessly optimized equivalent circuit with custom
-    /// [`OptimizeOptions`].
+    /// Return an optimized equivalent circuit with custom [`OptimizeOptions`].
+    ///
+    /// Lossless (unitary-exact up to `tolerance`) under [`Basis::Native`] and
+    /// [`Basis::Cx`]; approximates continuous single-qubit rotations to target
+    /// accuracy `eps` under [`Basis::CliffordT`].
     pub fn optimize_with(&self, options: &OptimizeOptions) -> Circuit {
-        if options.level == OptimizationLevel::Level0 || self.check_qubit_only("optimize").is_err()
+        if self.check_qubit_only("optimize").is_err() {
+            return self.clone();
+        }
+        if options.level == OptimizationLevel::Level0
+            && !matches!(options.basis, Basis::CliffordT { .. })
         {
             return self.clone();
         }
@@ -190,7 +212,18 @@ impl Circuit {
     pub fn gate_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
         for op in self.ops() {
-            *counts.entry(op_name(op).to_string()).or_insert(0) += 1;
+            if let Operation::Repeat { body, count } = op {
+                let c = usize::try_from(*count).unwrap_or(usize::MAX);
+                if c == 0 {
+                    continue;
+                }
+                for (name, inner) in body.gate_counts() {
+                    let entry = counts.entry(name).or_insert(0usize);
+                    *entry = (*entry).saturating_add(inner.saturating_mul(c));
+                }
+            } else {
+                *counts.entry(op_name(op).to_string()).or_insert(0) += 1;
+            }
         }
         for (_, inst) in self.instructions() {
             let name = match inst {
@@ -211,11 +244,29 @@ impl Circuit {
     /// Circuit depth considering only multi-qubit operations (two-qubit gates
     /// and multi-qubit gates/Pauli rotations). Single-qubit gates contribute 0.
     /// An undecomposed weight-`w` `PauliRotation` (`w >= 2`) contributes its
-    /// ladder depth `2*(w - 1)` on its support qubits.
+    /// ladder depth `2*(w - 1)` on its support qubits. For repeated subroutines
+    /// (`Operation::Repeat`), `body_depth * count` is a conservative upper bound.
     pub fn two_qubit_depth(&self) -> usize {
         if self.is_unitary() {
             let mut depths = vec![0usize; self.n_qubits()];
             for op in self.ops() {
+                if let Operation::Repeat { body, count } = op {
+                    let c = usize::try_from(*count).unwrap_or(usize::MAX);
+                    if c == 0 {
+                        continue;
+                    }
+                    let bd = body.two_qubit_depth();
+                    if bd == 0 {
+                        continue;
+                    }
+                    let qs = two_qubit_support(body);
+                    let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+                    let d = base.saturating_add(bd.saturating_mul(c));
+                    for &q in &qs {
+                        depths[q] = d;
+                    }
+                    continue;
+                }
                 let qs = op.qubits();
                 if qs.len() < 2 {
                     continue;
@@ -236,6 +287,23 @@ impl Circuit {
             match piece {
                 Piece::Gates(run) => {
                     for op in run.ops() {
+                        if let Operation::Repeat { body, count } = op {
+                            let c = usize::try_from(*count).unwrap_or(usize::MAX);
+                            if c == 0 {
+                                continue;
+                            }
+                            let bd = body.two_qubit_depth();
+                            if bd == 0 {
+                                continue;
+                            }
+                            let qs = two_qubit_support(body);
+                            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+                            let d = base.saturating_add(bd.saturating_mul(c));
+                            for &q in &qs {
+                                depths[q] = d;
+                            }
+                            continue;
+                        }
                         let qs = op.qubits();
                         if qs.len() < 2 {
                             continue;
@@ -284,6 +352,23 @@ impl Circuit {
         if self.is_unitary() {
             let mut depths = vec![0usize; self.n_qubits()];
             for op in self.ops() {
+                if let Operation::Repeat { body, count } = op {
+                    let c = usize::try_from(*count).unwrap_or(usize::MAX);
+                    if c == 0 {
+                        continue;
+                    }
+                    let bd = body.depth();
+                    if bd == 0 {
+                        continue;
+                    }
+                    let qs = op.qubits();
+                    let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+                    let d = base.saturating_add(bd.saturating_mul(c));
+                    for &q in &qs {
+                        depths[q] = d;
+                    }
+                    continue;
+                }
                 let qs = op.qubits();
                 if qs.is_empty() {
                     continue;
@@ -300,6 +385,23 @@ impl Circuit {
             match piece {
                 Piece::Gates(run) => {
                     for op in run.ops() {
+                        if let Operation::Repeat { body, count } = op {
+                            let c = usize::try_from(*count).unwrap_or(usize::MAX);
+                            if c == 0 {
+                                continue;
+                            }
+                            let bd = body.depth();
+                            if bd == 0 {
+                                continue;
+                            }
+                            let qs = op.qubits();
+                            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+                            let d = base.saturating_add(bd.saturating_mul(c));
+                            for &q in &qs {
+                                depths[q] = d;
+                            }
+                            continue;
+                        }
                         let qs = op.qubits();
                         if qs.is_empty() {
                             continue;
@@ -365,6 +467,104 @@ fn lower_multi_controlled(seg: &mut Segment) {
 
 /// Optimize a single unitary segment to convergence.
 fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: bool, tol: f64) {
+    if seg
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, Operation::Repeat { .. }))
+    {
+        let mut out_nodes = Vec::with_capacity(seg.nodes.len());
+        let mut sub_nodes = Vec::new();
+        let mut phase = seg.global_phase;
+        let flush = |sub_nodes: &mut Vec<Node>,
+                     out_nodes: &mut Vec<Node>,
+                     phase: &mut f64,
+                     n_qubits: usize,
+                     n_clbits: usize,
+                     n_parameters: usize| {
+            if sub_nodes.is_empty() {
+                return;
+            }
+            let mut sub = Segment {
+                n_qubits,
+                n_clbits,
+                n_parameters,
+                nodes: std::mem::take(sub_nodes),
+                global_phase: 0.0,
+            };
+            let sub_keep_real = options.should_preserve_real(&sub, tol);
+            optimize_segment(&mut sub, options, sub_keep_real, tol);
+            *phase += sub.global_phase;
+            out_nodes.extend(sub.nodes);
+        };
+        for node in std::mem::take(&mut seg.nodes) {
+            if let Operation::Repeat { body, count } = node.op {
+                flush(
+                    &mut sub_nodes,
+                    &mut out_nodes,
+                    &mut phase,
+                    seg.n_qubits,
+                    seg.n_clbits,
+                    seg.n_parameters,
+                );
+                if count == 0 {
+                    continue;
+                }
+                let opt_body = body.optimize_with(options);
+                if opt_body.is_empty() {
+                    phase += opt_body.global_phase() * count as f64;
+                    continue;
+                }
+                if count == 1 {
+                    let sub = Segment::from_circuit(&opt_body);
+                    phase += sub.global_phase;
+                    out_nodes.extend(sub.nodes);
+                } else {
+                    out_nodes.push(Node {
+                        op: Operation::Repeat {
+                            body: std::sync::Arc::new(opt_body),
+                            count,
+                        },
+                        binding: None,
+                    });
+                }
+            } else {
+                sub_nodes.push(node);
+            }
+        }
+        flush(
+            &mut sub_nodes,
+            &mut out_nodes,
+            &mut phase,
+            seg.n_qubits,
+            seg.n_clbits,
+            seg.n_parameters,
+        );
+        seg.nodes = out_nodes;
+        seg.global_phase = wrap_pi(phase);
+        return;
+    }
+
+    if let Basis::CliffordT { eps } = options.basis {
+        if options.level >= OptimizationLevel::Level1 {
+            canonicalize_and_remove_identities(seg, tol);
+            merge_and_cancel_adjacent(seg, tol);
+        }
+        if options.level >= OptimizationLevel::Level2 {
+            commutative_cancellation(seg, tol);
+            clifford_and_template_rewrites(seg, options.level, Basis::Native, false, tol);
+            canonicalize_and_remove_identities(seg, tol);
+        }
+        lower_pauli_rotations(seg, options.level >= OptimizationLevel::Level2, tol);
+        clifford_t::lower_to_cx_preserving_exact_angles(seg);
+        if options.level >= OptimizationLevel::Level1 {
+            canonicalize_and_remove_identities(seg, tol);
+            merge_and_cancel_adjacent(seg, tol);
+        }
+        clifford_t::synthesize_segment_clifford_t(seg, eps);
+        seg.global_phase = wrap_pi(seg.global_phase);
+        return;
+    }
+
     let max_iters = match options.level {
         OptimizationLevel::Level0 => return,
         OptimizationLevel::Level1 => 16,
@@ -731,5 +931,32 @@ fn op_name(op: &Operation) -> &'static str {
             crate::circuit::QuditRotationKind::CPhase => "cp",
         },
         Operation::Evolve { .. } => "evolve",
+        Operation::Repeat { .. } => "repeat",
     }
+}
+
+/// Qubits participating in at least one multi-qubit (≥ 2 qubit) operation
+/// inside `circuit` (recursing into nested `Repeat` bodies).
+fn two_qubit_support(circuit: &Circuit) -> Vec<usize> {
+    let mut hit = vec![false; circuit.n_qubits()];
+    for op in circuit.ops() {
+        if let Operation::Repeat { body, count } = op {
+            if *count > 0 {
+                for q in two_qubit_support(body) {
+                    hit[q] = true;
+                }
+            }
+        } else {
+            let qs = op.qubits();
+            if qs.len() >= 2 {
+                for q in qs {
+                    hit[q] = true;
+                }
+            }
+        }
+    }
+    hit.into_iter()
+        .enumerate()
+        .filter_map(|(q, b)| b.then_some(q))
+        .collect()
 }

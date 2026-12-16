@@ -8,6 +8,7 @@ use crate::mps::qudit::circuit as qudit_gates;
 use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::parameter::{Angle, Parameter};
 use num_complex::Complex64 as C64;
+use std::sync::Arc;
 
 /// Parameterisable rotation family on mixed-dimension qudit sites (`d != 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +126,16 @@ pub enum Operation {
         /// `None` chooses automatically.
         steps: Option<usize>,
     },
+    /// A unitary subcircuit repeated `count` times. Created automatically by
+    /// [`Circuit::repeat`] and high-step [`Circuit::pauli_evolution`] so deep
+    /// repeated circuits stay `O(1)` in memory and resource estimation while
+    /// executing transparently on every backend.
+    Repeat {
+        /// The unitary subcircuit body (same `dims` as the enclosing circuit).
+        body: Arc<Circuit>,
+        /// Number of repetitions (`>= 1`).
+        count: u64,
+    },
 }
 
 impl Operation {
@@ -148,19 +159,34 @@ impl Operation {
             Operation::QuditUnitary2 { sites, .. } => sites.to_vec(),
             Operation::QuditRotation { sites, .. } => sites.clone(),
             Operation::Evolve { mpo, .. } => (0..mpo.n_sites()).collect(),
+            Operation::Repeat { body, .. } => {
+                let mut seen = vec![false; body.n_qubits()];
+                for op in body.ops() {
+                    for q in op.qubits() {
+                        if q < seen.len() {
+                            seen[q] = true;
+                        }
+                    }
+                }
+                seen.into_iter()
+                    .enumerate()
+                    .filter_map(|(q, used)| used.then_some(q))
+                    .collect()
+            }
         }
     }
 
     /// Whether this operation is one of the specialized `d = 2` qubit variants
     /// (including `Swap`, which works for any equal-dimension pair).
     pub(crate) fn is_qubit_op(&self) -> bool {
-        !matches!(
-            self,
+        match self {
             Operation::QuditUnitary1 { .. }
-                | Operation::QuditUnitary2 { .. }
-                | Operation::QuditRotation { .. }
-                | Operation::Evolve { .. }
-        )
+            | Operation::QuditUnitary2 { .. }
+            | Operation::QuditRotation { .. }
+            | Operation::Evolve { .. } => false,
+            Operation::Repeat { body, .. } => body.is_qubit_only(),
+            _ => true,
+        }
     }
 
     /// Whether the operation is a multi-controlled one, which engines
@@ -336,6 +362,17 @@ impl Operation {
                 time: *time,
                 steps: *steps,
             },
+            Operation::Repeat { body, count } => {
+                let mut remapped = body.empty_like();
+                for op in body.ops() {
+                    remapped.ops.push(op.remapped(map));
+                }
+                remapped.bindings = body.bindings.clone();
+                Operation::Repeat {
+                    body: Arc::new(remapped),
+                    count: *count,
+                }
+            }
         }
     }
 
@@ -353,6 +390,12 @@ impl Operation {
             Operation::QuditRotation { sites, .. } => sites.iter().copied().max().unwrap_or(0),
             Operation::PauliRotation { pauli, .. } => pauli.min_qubits().saturating_sub(1),
             Operation::Evolve { mpo, .. } => mpo.n_sites().saturating_sub(1),
+            Operation::Repeat { body, .. } => body
+                .ops()
+                .iter()
+                .map(Operation::max_qubit)
+                .max()
+                .unwrap_or(0),
             Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
                 self.qubits().into_iter().max().unwrap_or(0)
             }
@@ -452,6 +495,23 @@ impl Operation {
                     return Err(Error::InvalidArgument(format!(
                         "MPO dims {:?} do not match circuit dims {:?}",
                         mpo.site_dims(),
+                        dims
+                    )));
+                }
+            }
+            Operation::Repeat { body, count } => {
+                if *count == 0 {
+                    return Err(Error::InvalidArgument(
+                        "repeat count must be at least 1".into(),
+                    ));
+                }
+                if !body.is_unitary() {
+                    return Err(Error::InvalidArgument("repeat body must be unitary".into()));
+                }
+                if body.dims() != dims {
+                    return Err(Error::InvalidArgument(format!(
+                        "repeat body dims {:?} do not match circuit dims {:?}",
+                        body.dims(),
                         dims
                     )));
                 }
@@ -574,6 +634,10 @@ impl Operation {
                 mpo: mpo.clone(),
                 time: -*time,
                 steps: *steps,
+            },
+            Operation::Repeat { body, count } => Operation::Repeat {
+                body: Arc::new(body.inverse()),
+                count: *count,
             },
         }
     }
@@ -706,6 +770,10 @@ impl Circuit {
             )));
         }
         for op in &self.ops {
+            if let Operation::Repeat { body, .. } = op {
+                body.check_qubit_only(engine)?;
+                continue;
+            }
             if let Operation::Evolve { .. } = op {
                 return Err(Error::InvalidArgument(format!(
                     "{engine} does not execute continuous-time MPO evolve() operations; \
@@ -1021,6 +1089,24 @@ impl Circuit {
             }
             ops[op_idx].set_angle(angle);
         }
+        for op in &mut ops {
+            if let Operation::Repeat { body, count } = op
+                && body.n_parameters() > 0
+            {
+                if body.n_parameters() > values.len() {
+                    return Err(Error::InvalidArgument(format!(
+                        "repeat body expects {} parameters, got {}",
+                        body.n_parameters(),
+                        values.len()
+                    )));
+                }
+                let bound_body = body.bind(&values[..body.n_parameters()])?;
+                *op = Operation::Repeat {
+                    body: Arc::new(bound_body),
+                    count: *count,
+                };
+            }
+        }
         // Branches share the parameters, by index.
         let instructions = self
             .instructions
@@ -1096,12 +1182,177 @@ impl Circuit {
     /// Append an operation after checking its sites and dimensions.
     pub fn push(&mut self, op: Operation) -> Result<&mut Self, Error> {
         op.validate_dims(&self.dims)?;
+        if let Operation::Repeat { body, .. } = &op {
+            body.check_unitary()?;
+            self.n_parameters = self.n_parameters.max(body.n_parameters());
+            self.n_clbits = self.n_clbits.max(body.n_clbits());
+        }
         self.ops.push(op);
         Ok(self)
     }
 
+    /// Whether this circuit (or any nested block) contains [`Operation::Repeat`]
+    /// nodes.
+    pub fn has_repeats(&self) -> bool {
+        if self
+            .ops
+            .iter()
+            .any(|op| matches!(op, Operation::Repeat { .. }))
+        {
+            return true;
+        }
+        self.instructions.iter().any(|(_, inst)| match inst {
+            Instruction::IfElse {
+                then, otherwise, ..
+            } => then.has_repeats() || otherwise.has_repeats(),
+            Instruction::While { body, .. } => body.has_repeats(),
+            Instruction::For { passes } => passes.iter().any(Circuit::has_repeats),
+            _ => false,
+        })
+    }
+
+    /// Return a unitary circuit that applies `self` `count` times, stored in
+    /// `O(1)` space via [`Operation::Repeat`] without copying gates.
+    pub fn repeat(&self, count: u64) -> Result<Circuit, Error> {
+        self.check_unitary()?;
+        if count == 0 {
+            let mut empty = self.empty_like();
+            empty.global_phase = 0.0;
+            return Ok(empty);
+        }
+        if count == 1 {
+            return Ok(self.clone());
+        }
+        if self.ops.is_empty() {
+            let mut empty = self.empty_like();
+            empty.global_phase = self.global_phase * count as f64;
+            return Ok(empty);
+        }
+        // Collapse nested repeats when counts fit in u64: (U^a)^b = U^(a*b).
+        if self.ops.len() == 1
+            && self.global_phase == 0.0
+            && let Operation::Repeat { body, count: inner } = &self.ops[0]
+            && let Some(total) = inner.checked_mul(count)
+        {
+            let mut out = self.empty_like();
+            out.global_phase = 0.0;
+            out.ops.push(Operation::Repeat {
+                body: Arc::clone(body),
+                count: total,
+            });
+            return Ok(out);
+        }
+        let mut out = self.empty_like();
+        out.global_phase = 0.0;
+        out.ops.push(Operation::Repeat {
+            body: Arc::new(self.clone()),
+            count,
+        });
+        Ok(out)
+    }
+
+    /// Recursively expand every [`Operation::Repeat`] into a flat [`Circuit`].
+    ///
+    /// Fails if the expanded operation count exceeds `10_000_000` to prevent
+    /// accidental out-of-memory expansion of large FTQC circuits; use
+    /// [`estimate_resources`](Self::estimate_resources) on repeated circuits
+    /// directly instead.
+    pub fn flatten(&self) -> Result<Circuit, Error> {
+        const MAX_FLAT_OPS: usize = 10_000_000;
+        if !self.has_repeats() {
+            return Ok(self.clone());
+        }
+        let mut out = self.empty_like();
+        out.global_phase = self.global_phase;
+        let mut bindings_by_op: Vec<Vec<Binding>> = vec![Vec::new(); self.ops.len()];
+        for &b in &self.bindings {
+            bindings_by_op[b.op].push(b);
+        }
+        let mut inst_iter = self.instructions.iter().peekable();
+        for (k, op) in self.ops.iter().enumerate() {
+            while let Some((_, inst)) = inst_iter.next_if(|(at, _)| *at <= k) {
+                let pos = out.ops.len();
+                let flat_inst = match inst {
+                    Instruction::IfElse {
+                        condition,
+                        then,
+                        otherwise,
+                    } => Instruction::IfElse {
+                        condition: condition.clone(),
+                        then: Box::new(then.flatten()?),
+                        otherwise: Box::new(otherwise.flatten()?),
+                    },
+                    Instruction::While { condition, body } => Instruction::While {
+                        condition: condition.clone(),
+                        body: Box::new(body.flatten()?),
+                    },
+                    Instruction::For { passes } => Instruction::For {
+                        passes: passes
+                            .iter()
+                            .map(Circuit::flatten)
+                            .collect::<Result<_, _>>()?,
+                    },
+                    other => other.clone(),
+                };
+                out.instructions.push((pos, flat_inst));
+            }
+            if let Operation::Repeat { body, count } = op {
+                if *count == 0 {
+                    continue;
+                }
+                let flat_body = body.flatten()?;
+                let body_len = flat_body.ops.len();
+                if body_len == 0 {
+                    out.global_phase += flat_body.global_phase * (*count as f64);
+                    continue;
+                }
+                let added = (body_len as u128).saturating_mul(*count as u128);
+                if (out.ops.len() as u128).saturating_add(added) > MAX_FLAT_OPS as u128 {
+                    return Err(Error::InvalidArgument(format!(
+                        "flattening circuit would produce more than {MAX_FLAT_OPS} operations; \
+                         keep it repeated or run estimate_resources()"
+                    )));
+                }
+                for _ in 0..*count {
+                    out.extend(&flat_body)?;
+                }
+            } else {
+                let op_bindings = std::mem::take(&mut bindings_by_op[k]);
+                out.push_with_bindings(op.clone(), op_bindings);
+            }
+        }
+        for (_, inst) in inst_iter {
+            let pos = out.ops.len();
+            let flat_inst = match inst {
+                Instruction::IfElse {
+                    condition,
+                    then,
+                    otherwise,
+                } => Instruction::IfElse {
+                    condition: condition.clone(),
+                    then: Box::new(then.flatten()?),
+                    otherwise: Box::new(otherwise.flatten()?),
+                },
+                Instruction::While { condition, body } => Instruction::While {
+                    condition: condition.clone(),
+                    body: Box::new(body.flatten()?),
+                },
+                Instruction::For { passes } => Instruction::For {
+                    passes: passes
+                        .iter()
+                        .map(Circuit::flatten)
+                        .collect::<Result<_, _>>()?,
+                },
+                other => other.clone(),
+            };
+            out.instructions.push((pos, flat_inst));
+        }
+        Ok(out)
+    }
+
     /// Append every operation of `other`, which must have the same site
-    /// dimensions.
+    /// dimensions. Consecutive identical [`Operation::Repeat`] blocks coalesce
+    /// automatically.
     pub fn extend(&mut self, other: &Circuit) -> Result<&mut Self, Error> {
         if other.dims.len() != self.dims.len() {
             return Err(Error::QubitCountMismatch {
@@ -1114,6 +1365,34 @@ impl Circuit {
                 "cannot extend circuit with dims {:?} by circuit with dims {:?}",
                 self.dims, other.dims
             )));
+        }
+        // Coalesce consecutive identical Repeat blocks when no instructions intervene.
+        if other.instructions.is_empty()
+            && other.ops.len() == 1
+            && other.global_phase == 0.0
+            && other.bindings.is_empty()
+            && self
+                .instructions
+                .last()
+                .is_none_or(|(pos, _)| *pos < self.ops.len())
+            && let (
+                Some(Operation::Repeat {
+                    body: prev_body,
+                    count: prev_count,
+                }),
+                Operation::Repeat {
+                    body: next_body,
+                    count: next_count,
+                },
+            ) = (self.ops.last_mut(), &other.ops[0])
+            && (Arc::ptr_eq(prev_body, next_body) || **prev_body == **next_body)
+        {
+            *prev_count = prev_count
+                .checked_add(*next_count)
+                .ok_or_else(|| Error::InvalidArgument("repeat count overflowed u64".into()))?;
+            self.n_clbits = self.n_clbits.max(other.n_clbits);
+            self.n_parameters = self.n_parameters.max(other.n_parameters);
+            return Ok(self);
         }
         let start = self.ops.len();
         self.n_clbits = self.n_clbits.max(other.n_clbits);
@@ -1274,6 +1553,13 @@ impl Circuit {
                     let mut parts = Circuit::new(n_qubits);
                     parts.ops = decompose_unitary2(matrix, *qubits);
                     out.ops.extend(parts.control(controls)?.ops);
+                }
+                Operation::Repeat { body, count } => {
+                    let controlled_body = body.control(controls)?;
+                    out.ops.push(Operation::Repeat {
+                        body: Arc::new(controlled_body),
+                        count: *count,
+                    });
                 }
                 Operation::QuditUnitary1 { .. }
                 | Operation::QuditUnitary2 { .. }
@@ -1697,8 +1983,23 @@ impl Circuit {
         }
         let terms = commuting_layers(hamiltonian.terms(), n_qubits);
         let dt = time / steps as f64;
-        for _ in 0..steps {
-            self.product_formula(&terms, dt, order);
+        // Keep small Trotter circuits flat so cross-step optimization can merge
+        // half-angle boundaries; automatically compress large step counts into
+        // one O(1) Repeat block.
+        const AUTO_REPEAT_STEPS: usize = 32;
+        if steps > AUTO_REPEAT_STEPS {
+            let mut step = Circuit::from_dims(self.dims.clone())?;
+            step.product_formula(&terms, dt, order);
+            if !step.is_empty() || step.global_phase != 0.0 {
+                self.ops.push(Operation::Repeat {
+                    body: Arc::new(step),
+                    count: steps as u64,
+                });
+            }
+        } else {
+            for _ in 0..steps {
+                self.product_formula(&terms, dt, order);
+            }
         }
         Ok(self)
     }

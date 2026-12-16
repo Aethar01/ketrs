@@ -422,6 +422,10 @@ impl<T: Scalar> DenseState<T> {
         final_state: &Self,
         cotangent: &Self,
     ) -> Result<Vec<f64>, Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return Self::adjoint_gradient(&flat, parameters, final_state, cotangent);
+        }
         let bound = circuit.bind(parameters)?;
         for state in [final_state, cotangent] {
             if state.n_qubits != circuit.n_qubits() {
@@ -444,6 +448,10 @@ impl<T: Scalar> DenseState<T> {
         parameters: &[f64],
         observable: &PauliSum,
     ) -> Result<(f64, Vec<f64>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient(&flat, parameters, observable);
+        }
         let bound = circuit.bind(parameters)?;
         let mut final_state = self.clone();
         final_state.run(&bound)?;
@@ -472,6 +480,10 @@ impl<T: Scalar> DenseState<T> {
         parameters: &[f64],
         observables: &[&PauliSum],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectations_gradient(&flat, parameters, observables);
+        }
         let bound = circuit.bind(parameters)?;
         if bound.n_qubits() != self.n_qubits {
             return Err(Error::QubitCountMismatch {
@@ -531,6 +543,10 @@ impl<T: Scalar> DenseState<T> {
         parameters_batch: &[&[f64]],
         observable: &PauliSum,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
+        if circuit.has_repeats() {
+            let flat = circuit.flatten()?;
+            return self.expectation_gradient_batch(&flat, parameters_batch, observable);
+        }
         let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
         let results: Result<Vec<(f64, Vec<f64>)>, Error> = parameters_batch
             .par_iter()

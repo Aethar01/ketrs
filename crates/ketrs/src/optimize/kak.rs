@@ -973,8 +973,9 @@ pub(crate) fn op_matrix4_on(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
         | Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
         | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => {
-            unreachable!("multi-controlled and qudit operations are not 2q blocks")
+        | Operation::Evolve { .. }
+        | Operation::Repeat { .. } => {
+            unreachable!("multi-controlled, qudit, and repeat operations are not 2q blocks")
         }
     }
 }

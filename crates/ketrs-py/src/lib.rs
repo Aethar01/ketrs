@@ -92,7 +92,7 @@ use ketrs::SectorState;
 use ketrs::statevector::EigenOptions;
 use ketrs::{
     Angle, Basis, BinaryOp, Condition, Expr, Instruction, OptimizationLevel, OptimizeOptions,
-    Parameter,
+    Parameter, ResourceEstimate,
 };
 use ketrs::{
     Circuit, Complex32, Complex64 as C64, DenseState, Error, Gate, Operation, Operator, Pauli,
@@ -499,6 +499,76 @@ impl PyCircuit {
     }
 }
 
+/// Fault-tolerant (Clifford+T) resource estimate returned by
+/// `Circuit.estimate_resources(eps=1e-10)`.
+#[pyclass(name = "ResourceEstimate", module = "ketrs", frozen, eq)]
+#[derive(Clone, PartialEq)]
+struct PyResourceEstimate {
+    inner: ResourceEstimate,
+}
+
+#[pymethods]
+impl PyResourceEstimate {
+    #[getter]
+    fn logical_qubits(&self) -> usize {
+        self.inner.logical_qubits
+    }
+    #[getter]
+    fn t_count(&self) -> u64 {
+        self.inner.t_count
+    }
+    #[getter]
+    fn t_depth(&self) -> u64 {
+        self.inner.t_depth
+    }
+    #[getter]
+    fn toffoli_count(&self) -> u64 {
+        self.inner.toffoli_count
+    }
+    #[getter]
+    fn clifford_count(&self) -> u64 {
+        self.inner.clifford_count
+    }
+    #[getter]
+    fn rotation_count(&self) -> u64 {
+        self.inner.rotation_count
+    }
+    #[getter]
+    fn measurement_count(&self) -> u64 {
+        self.inner.measurement_count
+    }
+    #[getter]
+    fn reset_count(&self) -> u64 {
+        self.inner.reset_count
+    }
+    #[getter]
+    fn total_gates(&self) -> u64 {
+        self.inner.total_gates
+    }
+    #[getter]
+    fn gate_counts(&self) -> std::collections::BTreeMap<String, u64> {
+        self.inner.gate_counts.clone()
+    }
+    #[getter]
+    fn eps(&self) -> f64 {
+        self.inner.eps
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "ResourceEstimate(logical_qubits={}, t_count={}, t_depth={}, toffoli_count={}, \
+             clifford_count={}, rotation_count={}, total_gates={}, eps={:e})",
+            self.inner.logical_qubits,
+            self.inner.t_count,
+            self.inner.t_depth,
+            self.inner.toffoli_count,
+            self.inner.clifford_count,
+            self.inner.rotation_count,
+            self.inner.total_gates,
+            self.inner.eps,
+        )
+    }
+}
+
 #[pymethods]
 impl PyCircuit {
     /// A circuit on `n_qubits` qubits (default `d = 2` per site) or mixed-dimension
@@ -847,15 +917,23 @@ impl PyCircuit {
     ///   Pauli-gadget lowering under `basis="cx"`), or 3 (heavy: multi-qubit
     ///   Clifford/Pauli propagation, Pauli-rotation conjugation, and GF(2)
     ///   CNOT subcircuit optimization).
-    /// - `basis`: `"native"` (default, uses ketrs's full standard gate set)
-    ///   or `"cx"` (lowers two-qubit gates and Pauli rotations to `{CX, 1q}`).
+    /// - `basis`: `"native"` (default, uses ketrs's full standard gate set),
+    ///   `"cx"` (lowers two-qubit gates and Pauli rotations to `{CX, 1q}`),
+    ///   or `"clifford+t"` (synthesizes into `{H, S, Sdg, T, Tdg, X, Y, Z, CX}`
+    ///   to per-rotation operator-norm precision `eps`).
     /// - `tolerance`: numerical tolerance for equivalence checks (default `1e-12`).
     /// - `remove_diagonal_before_measure`: remove diagonal gates immediately
     ///   before measurement/reset at level ≥ 2 (default `True`).
     /// - `preserve_real`: keep real circuits runnable on `dtype="real"`.
     ///   `None` (default) preserves realness under `basis="native"` and allows
     ///   general complex `{U, CX}` synthesis under `basis="cx"`.
-    #[pyo3(signature = (level=2, basis="native", tolerance=1e-12, remove_diagonal_before_measure=true, preserve_real=None))]
+    /// - `eps`: target per-gate operator-norm accuracy in `[1e-10, 0.5]` for
+    ///   `basis="clifford+t"` (default `1e-6`). Note: `basis="clifford+t"` uses
+    ///   Matsumoto–Amano + Solovay–Kitaev synthesis (polylogarithmic gate count),
+    ///   which emits longer sequences than the Ross–Selinger estimates from
+    ///   `estimate_resources()`.
+    #[pyo3(signature = (level=2, basis="native", tolerance=1e-12, remove_diagonal_before_measure=true, preserve_real=None, eps=1e-6))]
+    #[allow(clippy::too_many_arguments)]
     fn optimize(
         &self,
         py: Python<'_>,
@@ -864,14 +942,23 @@ impl PyCircuit {
         tolerance: f64,
         remove_diagonal_before_measure: bool,
         preserve_real: Option<bool>,
+        eps: f64,
     ) -> PyResult<Self> {
         let level = OptimizationLevel::try_from(level).map_err(to_py_err)?;
         let basis = match basis {
             "native" => Basis::Native,
             "cx" => Basis::Cx,
+            "clifford+t" | "clifford_t" => {
+                if !(eps.is_finite() && (1e-10..=0.5).contains(&eps)) {
+                    return Err(PyValueError::new_err(format!(
+                        "eps for clifford+t synthesis must be finite and in [1e-10, 0.5], got {eps}"
+                    )));
+                }
+                Basis::CliffordT { eps }
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
-                    "basis must be 'native' or 'cx', got {basis:?}"
+                    "basis must be 'native', 'cx', or 'clifford+t', got {basis:?}"
                 )));
             }
         };
@@ -884,6 +971,68 @@ impl PyCircuit {
         };
         let inner = py.detach(|| self.inner.optimize_with(&options));
         Ok(PyCircuit { inner })
+    }
+
+    /// Repeat this unitary circuit `count` times in O(1) memory using an
+    /// internal compressed repeat block.
+    fn repeat(&self, count: i64) -> PyResult<Self> {
+        if count < 0 {
+            return Err(PyValueError::new_err(format!(
+                "repeat count must be non-negative, got {count}"
+            )));
+        }
+        Ok(PyCircuit {
+            inner: self.inner.repeat(count as u64).map_err(to_py_err)?,
+        })
+    }
+
+    fn __mul__(&self, count: i64) -> PyResult<Self> {
+        self.repeat(count)
+    }
+
+    fn __rmul__(&self, count: i64) -> PyResult<Self> {
+        self.repeat(count)
+    }
+
+    fn __pow__(&self, count: i64, modulo: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        if modulo.is_some() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "Circuit power does not support modulo",
+            ));
+        }
+        if count < 0 {
+            if !self.inner.is_unitary() {
+                return Err(PyValueError::new_err(
+                    "negative circuit power requires a unitary circuit",
+                ));
+            }
+            let abs = count.unsigned_abs();
+            let inv = self.inner.inverse();
+            Ok(PyCircuit {
+                inner: inv.repeat(abs).map_err(to_py_err)?,
+            })
+        } else {
+            Ok(PyCircuit {
+                inner: self.inner.repeat(count as u64).map_err(to_py_err)?,
+            })
+        }
+    }
+
+    /// Expand any internal compressed repeat blocks into a flat circuit.
+    fn flatten(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.flatten()).map_err(to_py_err)?;
+        Ok(PyCircuit { inner })
+    }
+
+    /// Estimate fault-tolerant Clifford+T resources (logical qubits, T-count,
+    /// T-depth, Toffoli count, Clifford count, rotation count) without
+    /// simulating or flattening repeated subroutines.
+    #[pyo3(signature = (eps=1e-10))]
+    fn estimate_resources(&self, py: Python<'_>, eps: f64) -> PyResult<PyResourceEstimate> {
+        let inner = py
+            .detach(|| self.inner.estimate_resources(eps))
+            .map_err(to_py_err)?;
+        Ok(PyResourceEstimate { inner })
     }
 
     /// The circuit as an OpenQASM 3 program (qubits `q`, bits `c`,
@@ -3056,6 +3205,7 @@ fn ghz(n_qubits: usize) -> PyCircuit {
 fn _ketrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyCircuit>()?;
+    m.add_class::<PyResourceEstimate>()?;
     m.add_class::<PyParameter>()?;
     m.add_class::<PyPauliSum>()?;
     m.add_class::<PySparseOperator>()?;

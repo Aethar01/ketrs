@@ -43,6 +43,7 @@ pub mod classical;
 pub mod cv;
 pub mod density;
 mod error;
+pub mod estimate;
 mod fusion;
 pub mod gate;
 #[cfg(feature = "gpu")]
@@ -65,6 +66,7 @@ pub use circuit::{Circuit, Operation, QuditRotationKind};
 pub use classical::{BinaryOp, Condition, Expr, Instruction};
 pub use density::{Channel, DensityMatrix, NoiseModel};
 pub use error::Error;
+pub use estimate::ResourceEstimate;
 pub use gate::Gate;
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuContext, GpuPrecision, GpuStatevector};

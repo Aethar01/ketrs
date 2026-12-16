@@ -235,6 +235,122 @@ impl<T: Scalar> SectorState<T> {
                 circuit.n_parameters()
             )));
         }
+        if circuit.has_repeats() {
+            enum CompiledSectorChunk<T> {
+                Flat(Vec<SectorOp<T>>),
+                Repeat {
+                    body: CompiledSectorCircuit<T>,
+                    count: u64,
+                },
+            }
+            struct CompiledSectorCircuit<T> {
+                chunks: Vec<CompiledSectorChunk<T>>,
+                phase: T,
+                needs_scratch: bool,
+            }
+            fn compile_sector<T: Scalar>(
+                circuit: &Circuit,
+                basis: &SectorBasis,
+            ) -> Result<CompiledSectorCircuit<T>, Error> {
+                circuit.check_qubit_only("SectorState")?;
+                circuit.check_unitary()?;
+                if circuit.n_qubits() != basis.n_qubits() {
+                    return Err(Error::QubitCountMismatch {
+                        expected: basis.n_qubits(),
+                        found: circuit.n_qubits(),
+                    });
+                }
+                if circuit.n_parameters() > 0 {
+                    return Err(Error::InvalidArgument(format!(
+                        "circuit has {} unbound parameters; call bind first",
+                        circuit.n_parameters()
+                    )));
+                }
+                let phase = T::from_complex(C64::cis(circuit.global_phase())).ok_or_else(|| {
+                    Error::NotReal(format!(
+                        "global phase {} is not real",
+                        circuit.global_phase()
+                    ))
+                })?;
+                let mut chunks = Vec::new();
+                let mut needs_scratch = false;
+                let mut flat = Circuit::new(basis.n_qubits());
+                let compile_flat = |flat: &Circuit| -> Result<(Vec<SectorOp<T>>, bool), Error> {
+                    let ops = flat
+                        .fused()
+                        .ops()
+                        .iter()
+                        .map(|op| SectorOp::new(op, basis))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let scratch = ops.iter().any(|op| {
+                        matches!(op, SectorOp::Local { .. } | SectorOp::PauliPair { .. })
+                    });
+                    Ok((ops, scratch))
+                };
+                for op in circuit.ops() {
+                    if let Operation::Repeat { body, count } = op {
+                        if !flat.is_empty() {
+                            let (ops, sc) = compile_flat(&flat)?;
+                            needs_scratch |= sc;
+                            chunks.push(CompiledSectorChunk::Flat(ops));
+                            flat = Circuit::new(basis.n_qubits());
+                        }
+                        if *count > 0 {
+                            let sub = compile_sector::<T>(body, basis)?;
+                            needs_scratch |= sub.needs_scratch;
+                            chunks.push(CompiledSectorChunk::Repeat {
+                                body: sub,
+                                count: *count,
+                            });
+                        }
+                    } else {
+                        flat.push(op.clone())?;
+                    }
+                }
+                if !flat.is_empty() {
+                    let (ops, sc) = compile_flat(&flat)?;
+                    needs_scratch |= sc;
+                    chunks.push(CompiledSectorChunk::Flat(ops));
+                }
+                Ok(CompiledSectorCircuit {
+                    chunks,
+                    phase,
+                    needs_scratch,
+                })
+            }
+            fn run_compiled_sector<T: Scalar>(
+                compiled: &CompiledSectorCircuit<T>,
+                basis: &SectorBasis,
+                amps: &mut Vec<T>,
+                scratch: &mut Vec<T>,
+            ) {
+                for chunk in &compiled.chunks {
+                    match chunk {
+                        CompiledSectorChunk::Flat(ops) => {
+                            for op in ops {
+                                op.apply(basis, amps, scratch);
+                            }
+                        }
+                        CompiledSectorChunk::Repeat { body, count } => {
+                            for _ in 0..*count {
+                                run_compiled_sector(body, basis, amps, scratch);
+                            }
+                        }
+                    }
+                }
+                if compiled.phase != T::ONE {
+                    scale(amps, compiled.phase);
+                }
+            }
+            let compiled = compile_sector::<T>(circuit, &self.basis)?;
+            let mut scratch = if compiled.needs_scratch {
+                vec![T::ZERO; self.amps.len()]
+            } else {
+                Vec::new()
+            };
+            run_compiled_sector(&compiled, &self.basis, &mut self.amps, &mut scratch);
+            return Ok(());
+        }
         let phase = T::from_complex(C64::cis(circuit.global_phase())).ok_or_else(|| {
             Error::NotReal(format!(
                 "global phase {} is not real",

@@ -276,7 +276,8 @@ pub(crate) fn local_matrix_stack(op: &Operation) -> Option<LocalMatrix> {
         | Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
         | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => None,
+        | Operation::Evolve { .. }
+        | Operation::Repeat { .. } => None,
     }
 }
 
@@ -315,8 +316,9 @@ fn matrix4(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
         | Operation::QuditUnitary1 { .. }
         | Operation::QuditUnitary2 { .. }
         | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. } => {
-            unreachable!("multi-controlled and qudit operations are never fused")
+        | Operation::Evolve { .. }
+        | Operation::Repeat { .. } => {
+            unreachable!("multi-controlled, qudit, and repeat operations are never fused")
         }
         Operation::Controlled {
             gate,

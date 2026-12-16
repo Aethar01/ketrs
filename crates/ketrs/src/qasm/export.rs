@@ -70,7 +70,7 @@ impl Writer {
                 Some(bs) => linear(bs),
                 None => num(value),
             };
-            self.operation(op, &angle, depth);
+            self.operation(op, &angle, depth)?;
         }
         for (_, instruction) in instructions {
             self.instruction(instruction, depth)?;
@@ -149,7 +149,12 @@ impl Writer {
     }
 
     /// One operation; `angle` formats its angle, which may be a parameter.
-    fn operation(&mut self, op: &Operation, angle: &dyn Fn(f64) -> String, depth: usize) {
+    fn operation(
+        &mut self,
+        op: &Operation,
+        angle: &dyn Fn(f64) -> String,
+        depth: usize,
+    ) -> Result<(), Error> {
         match op {
             Operation::Gate { gate, target } => {
                 let (call, phase) = gate_call(gate, angle);
@@ -233,13 +238,26 @@ impl Writer {
                             gate: Gate::Rz(_),
                             target,
                         } => self.line(depth, &format!("rz({}) q[{target}];", angle(*theta))),
-                        part => self.operation(&part, &num, depth),
+                        part => self.operation(&part, &num, depth)?,
                     }
                 }
             }
             Operation::Unitary2 { matrix, qubits } => {
                 for part in decompose_unitary2(matrix, *qubits) {
-                    self.operation(&part, &num, depth);
+                    self.operation(&part, &num, depth)?;
+                }
+            }
+            Operation::Repeat { body, count } => {
+                if *count == 0 {
+                    return Ok(());
+                }
+                if *count == 1 {
+                    self.body(body, depth)?;
+                } else {
+                    let var = format!("r{depth}");
+                    self.line(depth, &format!("for uint {var} in [0:{}] {{", count - 1));
+                    self.body(body, depth + 1)?;
+                    self.line(depth, "}");
                 }
             }
             Operation::QuditUnitary1 { .. }
@@ -249,6 +267,7 @@ impl Writer {
                 unreachable!("rejected by check_qubit_only")
             }
         }
+        Ok(())
     }
 
     fn expr(&self, e: &Expr) -> Result<String, Error> {

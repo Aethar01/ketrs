@@ -1144,30 +1144,8 @@ impl Lowering {
                 }))
             }
             Kind::For { var, values, body } => {
-                let values: Vec<f64> = match values {
-                    Values::Set(set) => set
-                        .iter()
-                        .map(|e| self.int(e, scope, line).map(|v| v as f64))
-                        .collect::<Result<_, _>>()?,
-                    Values::Range(start, step, stop) => {
-                        let (a, b) = (self.int(start, scope, line)?, self.int(stop, scope, line)?);
-                        let step = match step {
-                            Some(s) => self.int(s, scope, line)?,
-                            None => 1,
-                        };
-                        if step == 0 {
-                            return Err(error(line, "a range step can't be zero"));
-                        }
-                        // OpenQASM ranges include their end.
-                        let mut values = Vec::new();
-                        let mut v = a;
-                        while (step > 0 && v <= b) || (step < 0 && v >= b) {
-                            values.push(v as f64);
-                            v += step;
-                        }
-                        values
-                    }
-                };
+                const MAX_UNROLL: u64 = 10_000_000;
+                const REPEAT_THRESHOLD: u64 = 32;
                 let scope_for = |v: f64| {
                     let mut inner = Scope {
                         in_loop: true,
@@ -1175,6 +1153,69 @@ impl Lowering {
                     };
                     inner.values.insert(var.clone(), Angle::Value(v));
                     inner
+                };
+                if let Values::Range(start, step_ex, stop) = values {
+                    let (a, b) = (self.int(start, scope, line)?, self.int(stop, scope, line)?);
+                    let step = match step_ex {
+                        Some(s) => self.int(s, scope, line)?,
+                        None => 1,
+                    };
+                    if step == 0 {
+                        return Err(error(line, "a range step can't be zero"));
+                    }
+                    let count: u64 = if step > 0 && a <= b {
+                        (((b as i128 - a as i128) / (step as i128)) + 1) as u64
+                    } else if step < 0 && a >= b {
+                        (((a as i128 - b as i128) / (-(step as i128))) + 1) as u64
+                    } else {
+                        0
+                    };
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    // Constant-body unitary loops over large ranges stay compressed as
+                    // `Operation::Repeat` (enabling O(1) QASM round-trips at scale).
+                    if count > REPEAT_THRESHOLD && !breaks(body) && !stmts_mention(body, var) {
+                        let mut single = self.empty();
+                        self.statements(&mut single, body, &scope_for(a as f64))?;
+                        if single.is_unitary() {
+                            let rep = single.repeat(count)?;
+                            circ.extend(&rep)?;
+                            return Ok(());
+                        }
+                    }
+                    if count > MAX_UNROLL {
+                        return Err(error(
+                            line,
+                            format!("for loop with {count} iterations exceeds unroll limit"),
+                        ));
+                    }
+                    if !breaks(body) {
+                        let mut v = a as i128;
+                        let step = step as i128;
+                        for _ in 0..count {
+                            self.statements(circ, body, &scope_for(v as f64))?;
+                            v += step;
+                        }
+                        return Ok(());
+                    }
+                    let mut passes = Vec::with_capacity(count as usize);
+                    let mut v = a as i128;
+                    let step = step as i128;
+                    for _ in 0..count {
+                        let mut pass = self.empty();
+                        self.statements(&mut pass, body, &scope_for(v as f64))?;
+                        passes.push(pass);
+                        v += step;
+                    }
+                    return instruction(circ.push_instruction(crate::Instruction::For { passes }));
+                }
+                let values: Vec<f64> = match values {
+                    Values::Set(set) => set
+                        .iter()
+                        .map(|e| self.int(e, scope, line).map(|v| v as f64))
+                        .collect::<Result<_, _>>()?,
+                    Values::Range(..) => unreachable!(),
                 };
                 if !breaks(body) {
                     // Unrolled into the surrounding circuit.
@@ -1825,6 +1866,77 @@ fn breaks(body: &[Stmt]) -> bool {
             then, otherwise, ..
         } => breaks(then) || breaks(otherwise),
         _ => false,
+    })
+}
+
+fn ex_mentions(ex: &Ex, ident: &str) -> bool {
+    match ex {
+        Ex::Num(_) | Ex::Bool(_) => false,
+        Ex::Ident(name) => name == ident,
+        Ex::Index(name, idx) => name == ident || ex_mentions(idx, ident),
+        Ex::Call(name, args) => name == ident || args.iter().any(|a| ex_mentions(a, ident)),
+        Ex::Neg(e) | Ex::Not(e) | Ex::BitNot(e) => ex_mentions(e, ident),
+        Ex::Bin(_, a, b) => ex_mentions(a, ident) || ex_mentions(b, ident),
+    }
+}
+
+fn operand_mentions(op: &Operand, ident: &str) -> bool {
+    op.name == ident || op.index.as_ref().is_some_and(|e| ex_mentions(e, ident))
+}
+
+/// Conservatively check whether `ident` appears anywhere in `body`.
+fn stmts_mention(body: &[Stmt], ident: &str) -> bool {
+    body.iter().any(|stmt| match &stmt.kind {
+        Kind::Nothing | Kind::Break | Kind::Continue => false,
+        Kind::GlobalPhase(e) => ex_mentions(e, ident),
+        Kind::Call {
+            modifiers,
+            args,
+            operands,
+            ..
+        } => {
+            modifiers.iter().any(|m| match m {
+                Modifier::Pow(e) => ex_mentions(e, ident),
+                _ => false,
+            }) || args.iter().any(|a| ex_mentions(a, ident))
+                || operands.iter().any(|o| operand_mentions(o, ident))
+        }
+        Kind::Measure { source, target } => {
+            operand_mentions(source, ident)
+                || target.as_ref().is_some_and(|t| operand_mentions(t, ident))
+        }
+        Kind::Assign { target, value } => {
+            operand_mentions(target, ident) || ex_mentions(value, ident)
+        }
+        Kind::Reset(ops) => ops.iter().any(|o| operand_mentions(o, ident)),
+        Kind::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            ex_mentions(condition, ident)
+                || stmts_mention(then, ident)
+                || stmts_mention(otherwise, ident)
+        }
+        Kind::While { condition, body } => {
+            ex_mentions(condition, ident) || stmts_mention(body, ident)
+        }
+        Kind::For { var, values, body } => {
+            let val_hit = match values {
+                Values::Range(a, step, b) => {
+                    ex_mentions(a, ident)
+                        || step.as_ref().is_some_and(|s| ex_mentions(s, ident))
+                        || ex_mentions(b, ident)
+                }
+                Values::Set(set) => set.iter().any(|e| ex_mentions(e, ident)),
+            };
+            val_hit || (var != ident && stmts_mention(body, ident))
+        }
+        Kind::Qubits { .. }
+        | Kind::Bits { .. }
+        | Kind::Input { .. }
+        | Kind::GateDef(_)
+        | Kind::Def(_) => true,
     })
 }
 
