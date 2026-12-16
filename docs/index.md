@@ -1,6 +1,6 @@
 # ketrs
 
-**A fast quantum computer simulator in Rust, with Python bindings, Vulkan GPU acceleration, and Qiskit / PennyLane / JAX / PyTorch / OpenQASM 3 support.**
+**A fast quantum computer simulator in Rust, with Python bindings and Vulkan GPU acceleration.**
 
 `ketrs` gives you one clean API across qubit, mixed-dimension qudit, continuous-variable (qumode), and qubit–qumode hybrid simulation engines — write your circuit once, then choose an engine with zero-config defaults.
 

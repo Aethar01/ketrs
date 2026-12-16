@@ -2,7 +2,7 @@
 
 # ketrs
 
-**A fast quantum computer simulator in Rust, with Python bindings, Vulkan GPU acceleration, and Qiskit / PennyLane / JAX / PyTorch / OpenQASM 3 support.**
+**A fast quantum computer simulator in Rust, with Python bindings and Vulkan GPU acceleration.**
 
 [![CI](https://github.com/Aethar01/ketrs/actions/workflows/ci.yml/badge.svg)](https://github.com/Aethar01/ketrs/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-github%20pages-blue.svg)](https://aethar01.github.io/ketrs/)
@@ -18,12 +18,10 @@
 
 ---
 
-`ketrs` is a high-speed quantum circuit and many-body simulator with zero heavy runtime toolchains:
-
 - **Fast out of the box:** 3–9× faster than Qiskit Aer on CPU statevectors, 8–75× faster than PennyLane 2.0 on statevectors & adjoint gradients, 18–460× faster on dynamic circuits, up to 2× faster than raw C++ Stim on noisy Clifford sampling, and 211–269× faster on Ross–Selinger `gridsynth`.
-- **Vendor-neutral GPU:** Vulkan 1.2 compute shaders across NVIDIA, AMD, Intel, and Apple Silicon (MoltenVK) with full 4-dtype CPU parity (`complex128`, `complex64`, `float64`/`real`, `float32`). No CUDA or ROCm install needed.
-- **Write once, pick an engine:** one `Circuit`, `Operator` / `PauliSum`, and `NoiseModel` across statevectors, GPU, density matrices, MPS/DMRG/TDVP, and stabilizers — plus a full continuous-variable (qumode) & qubit–qumode hybrid suite.
-- **Drop-in interop & autodiff:** Qiskit, PennyLane (preserving symbolic parameters), OpenQASM 3, JAX (`jit`/`grad`/`jacrev`/`vmap`), and PyTorch (`autograd`).
+- **Vendor-neutral GPU:** Vulkan 1.2 compute shaders across NVIDIA, AMD, Intel, and Apple Silicon (MoltenVK) with all 4 CPU dtypes (`complex128`, `complex64`, `float64`/`real`, `float32`) — no CUDA or ROCm needed.
+- **Write once, pick an engine:** one `Circuit`, `Operator` / `PauliSum`, and `NoiseModel` across statevectors, GPU, density matrices, MPS/DMRG/TDVP, and stabilizers, plus a continuous-variable (`ketrs.cv`) & hybrid suite.
+- **Interop & autodiff:** Qiskit, PennyLane (preserving symbolic parameters), OpenQASM 3, JAX (`jit`/`grad`/`jacrev`/`vmap`), and PyTorch (`autograd`).
 
 ---
 
@@ -32,22 +30,20 @@
 ### Python
 
 ```sh
-pip install ketrs               # Python 3.10+ (including free-threaded 3.14t)
-pip install "ketrs[qiskit]"     # Qiskit converter support
-pip install "ketrs[pennylane]"  # PennyLane converter support (0.38+ and 2.0)
-pip install "ketrs[jax]"        # JAX custom_vjp / jit / vmap bridge
-pip install "ketrs[torch]"      # PyTorch autograd bridge
+pip install ketrs               # Python 3.10+ (including 3.14t); includes Vulkan GPU support
+pip install "ketrs[qiskit]"     # Qiskit converter
+pip install "ketrs[pennylane]"  # PennyLane converter (0.38+ and 2.0)
+pip install "ketrs[jax]"        # JAX bridge
+pip install "ketrs[torch]"      # PyTorch bridge
 ```
 
-Prebuilt wheels are published for **Linux** (x86-64, arm64, glibc 2.28+), **Windows** (x86-64), and **macOS** (Apple Silicon).
-- All prebuilt wheels ship with `GpuStatevector` enabled: Linux and Windows use the system Vulkan driver, and macOS wheels bundle MoltenVK (single precision, `complex64`, as Apple GPUs lack native 64-bit floats).
-- On other platforms, `pip` builds from source (requires Rust 1.88+).
+Prebuilt wheels ship for Linux (x86-64, arm64), Windows (x86-64), and macOS (Apple Silicon, bundling MoltenVK in single precision). Source builds require Rust 1.88+.
 
 ### Rust
 
 ```sh
 cargo add ketrs                 # CPU engines
-cargo add ketrs --features gpu  # adds GpuStatevector and GPU-accelerated MPS sweeps
+cargo add ketrs --features gpu  # adds GpuStatevector and GPU MPS sweeps
 ```
 
 ---
@@ -56,20 +52,15 @@ cargo add ketrs --features gpu  # adds GpuStatevector and GPU-accelerated MPS sw
 
 ### Python
 
-Build a 2-qubit Bell state, inspect probabilities, sample shots, and measure an expectation value:
-
 ```python
 import ketrs
 
-# Build a circuit (methods return the circuit so calls chain)
 bell = ketrs.Circuit(2).h(0).cx(0, 1)
-
-# Simulate from |00⟩
 state = ketrs.Statevector.from_circuit(bell, seed=42)
 
-print(state.probabilities())       # [0.5 0.  0.  0.5]
-print(state.sample_counts(1000))   # {'00': ~500, '11': ~500}
-print(state.expectation("ZZ"))     # 1.0
+print(state.probabilities())     # [0.5 0.  0.  0.5]
+print(state.sample_counts(1000)) # {'00': ~500, '11': ~500}
+print(state.expectation("ZZ"))   # 1.0
 ```
 
 ### Rust
@@ -82,110 +73,75 @@ fn main() {
     bell.h(0).cx(0, 1);
 
     let state = Statevector::from_circuit(&bell);
-    let probs = state.probabilities(); // [0.5, 0.0, 0.0, 0.5]
-
     let zz = PauliSum::from_list([("ZZ", 1.0)]).unwrap();
-    let exp = state.expectation(&zz).unwrap(); // 1.0
-    println!("probs={probs:?}, <ZZ>={exp}");
+    println!("probs={:?}, <ZZ>={}", state.probabilities(), state.expectation(&zz).unwrap());
 }
 ```
 
-> **Qubit ordering convention (matches Qiskit):** Qubit `0` is the **least significant bit** of basis-state indices and the **rightmost** character in bitstrings and Pauli labels.
-> - Bitstring `"10"` means `q1 = 1, q0 = 0` (basis index `2`).
-> - Pauli label `"XZ"` means `X` on `q1` and `Z` on `q0`.
+> **Qubit ordering (matches Qiskit):** Qubit `0` is the **least significant bit** and the **rightmost** character (`"10"` → `q1=1, q0=0`; `"XZ"` → `X` on `q1`, `Z` on `q0`).
 
 ---
 
 ## Choosing an Engine
 
-All discrete engines share the same `Circuit` (qubits or mixed `dims`), `Operator` / `PauliSum`, and `NoiseModel` (little-endian ordering, matching Qiskit). Write one circuit, run it noiseless or noisy (`run(..., noise=)` / `sample_circuit(..., noise=)`) on any engine, estimate FTQC resources (`estimate_resources()`), or compile to OpenQASM 3 / Clifford+T (`optimize(basis="cx" | "clifford+t")`).
+All discrete engines share `Circuit` (qubits or mixed `dims`), `Operator` / `PauliSum`, and `NoiseModel`. Write one circuit, run it noiseless or noisy (`from_circuit`/`run`/`sample_circuit` with `noise=`) on any engine, estimate FTQC resources (`estimate_resources()`), or compile to OpenQASM 3 / Clifford+T (`optimize(basis="cx" | "clifford+t")`).
 
 | What you need | Engine | Highlights |
 |---|---|---|
-| **Exact circuits (CPU)** | `Statevector` | Qubits (`complex128`/`complex64`/`float64`/`float32`, SIMD & gate-fused) and mixed-dimension qudits (`Statevector([2, 3, 4])`). Adjoint gradients, Krylov `evolve`, Lanczos `ground_state`, dynamic circuits, and noisy trajectories. |
-| **Large exact circuits (GPU)** | `GpuStatevector` | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon), bounded only by VRAM (64-bit chunking) across all 4 CPU dtypes. Gates, expectations, sampling, gradients, `evolve`, and noisy trajectories on GPU. |
-| **Fixed particle / spin / charge** | `SectorStatevector` | Stores only basis states matching fixed Hamming-weight constraints (`SectorBasis`), rejecting sector-leaving ops. |
-| **Exact mixed states** | `DensityMatrix` | Exact Kraus channels and `NoiseModel`s (1.3–4.2× faster than Aer). Above ~14 qubits, pass the same `NoiseModel` to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState`. |
-| **Many-body open chains** | `MPS` | Qubits or mixed `dims` (`MPS([2, 3, 4])`): DMRG, TDVP, TEBD, conserved `U(1)`/`Zₙ` charges, gradients, noisy trajectories, and Vulkan FP64 GPU sweeps. |
-| **Many-qubit closed rings** | `PeriodicMPS` | Closed-ring MPS with `(n-1, 0)` seam gates, compressed periodic DMRG, TDVP, TEBD, conserved charges, and Vulkan FP64 GPU sweeps. |
-| **Clifford circuits** | `StabilizerState` | Thousands of qubits via bit-sliced CHP tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout). Matches or beats raw C++ Stim at 500–1,000q and runs 2× faster on noisy circuits. |
+| **Exact circuits (CPU)** | `Statevector` | Qubits (`complex128`/`complex64`/`float64`/`float32`) & mixed `dims`. Adjoint gradients, Krylov `evolve`, Lanczos `ground_state`, dynamic circuits, noisy trajectories. |
+| **Large exact circuits (GPU)** | `GpuStatevector` | Any Vulkan 1.2 GPU, VRAM-bounded (64-bit chunking) across all 4 CPU dtypes. Gates, expectations, sampling, gradients, `evolve`, noisy trajectories. |
+| **Fixed particle / spin / charge** | `SectorStatevector` | Stores only basis states matching `SectorBasis` Hamming-weight constraints. |
+| **Exact mixed states** | `DensityMatrix` | Exact Kraus channels & `NoiseModel`s (1.3–4.2× faster than Aer), including dynamic circuits. Above ~14q, pass the same `NoiseModel` to any trajectory engine. |
+| **Many-body open chains** | `MPS` | Qubits or mixed `dims`: DMRG, TDVP, TEBD, conserved `U(1)`/`Zₙ` charges, gradients, noisy trajectories, Vulkan FP64 GPU sweeps. |
+| **Many-qubit closed rings** | `PeriodicMPS` | Closed-ring MPS with `(n-1, 0)` seam gates, compressed periodic DMRG, TDVP, TEBD, conserved charges, GPU sweeps. |
+| **Clifford circuits** | `StabilizerState` | Thousands of qubits via bit-sliced CHP tableau + 256-shot SIMD noisy Pauli-frame sampler (matches/beats raw Stim; 2× faster on noisy circuits). |
 
-Continuous-variable (qumode) engines (`GaussianState`, `GaussianMixture`, `FixedNFockState`, `FockState`, `BosonicMps`, `WindowSampler`, GBS & boson samplers) and qubit–qumode `HybridState` are documented in the [Qumodes & Hybrids guide](https://aethar01.github.io/ketrs/guides/qumodes/).
+Continuous-variable (qumode) engines and qubit–qumode `HybridState` live in `ketrs.cv` — see the [Qumodes & Hybrids guide](https://aethar01.github.io/ketrs/guides/qumodes/).
 
 ---
 
 ## Recipes
 
-Copy-pasteable snippets for the most common workflows.
+Short snippets showing the core API; see the [full guides](https://aethar01.github.io/ketrs/guides/circuits/) for details.
 
-### 1. Run a Qiskit, PennyLane, or OpenQASM 3 circuit
+### 1. Qiskit, PennyLane, & OpenQASM 3
+
+Convert Qiskit circuits (including parameters, `PauliEvolutionGate`, and control flow), PennyLane QNodes/templates (preserving symbolic parameters), or OpenQASM 3 ([guide](https://aethar01.github.io/ketrs/guides/qiskit-and-qasm/)):
 
 ```python
 import ketrs
-from ketrs.qiskit import from_qiskit, pauli_sum_from_qiskit
-from qiskit import QuantumCircuit
-
-qc = QuantumCircuit(3)
-qc.h(0)
-qc.cx(0, 1)
-qc.cx(1, 2)
-
-circ = from_qiskit(qc)
-state = ketrs.Statevector.from_circuit(circ)
-print(state.expectation(["ZZZ", "XXX"]))  # [0. 1.]
-```
-
-`from_qiskit` preserves parameters, `PauliEvolutionGate`, multi-controlled gates, measurements, resets, and dynamic control flow (`if_test`, `while_loop`, `for_loop`, `store`).
-
-PennyLane QNodes, tapes, templates, and observables convert with `ketrs.pennylane.from_pennylane`, preserving symbolic parameters and affine expressions:
-
-```python
-import pennylane as qml
-import ketrs
+from ketrs.qiskit import from_qiskit
 from ketrs.pennylane import from_pennylane, pauli_sum_from_pennylane
 
-@qml.qnode(qml.device("default.qubit", wires=2))
-def circuit(w):
-    qml.RY(w[0], wires=0)
-    qml.CNOT(wires=[0, 1])
-    qml.RZ(2.0 * w[0] - w[1], wires=1)
-    return qml.expval(qml.PauliZ(0) @ qml.PauliZ(1))
+# Qiskit -> ketrs
+circ = from_qiskit(qiskit_qc)
+vals = ketrs.Statevector.from_circuit(circ).expectation(["ZZZ", "XXX"])
 
-kc = from_pennylane(circuit, args=([0.1, 0.2],), parametric=True)
-H = pauli_sum_from_pennylane(qml.PauliZ(0) @ qml.PauliZ(1), wires=[0, 1])
+# PennyLane QNode -> parametric ketrs circuit + adjoint gradient
+kc = from_pennylane(qnode, args=([0.1, 0.2],), parametric=True)
+H = pauli_sum_from_pennylane(qml_obs, wires=[0, 1])
 val, grad = ketrs.Statevector(2).expectation_gradient(kc, [0.3, 0.7], H)
+
+# OpenQASM 3 round-trip
+bell = ketrs.from_qasm('OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; h q[0]; cx q[0], q[1];')
+qasm3_str = bell.to_qasm()
 ```
 
-OpenQASM 3 and 2 work out of the box too:
+### 2. Vulkan GPU
 
-```python
-circ = ketrs.from_qasm("""
-OPENQASM 3.0;
-include "stdgates.inc";
-qubit[2] q;
-h q[0];
-cx q[0], q[1];
-""")
-print(circ.to_qasm())  # exports standard OpenQASM 3 readable by Qiskit's qasm3.loads
-```
-
-### 2. Run on a GPU (Vulkan, no CUDA or ROCm needed)
+Runs on NVIDIA, AMD, Intel, and Apple Silicon with zero CUDA/ROCm setup ([guide](https://aethar01.github.io/ketrs/guides/gpu/)):
 
 ```python
 import ketrs
 
-print("Detected GPU:", ketrs.gpu_device())
-
 circ = ketrs.library.qft(22)
-# Use dtype="complex64" for maximum throughput on consumer GPUs,
-# or omit dtype to automatically pick the GPU's highest precision.
-gpu_state = ketrs.GpuStatevector.from_circuit(circ, dtype="complex64")
-print(gpu_state.expectation("I" * 21 + "Z"))
+gpu_state = ketrs.GpuStatevector.from_circuit(circ, dtype="complex64")  # or omit dtype for auto
+print(ketrs.gpu_device(), gpu_state.expectation("I" * 21 + "Z"))
 ```
 
-### 3. Optimize a circuit, synthesize Clifford+T (`gridsynth`), & estimate FTQC resources
+### 3. Optimization, Clifford+T (`gridsynth`), & FTQC resources
 
-Lossless circuit optimization at levels `0`–`3`, targeting ketrs's native gate set (`basis="native"`), `{CX, 1q}` (`basis="cx"`), or fault-tolerant `{H, S, T, CX}` (`basis="clifford+t"`, using pure-Rust Ross–Selinger `gridsynth` at ~`3.02 log₂(1/eps)` T gates):
+Lossless optimization (`level=0..3`) targeting `"native"`, `"cx"`, or fault-tolerant `"clifford+t"` (pure-Rust Ross–Selinger `gridsynth`), plus microsecond memoized resource estimation ([guide](https://aethar01.github.io/ketrs/guides/circuits/)):
 
 ```python
 import ketrs
@@ -194,211 +150,112 @@ H = ketrs.PauliSum([("XXII", 0.5), ("YYII", 0.5), ("IIXX", 0.5), ("IIYY", 0.5), 
 circ = ketrs.Circuit(4).pauli_evolution(H, time=0.5, steps=2, order=2)
 
 opt = circ.optimize(level=3, basis="cx")
-print("2Q depth:", circ.two_qubit_depth(), "->", opt.two_qubit_depth())
+ft = circ.optimize(level=2, basis="clifford+t", eps=1e-6)  # ~3.02 log2(1/eps) T gates per Rz
 
-# Synthesize arbitrary rotations into Clifford+T with operator-norm error <= eps
-ft = circ.optimize(level=2, basis="clifford+t", eps=1e-6)
-print("Clifford+T counts:", ft.gate_counts())
-
-# Memoized FTQC resource estimation scales to 100k+ compressed Trotter repeats in microseconds
-big_trotter = ketrs.Circuit(4).pauli_evolution(H, time=50.0, steps=100_000, order=2)
-res = big_trotter.estimate_resources(eps=1e-10)
-print(f"Estimated T-count: {res.t_count:,} across {res.total_gates:,} gates")
+res = ketrs.Circuit(4).pauli_evolution(H, time=50.0, steps=100_000, order=2).estimate_resources(eps=1e-10)
+print(f"T-count: {res.t_count:,} across {res.total_gates:,} gates")
 ```
 
-### 4. Parametric circuits, unified gradients, & JAX / PyTorch autodiff
+### 4. Gradients & JAX / PyTorch autodiff
 
-`expectation_gradient` computes exact values and gradients in one unified call across single or batched parameter sets (`(p,)` or `(b, p)`) and single or multiple observables (on `Statevector`, `GpuStatevector`, and `MPS`):
-
-```python
-import numpy as np
-import ketrs
-
-n = 4
-ansatz = ketrs.Circuit(n)
-theta = ansatz.parameters(n)
-for q in range(n):
-    ansatz.ry(theta[q], q)
-for q in range(n - 1):
-    ansatz.cx(q, q + 1)
-ansatz.rz(2.0 * theta[0] - 0.5 * theta[1] + 0.1, 0)  # multi-parameter affine angles
-
-H = ketrs.PauliSum([("IIZZ", -1.0), ("IZZI", -1.0), ("ZZII", -1.0), ("IIIX", -0.5)])
-zero = ketrs.Statevector(n)
-
-# Single parameter vector & single observable -> (float, (p,))
-energy, grad = zero.expectation_gradient(ansatz, [0.2, 0.4, 0.6, 0.8], H)
-
-# Batched parameters & multiple observables -> ((b, m), (b, m, p))
-batch = np.random.default_rng(0).uniform(size=(16, n))
-vals, jac = zero.expectation_gradient(ansatz, batch, [H, "ZZZZ", "XXXX"])
-```
-
-Plug the same circuit straight into JAX (`jit`, `grad`, `jacrev`, `vmap`) or PyTorch (`autograd`):
+`expectation_gradient` unifies single/batched parameters (`(p,)` or `(b, p)`) and single/multiple observables across `Statevector`, `GpuStatevector`, and `MPS`, and plugs directly into JAX and PyTorch ([guide](https://aethar01.github.io/ketrs/guides/hamiltonians-and-vqe/)):
 
 ```python
 import jax, jax.numpy as jnp
-import ketrs.jax as kjax
+import ketrs, ketrs.jax as kjax
+
+ansatz = ketrs.Circuit(4)
+theta = ansatz.parameters(4)
+for q in range(4): ansatz.ry(theta[q], q)
+for q in range(3): ansatz.cx(q, q + 1)
+ansatz.rz(2.0 * theta[0] - 0.5 * theta[1] + 0.1, 0)  # affine parameter expression
+
+H = ketrs.PauliSum([("IIZZ", -1.0), ("IZZI", -1.0), ("ZZII", -1.0), ("IIIX", -0.5)])
+vals, jac = ketrs.Statevector(4).expectation_gradient(ansatz, jnp.ones((16, 4)), [H, "ZZZZ"])
 
 f = jax.jit(kjax.expectation(ansatz, H))
-val, g = jax.value_and_grad(f)(jnp.array([0.2, 0.4, 0.6, 0.8]))
-batch_vals = jax.vmap(f)(jnp.ones((16, n)))
+val, grad = jax.value_and_grad(f)(jnp.array([0.2, 0.4, 0.6, 0.8]))
 ```
 
-`Statevector.adjoint_gradient` also supports gradients of arbitrary custom statevector losses.
+### 5. Hamiltonians, exact `exp(-iHt)`, & ground states
 
-### 5. Hamiltonians, exact time evolution & ground states
-
-Hamiltonians (`PauliSum`) are applied matrix-free, so no sparse matrix needs to be formed:
+Matrix-free Krylov evolution and Lanczos eigenstates — also supports `SectorBasis` symmetry sectors and `SparseOperator.from_scipy(csr)` ([guide](https://aethar01.github.io/ketrs/guides/hamiltonians-and-vqe/)):
 
 ```python
 import ketrs
 
-# 4-qubit transverse-field Ising Hamiltonian
-H = ketrs.PauliSum([
-    ("IIZZ", -1.0), ("IZZI", -1.0), ("ZZII", -1.0),
-    ("IIIX", -0.5), ("IIXI", -0.5), ("IXII", -0.5), ("XIII", -0.5),
-])
-
-# Exact matrix-free time evolution exp(-iHt)|ψ⟩ via Krylov
+H = ketrs.PauliSum([("IIZZ", -1.0), ("IZZI", -1.0), ("ZZII", -1.0), ("IIIX", -0.5), ("IIXI", -0.5)])
 psi = ketrs.Statevector(4)
 psi.evolve(H, time=1.5)
-print("⟨H⟩ after evolution:", psi.expectation(H))
 
-# Exact lowest eigenstates via matrix-free Lanczos
 ground = ketrs.lowest_eigenstates(H, n_qubits=4, k=1)[0]
-print(f"Ground energy: {ground.energy:.10f} (residual {ground.residual:.1e})")
+print(f"E0 = {ground.energy:.10f}, <H(t)> = {psi.expectation(H):.6f}")
 ```
-
-For systems with conserved particle number or spin, restrict to a `SectorBasis` to slash memory and runtime:
-
-```python
-sector = ketrs.SectorBasis(n_qubits=12, constraints=[(range(12), 6)])  # half filling: 924 vs 4096 states
-# Solve inside the sector:
-# ground = ketrs.lowest_eigenstates(H_conserving, n_qubits=12, k=1, sector=sector)[0]
-```
-
-Need a general sparse Hermitian operator that isn't compact as a Pauli sum? Pass a `ketrs.SparseOperator.from_scipy(csr_matrix)` anywhere `Statevector.expectation`, `apply_operator`, or `evolve` expects a Hamiltonian.
 
 ### 6. Noise models & dynamic circuits
 
-Pass the same `NoiseModel` to `DensityMatrix` (exact mixed state) or as quantum trajectories to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` (`ketrs.qiskit.noise_model_from_aer` also converts Aer models):
+Pass the same `NoiseModel` to `DensityMatrix`, `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` — including mid-circuit measurements, `reset`, `if_test`/`if_expr`, and `while_loop`/`for_loop` ([guide](https://aethar01.github.io/ketrs/guides/noise-and-control-flow/)):
 
 ```python
 import ketrs
 
 noise = ketrs.NoiseModel(
-    one_qubit=ketrs.Channel.depolarizing(0.005, n_qubits=1),
+    one_qubit=ketrs.Channel.depolarizing(0.005),
     two_qubit=ketrs.Channel.depolarizing(0.02, n_qubits=2),
-    readout=(0.01, 0.02),  # P(read 1 | 0), P(read 0 | 1)
+    readout=(0.01, 0.02),
 )
-
 bell = ketrs.Circuit(2).h(0).cx(0, 1)
+rho = ketrs.DensityMatrix.from_circuit(bell, noise=noise)
 
-# Exact density matrix
-rho = ketrs.DensityMatrix(2)
-rho.run(bell, noise=noise)
-ideal = ketrs.Statevector.from_circuit(bell)
-print(f"Fidelity: {rho.fidelity(ideal):.4f}, Purity: {rho.purity():.4f}")
-
-# Dynamic circuit with mid-circuit measurement & classical feedback
-dyn = ketrs.Circuit(2, 2).h(0).measure(0, 0)
-dyn.if_test(0, 1, ketrs.Circuit(2, 2).x(1))
-dyn.measure(1, 1)
-
+dyn = ketrs.Circuit(2, 2).h(0).measure(0, 0).if_test(0, 1, ketrs.Circuit(2, 2).x(1)).measure(1, 1)
 counts = ketrs.Statevector(2, seed=0).sample_circuit(dyn, shots=1000, noise=noise)
-print("Noisy trajectory counts:", counts)
 ```
 
-Circuits support `reset`, `while_loop`, `for_loop`, `break_loop`/`continue_loop`, `assign`, and arbitrary classical expressions (`if_expr`) across every engine.
+### 7. MPS, DMRG, TDVP, & conserved symmetries
 
-### 7. Many-qubit chains & rings with MPS, DMRG, TDVP & symmetries
-
-Simulate hundreds of weakly entangled qubits with open (`MPS`) or periodic (`PeriodicMPS`) boundary conditions:
+Open chains (`MPS`) and closed rings (`PeriodicMPS`) with DMRG, TDVP, TEBD, block-sparse `U(1)`/`Zₙ` charges (`with_charges`), and optional Vulkan FP64 GPU sweeps (`mps.gpu = True`) ([guide](https://aethar01.github.io/ketrs/guides/mps/)):
 
 ```python
 import ketrs
 
 n = 40
-# Transverse-field Ising chain
-terms = []
-for i in range(n - 1):
-    label = ["I"] * n
-    label[n - 1 - i] = label[n - 2 - i] = "Z"
-    terms.append(("".join(label), -1.0))
-for i in range(n):
-    label = ["I"] * n
-    label[n - 1 - i] = "X"
-    terms.append(("".join(label), -0.5))
-H = ketrs.PauliSum(terms)
-
-# Ground state via two-site DMRG
+H = ketrs.PauliSum(
+    [("I" * (n - 2 - i) + "ZZ" + "I" * i, -1.0) for i in range(n - 1)]
+    + [("I" * (n - 1 - i) + "X" + "I" * i, -0.5) for i in range(n)]
+)
 mps = ketrs.MPS.random(n, bond=8, seed=0, max_bond=32)
-energy, sweeps, converged = mps.dmrg(H, max_bond=32)
-print(f"DMRG energy ({n} qubits): {energy:.8f}, converged={converged}")
-
-# Time evolution via TDVP (works for long-range Hamiltonians too) or TEBD
+energy, _, converged = mps.dmrg(H, max_bond=32)
 mps.tdvp(H, time=0.2, steps=2)
-
-# Fast batched local expectations (contracts each string only over its own span)
-z_ops = ["I" * (n - 1 - i) + "Z" + "I" * i for i in range(n)]
-magnetization = mps.expectation(z_ops)
+z_profile = mps.expectation(["I" * (n - 1 - i) + "Z" + "I" * i for i in range(n)])
 ```
-
-For Hamiltonians with conserved `U(1)` or `Zₙ` charges, turn on block-sparse symmetry sectors (28–137× faster and ~30× less memory in gauge-theory benchmarks), or enable Vulkan FP64 GPU sweeps with `mps.gpu = True`:
-
-```python
-# Example: start from a Néel state in the half-filling sector and conserve total particle number
-neel = ketrs.Circuit(n)
-for q in range(0, n, 2):
-    neel.x(q)
-
-charge = ketrs.Charge.weights([1] * n)
-sym_mps = ketrs.MPS.from_circuit(neel, max_bond=64).with_charges([charge])
-# sym_mps.dmrg(H_conserving, max_bond=64)
-# sym_mps.tdvp(H_conserving, time=0.5, steps=5)
-```
-
-For periodic rings, swap `ketrs.MPS` for `ketrs.PeriodicMPS`. It supports the same `dmrg`, `tdvp`, `tebd`, `with_charges`, `expectation`, `project`, `sample_counts`, and `gpu = True` workflow.
 
 ### 8. Thousands of Clifford qubits (`StabilizerState`)
 
-Run large Clifford circuits and noisy 256-shot SIMD Pauli-frame sampling (for any number of classical bits):
+Exact CHP tableau and 256-shot SIMD noisy Pauli-frame sampling for arbitrary qubit and classical-bit counts ([guide](https://aethar01.github.io/ketrs/guides/noise-and-control-flow/)):
 
 ```python
 import ketrs
 
-n = 1000
-ghz = ketrs.Circuit(n, n).h(0)
-for q in range(n - 1):
-    ghz.cx(q, q + 1)
+stab = ketrs.StabilizerState.from_circuit(ketrs.library.ghz(1000))
+print("⟨Z_0 Z_999⟩ =", stab.expectation("Z" + "I" * 998 + "Z"))  # 1.0
 
-# Exact tableau state & Pauli expectation
-stab = ketrs.StabilizerState.from_circuit(ghz)
-print("⟨Z_0 Z_999⟩ =", stab.expectation("Z" + "I" * (n - 2) + "Z"))  # 1.0
-
-# Noisy 256-shot SIMD Pauli-frame sampling (arbitrary classical bit count)
 noise = ketrs.NoiseModel(
-    one_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=1),
+    one_qubit=ketrs.Channel.depolarizing(0.001),
     two_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=2),
     readout=(0.005, 0.005),
 )
-ghz_meas = ketrs.Circuit(100, 100).h(0)
-for q in range(99):
-    ghz_meas.cx(q, q + 1)
-ghz_meas.measure_all()
-
-counts = ketrs.StabilizerState(100, seed=0).sample_circuit(ghz_meas, shots=10_000, noise=noise)
+ghz100 = ketrs.library.ghz(100).measure_all()
+counts = ketrs.StabilizerState(100, seed=0).sample_circuit(ghz100, shots=10_000, noise=noise)
 ```
 
 ---
 
 ## Example: Lattice Schwinger Model
 
-[`examples/schwinger`](https://github.com/Aethar01/ketrs/tree/main/examples/schwinger) simulates 1+1D quantum electrodynamics (the lattice Schwinger model with all-to-all electric-field interactions) using three of ketrs's engines and cross-checks every result against an independent method:
+[`examples/schwinger`](https://github.com/Aethar01/ketrs/tree/main/examples/schwinger) simulates 1+1D lattice QED with all-to-all electric-field couplings across three engines:
 
-1. **Quench particle production:** exact Krylov evolution in the charge-neutral `SectorStatevector` (at 20 sites: 184,756 amplitudes instead of 1,048,576), validated against a second-order Trotter circuit on `Statevector`.
-2. **Interacting vacuum up to 100 sites:** `MPS.dmrg` (automatic `O(N)` MPO compression of all-to-all `ZZ` couplings), validated to ~10⁻¹¹ against exact sector Lanczos (`lowest_eigenstates`).
+1. **Quench particle production:** exact Krylov evolution in charge-neutral `SectorStatevector` (20 sites: 184,756 vs 1,048,576 amplitudes), cross-checked against Trotter `Statevector`.
+2. **Interacting vacuum up to 100 sites:** `MPS.dmrg` with automatic `O(N)` MPO compression, validated to ~10⁻¹¹ against exact sector Lanczos.
 
 ![Particle production and vacuum density in the lattice Schwinger model](https://raw.githubusercontent.com/Aethar01/ketrs/main/examples/schwinger/schwinger.png)
 
@@ -410,7 +267,7 @@ python examples/schwinger/schwinger.py
 
 ## Benchmarks
 
-Headline speedups against Qiskit Aer 0.18 (in its fastest configuration at each size), PennyLane 2.0 (`lightning.qubit` / `default.clifford` / `gridsynth`), raw C++ Stim 1.17, and SciPy. Reproduce with the scripts in [`bench/`](https://github.com/Aethar01/ketrs/tree/main/bench).
+Headline speedups against Qiskit Aer 0.18 (fastest configuration at each size), PennyLane 2.0 (`lightning.qubit` / `default.clifford` / `gridsynth`), raw C++ Stim 1.17, and SciPy. Scripts in [`bench/`](https://github.com/Aethar01/ketrs/tree/main/bench).
 
 | Benchmark | Hardware | Baseline | ketrs speedup |
 |---|---|---|---:|
@@ -565,14 +422,14 @@ Measured on Apple M5 (Python 3.13) with `python bench/vs_pennylane.py` against `
 
 ```sh
 uv venv && uv pip install maturin pytest qiskit qiskit-aer qiskit-qasm3-import numpy scipy
-maturin develop --release     # build the Python module (add --features gpu)
+maturin develop --release     # Python module (add --features gpu)
 cargo test --workspace        # Rust tests (add --all-features for GPU)
 pytest                        # Python tests
 ```
 
-Building with GPU support (`--features gpu`) compiles GLSL compute shaders using `glslc` at build time: install `glslc` / `shaderc` from your package manager (`brew install shaderc molten-vk` on macOS) or the Vulkan SDK, or set `GLSLC=/path/to/glslc`. Running needs only a Vulkan driver (or MoltenVK on macOS, bundled in the macOS Python wheels).
+Building with `--features gpu` compiles GLSL shaders with `glslc` (`brew install shaderc molten-vk` on macOS, or the Vulkan SDK / `GLSLC=/path/to/glslc`).
 
-**Status:** Early releases (`0.x`); APIs may still evolve. See [CHANGELOG.md](https://github.com/Aethar01/ketrs/blob/main/CHANGELOG.md) for release notes and [docs.rs/ketrs](https://docs.rs/ketrs) for the Rust API reference.
+**Status:** Early releases (`0.x`); APIs may still evolve. See [CHANGELOG.md](https://github.com/Aethar01/ketrs/blob/main/CHANGELOG.md) and [docs.rs/ketrs](https://docs.rs/ketrs).
 
 ## License
 
