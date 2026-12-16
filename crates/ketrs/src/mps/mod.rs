@@ -927,6 +927,192 @@ impl Mps {
         trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
+    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_circuit_counts(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+    }
+
+    /// Run `circuit` (which may measure, reset, and branch) following one
+    /// noisy trajectory on this MPS with `noise` after every gate and on every
+    /// measurement's readout. Returns the classical bits.
+    pub fn run_noisy_trajectory(
+        &mut self,
+        circuit: &Circuit,
+        noise: &crate::density::NoiseModel,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<bool>, Error> {
+        self.require_dense("noisy trajectories")?;
+        circuit.check_qubit_only("Mps")?;
+        noise.check()?;
+        let mut noisy = NoisyMps {
+            state: self.clone(),
+            noise: crate::statevector::noise::PreparedNoise::new(noise),
+        };
+        let res = trajectory::run_trajectory(&mut noisy, circuit, rng)?;
+        *self = noisy.state;
+        Ok(res)
+    }
+
+    /// Run `circuit` from this MPS `shots` times with `noise`, counting final
+    /// classical bit outcomes (`n_clbits <= 64`).
+    pub fn sample_noisy(
+        &self,
+        circuit: &Circuit,
+        noise: &crate::density::NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<u64, usize>, Error> {
+        self.require_dense("noisy trajectories")?;
+        circuit.check_qubit_only("Mps")?;
+        noise.check()?;
+        let noisy = NoisyMps {
+            state: self.clone(),
+            noise: crate::statevector::noise::PreparedNoise::new(noise),
+        };
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
+    }
+
+    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_noisy_counts(
+        &self,
+        circuit: &Circuit,
+        noise: &crate::density::NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        self.require_dense("noisy trajectories")?;
+        circuit.check_qubit_only("Mps")?;
+        noise.check()?;
+        let noisy = NoisyMps {
+            state: self.clone(),
+            noise: crate::statevector::noise::PreparedNoise::new(noise),
+        };
+        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+    }
+
+    /// Apply a general (possibly non-unitary) 2-qubit matrix `m` (bit 0 = `q0`,
+    /// bit 1 = `q1`) to this dense MPS, routing non-adjacent sites with swaps.
+    fn apply_2q_matrix(&mut self, q0: usize, q1: usize, m: &[[C64; 4]; 4]) {
+        const SWAP: [[C64; 4]; 4] = [
+            [ONE, ZERO, ZERO, ZERO],
+            [ZERO, ZERO, ONE, ZERO],
+            [ZERO, ONE, ZERO, ZERO],
+            [ZERO, ZERO, ZERO, ONE],
+        ];
+        let (lo, hi, mat) = if q0 < q1 {
+            (q0, q1, *m)
+        } else {
+            let perm = |idx: usize| ((idx & 1) << 1) | (idx >> 1);
+            let mut swapped = [[ZERO; 4]; 4];
+            for r in 0..4 {
+                for c in 0..4 {
+                    swapped[perm(r)][perm(c)] = m[r][c];
+                }
+            }
+            (q1, q0, swapped)
+        };
+        for s in (lo + 1..hi).rev() {
+            self.apply_adjacent(s, &SWAP);
+        }
+        self.apply_adjacent(lo, &mat);
+        for s in lo + 1..hi {
+            self.apply_adjacent(s, &SWAP);
+        }
+    }
+
+    /// Exact 1-qubit reduced density matrix at `q` after moving centre there.
+    fn rdm_1q(&mut self, q: usize) -> [C64; 4] {
+        self.move_center(q);
+        let t = &self.tensors[q];
+        let r = t.right;
+        let (mut r00, mut r11, mut r01) = (0.0, 0.0, ZERO);
+        for l in 0..t.left {
+            for k in 0..r {
+                let a0 = t.data[2 * l * r + k];
+                let a1 = t.data[(2 * l + 1) * r + k];
+                r00 += a0.norm_sqr();
+                r11 += a1.norm_sqr();
+                r01 += a0 * a1.conj();
+            }
+        }
+        [C64::new(r00, 0.0), r01, r01.conj(), C64::new(r11, 0.0)]
+    }
+
+    /// Apply a general 2-qubit Kraus channel on `(q0, q1)` (bit 0 = `q0`,
+    /// bit 1 = `q1`) by sampling one Kraus operator from the exact 2-qubit RDM.
+    fn apply_2q_kraus(&mut self, q0: usize, q1: usize, kraus: &[Vec<C64>], rng: &mut impl Rng) {
+        const SWAP: [[C64; 4]; 4] = [
+            [ONE, ZERO, ZERO, ZERO],
+            [ZERO, ZERO, ONE, ZERO],
+            [ZERO, ONE, ZERO, ZERO],
+            [ZERO, ZERO, ZERO, ONE],
+        ];
+        let (lo, hi, flipped) = if q0 < q1 {
+            (q0, q1, false)
+        } else {
+            (q1, q0, true)
+        };
+        for s in (lo + 1..hi).rev() {
+            self.apply_adjacent(s, &SWAP);
+        }
+        self.move_center(lo);
+        let right = self.tensors[lo + 1].right;
+        let left = self.tensors[lo].left;
+        let theta = matmul(
+            self.tensors[lo].as_left_matrix(),
+            self.tensors[lo + 1].as_right_matrix(),
+        );
+        // Compute 4×4 RDM in (bit 0 = q0, bit 1 = q1) order.
+        let mut rho = [ZERO; 16];
+        for l in 0..left {
+            for r in 0..right {
+                let mut v = [ZERO; 4];
+                for p in 0..2 {
+                    for q in 0..2 {
+                        let idx = if flipped { q + 2 * p } else { p + 2 * q };
+                        v[idx] = theta[(2 * l + p, q * right + r)];
+                    }
+                }
+                for a in 0..4 {
+                    for b in 0..4 {
+                        rho[a * 4 + b] += v[a] * v[b].conj();
+                    }
+                }
+            }
+        }
+        let probs: Vec<f64> = kraus
+            .iter()
+            .map(|k| crate::statevector::noise::expectation(k, &rho))
+            .collect();
+        let idx = crate::statevector::noise::choose_index(&probs, rng);
+        let inv = 1.0 / probs[idx].sqrt();
+        let mut m = [[ZERO; 4]; 4];
+        let perm = |x: usize| {
+            if flipped {
+                ((x & 1) << 1) | (x >> 1)
+            } else {
+                x
+            }
+        };
+        for r in 0..4 {
+            for c in 0..4 {
+                m[perm(r)][perm(c)] = kraus[idx][r * 4 + c] * inv;
+            }
+        }
+        let gated = layers::apply_bond_matrix(&theta, &m, right);
+        self.split(lo, gated.as_ref(), Absorb::Right);
+        for s in lo + 1..hi {
+            self.apply_adjacent(s, &SWAP);
+        }
+    }
+
     /// As [`sample`](Self::sample), tallied by basis state.
     pub fn sample_counts(&mut self, shots: usize, rng: &mut impl Rng) -> BTreeMap<usize, usize> {
         let mut counts = BTreeMap::new();
@@ -994,6 +1180,139 @@ impl Trajectory for Mps {
             .into_iter()
             .map(|bits| pack(qubits, |q| bits[q]))
             .collect())
+    }
+}
+
+/// An MPS following noisy quantum trajectories.
+#[derive(Clone)]
+struct NoisyMps<'a> {
+    state: Mps,
+    noise: crate::statevector::noise::PreparedNoise<'a>,
+}
+
+impl Trajectory for NoisyMps<'_> {
+    const DETERMINISTIC: bool = false;
+
+    fn n_qubits(&self) -> usize {
+        self.state.tensors.len()
+    }
+
+    fn state_bytes(&self) -> usize {
+        self.state
+            .tensors
+            .iter()
+            .map(|t| t.data.len() * std::mem::size_of::<C64>())
+            .sum()
+    }
+
+    fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
+        self.state.run(gates)
+    }
+
+    fn run_gates_in<R: Rng>(&mut self, gates: &Circuit, rng: &mut R) -> Result<(), Error> {
+        use crate::statevector::noise::{
+            Prepared, choose, choose_index, expectation as kraus_prob,
+        };
+        for op in gates.ops() {
+            if let Operation::Repeat { body, count } = op {
+                for _ in 0..*count {
+                    self.run_gates_in(body, rng)?;
+                }
+                continue;
+            }
+            self.state.apply(op)?;
+            for (channel, qubits) in self.noise.model.channels_after(op) {
+                match self.noise.prepared(channel) {
+                    Prepared::Mixture(terms) => {
+                        if let Some(u) = choose(terms, |(p, _)| *p, rng).1.as_ref() {
+                            match *qubits.as_slice() {
+                                [q] => self.state.apply_1q(q, [[u[0], u[1]], [u[2], u[3]]]),
+                                [q0, q1] => {
+                                    let mut m = [[ZERO; 4]; 4];
+                                    for r in 0..4 {
+                                        for c in 0..4 {
+                                            m[r][c] = u[r * 4 + c];
+                                        }
+                                    }
+                                    self.state.apply_2q_matrix(q0, q1, &m);
+                                }
+                                _ => {
+                                    return Err(Error::InvalidArgument(format!(
+                                        "unsupported {}-qubit noise channel",
+                                        qubits.len()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    Prepared::Kraus(kraus) => match *qubits.as_slice() {
+                        [q] => {
+                            let rho = self.state.rdm_1q(q);
+                            let probs: Vec<f64> =
+                                kraus.iter().map(|k| kraus_prob(k, &rho)).collect();
+                            let idx = choose_index(&probs, rng);
+                            let inv = 1.0 / probs[idx].sqrt();
+                            let k = &kraus[idx];
+                            self.state
+                                .apply_1q(q, [[k[0] * inv, k[1] * inv], [k[2] * inv, k[3] * inv]]);
+                        }
+                        [q0, q1] => self.state.apply_2q_kraus(q0, q1, kraus, rng),
+                        _ => {
+                            return Err(Error::InvalidArgument(format!(
+                                "unsupported {}-qubit noise channel",
+                                qubits.len()
+                            )));
+                        }
+                    },
+                }
+            }
+        }
+        if gates.global_phase() != 0.0 {
+            let phase = C64::cis(gates.global_phase());
+            self.state.tensors[self.state.center]
+                .data
+                .iter_mut()
+                .for_each(|a| *a *= phase);
+        }
+        Ok(())
+    }
+
+    fn record<R: Rng>(&self, outcome: bool, rng: &mut R) -> bool {
+        match self.noise.model.readout {
+            Some(p) if rng.random::<f64>() < p[outcome as usize] => !outcome,
+            _ => outcome,
+        }
+    }
+
+    fn measure_qubit<R: Rng>(&mut self, qubit: usize, rng: &mut R) -> Result<bool, Error> {
+        self.state.measure(qubit, rng)
+    }
+
+    fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
+        Mps::qubit_weights(&mut self.state, qubit)
+    }
+
+    fn collapse(
+        &mut self,
+        qubit: usize,
+        outcome: bool,
+        (one, total): (f64, f64),
+    ) -> Result<(), Error> {
+        self.state.project_centre(qubit, outcome, one, total);
+        Ok(())
+    }
+
+    fn duplicate(&self) -> Result<Self, Error> {
+        Ok(self.clone())
+    }
+
+    fn sample_qubits<R: Rng>(
+        &mut self,
+        shots: usize,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<Vec<u64>, Error> {
+        Trajectory::sample_qubits(&mut self.state, shots, qubits, rng)
     }
 }
 

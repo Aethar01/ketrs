@@ -1,9 +1,10 @@
 //! Python bindings for matrix product states.
 
+use super::density::PyNoiseModel;
 use super::{
     CircuitSpec, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State,
-    clbit_counts, extract_params_input, grads_to_array3, matrix_to_array2, maybe_lower_circuit,
-    qudit, rng_from_seed, to_py_err,
+    clbit_string_counts, extract_params_input, grads_to_array3, matrix_to_array2,
+    maybe_lower_circuit, qudit, rng_from_seed, to_py_err,
 };
 use ketrs::{
     Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PauliSum, PeriodicMps,
@@ -852,17 +853,25 @@ impl PyMps {
         Ok(m.bond_sectors(bond))
     }
 
-    /// Apply `circuit`, which must have matching site dimensions. Dynamic
-    /// circuits follow one random trajectory and return classical outcomes;
-    /// unitary circuits return None.
+    /// Apply `circuit`, which must have matching site dimensions, optionally
+    /// with a `NoiseModel` (quantum trajectory on qubit MPS). Dynamic circuits
+    /// follow one random trajectory and return classical outcomes; unitary
+    /// circuits return None.
+    #[pyo3(signature = (circuit, noise=None))]
     fn run(
         &mut self,
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Option<Vec<usize>>> {
         let circ = &circuit.inner;
         let needs_qudit = matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only();
         if needs_qudit {
+            if noise.is_some() {
+                return Err(PyValueError::new_err(
+                    "NoiseModel trajectories require qubit (d=2) MPS and circuits",
+                ));
+            }
             let q = self.inner.promote_to_qudit()?;
             if circ.is_unitary() {
                 py.detach(|| q.run(circ)).map_err(to_py_err)?;
@@ -877,6 +886,13 @@ impl PyMps {
         let MpsInner::Qubit(ref mut mps) = self.inner else {
             unreachable!()
         };
+        if let Some(noise) = noise {
+            let (nm, rng) = (&noise.inner, &mut self.rng);
+            let bits = py
+                .detach(|| mps.run_noisy_trajectory(circ, nm, rng))
+                .map_err(to_py_err)?;
+            return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
+        }
         if circ.is_unitary() {
             py.detach(|| mps.run(circ)).map_err(to_py_err)?;
             return Ok(None);
@@ -888,17 +904,25 @@ impl PyMps {
         Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
-    /// Run `circuit` from this state `shots` times and count final classical
-    /// outcomes. Returns `dict[str, int]` (bitstrings) for qubit MPS and
+    /// Run `circuit` from this state `shots` times (optionally with `noise`)
+    /// and count final classical outcomes. Returns `dict[str, int]`
+    /// (bitstrings, arbitrary number of classical bits) for qubit MPS and
     /// `dict[tuple[int, ...], int]` for mixed-dimension MPS.
+    #[pyo3(signature = (circuit, shots, noise=None))]
     fn sample_circuit<'py>(
         &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
         shots: usize,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let circ = &circuit.inner;
         if matches!(self.inner, MpsInner::Qudit(_)) || !circ.is_qubit_only() {
+            if noise.is_some() {
+                return Err(PyValueError::new_err(
+                    "NoiseModel is only supported on qubit (d=2) MPS and circuits",
+                ));
+            }
             let q = self.inner.as_qudit_clone()?;
             let seed: u64 = self.rng.random();
             let rows = py
@@ -910,10 +934,15 @@ impl PyMps {
             unreachable!()
         };
         let rng = &mut self.rng;
-        let counts = py
-            .detach(|| mps.sample_circuit(circ, shots, rng))
-            .map_err(to_py_err)?;
-        clbit_counts(py, counts, circ.n_clbits())
+        let counts = match noise {
+            Some(noise) => {
+                let nm = &noise.inner;
+                py.detach(|| mps.sample_noisy_counts(circ, nm, shots, rng))
+            }
+            None => py.detach(|| mps.sample_circuit_counts(circ, shots, rng)),
+        }
+        .map_err(to_py_err)?;
+        clbit_string_counts(py, counts)
     }
 
     /// TEBD: `steps` Trotter–Suzuki steps of the given order for exp(-iHt).

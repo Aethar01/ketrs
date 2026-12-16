@@ -26,10 +26,14 @@ pub use context::GpuContext;
 pub(crate) use context::{Buffer, MPS_PUSH_BYTES, Memory, MpsKernel};
 
 use crate::circuit::{Circuit, Operation};
+use crate::density::NoiseModel;
 use crate::error::Error;
 use crate::fusion::local_matrix;
-use crate::observable::PauliSum;
+use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary};
+use crate::statevector::noise::{
+    Prepared, PreparedNoise, choose, choose_index, expectation as kraus_prob,
+};
 use crate::statevector::shots::pack;
 use crate::statevector::{RealStatevector, RealStatevector32, Statevector, Statevector32};
 use crate::trajectory::{self, Trajectory};
@@ -874,6 +878,155 @@ impl GpuStatevector {
         trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
+    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_circuit_counts(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+    }
+
+    /// Run `circuit` (which may measure, reset, and branch) following one
+    /// noisy trajectory on the GPU with `noise` after every gate and on every
+    /// measurement's readout. Returns the classical bits.
+    pub fn run_noisy_trajectory(
+        &mut self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<bool>, Error> {
+        circuit.check_qubit_only("GpuStatevector")?;
+        noise.check()?;
+        let mut noisy = NoisyGpu {
+            state: self.try_clone()?,
+            noise: PreparedNoise::new(noise),
+        };
+        let res = trajectory::run_trajectory(&mut noisy, circuit, rng)?;
+        self.copy_from_gpu(&noisy.state)?;
+        Ok(res)
+    }
+
+    /// Run `circuit` from this state `shots` times with `noise` on the GPU,
+    /// counting final classical bit outcomes (`n_clbits <= 64`).
+    pub fn sample_noisy(
+        &self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<u64, usize>, Error> {
+        circuit.check_qubit_only("GpuStatevector")?;
+        noise.check()?;
+        let noisy = NoisyGpu {
+            state: self.try_clone()?,
+            noise: PreparedNoise::new(noise),
+        };
+        trajectory::sample_circuit(&noisy, circuit, shots, rng)
+    }
+
+    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_noisy_counts(
+        &self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        circuit.check_qubit_only("GpuStatevector")?;
+        noise.check()?;
+        let noisy = NoisyGpu {
+            state: self.try_clone()?,
+            noise: PreparedNoise::new(noise),
+        };
+        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+    }
+
+    /// Overwrite this state's GPU buffers with `source`'s (same layout).
+    fn copy_from_gpu(&mut self, source: &Self) -> Result<(), Error> {
+        let size = self.amplitude_bytes() << self.chunk_bits;
+        self.ctx.submit(|cmd| {
+            for (from, to) in source.chunks.iter().zip(&self.chunks) {
+                let region = [vk::BufferCopy::default().size(size)];
+                // SAFETY: both chunks hold `size` bytes.
+                unsafe {
+                    self.ctx
+                        .device
+                        .cmd_copy_buffer(cmd, from.buffer, to.buffer, &region)
+                };
+            }
+        })
+    }
+
+    /// Reduced density matrix of 1 or 2 qubits computed on the GPU via Pauli
+    /// expectations (no full-state download).
+    fn reduced_density_matrix(&mut self, qubits: &[usize]) -> Result<Vec<C64>, Error> {
+        fn pauli_entry(p: Pauli, r: usize, c: usize) -> C64 {
+            match p {
+                Pauli::I => C64::new(if r == c { 1.0 } else { 0.0 }, 0.0),
+                Pauli::X => C64::new(if r != c { 1.0 } else { 0.0 }, 0.0),
+                Pauli::Y => match (r, c) {
+                    (0, 1) => C64::new(0.0, -1.0),
+                    (1, 0) => C64::new(0.0, 1.0),
+                    _ => C64::new(0.0, 0.0),
+                },
+                Pauli::Z => match (r, c) {
+                    (0, 0) => C64::new(1.0, 0.0),
+                    (1, 1) => C64::new(-1.0, 0.0),
+                    _ => C64::new(0.0, 0.0),
+                },
+            }
+        }
+        let exp_pauli = |state: &mut Self, ops: &[(usize, Pauli)]| -> Result<f64, Error> {
+            let ps = PauliString::new(ops.iter().copied())?;
+            let mut sum = PauliSum::new();
+            sum.add(1.0, ps);
+            state.expectation(&sum)
+        };
+        match *qubits {
+            [q] => {
+                let ex = exp_pauli(self, &[(q, Pauli::X)])?;
+                let ey = exp_pauli(self, &[(q, Pauli::Y)])?;
+                let ez = exp_pauli(self, &[(q, Pauli::Z)])?;
+                Ok(vec![
+                    C64::new(0.5 * (1.0 + ez), 0.0),
+                    C64::new(0.5 * ex, -0.5 * ey),
+                    C64::new(0.5 * ex, 0.5 * ey),
+                    C64::new(0.5 * (1.0 - ez), 0.0),
+                ])
+            }
+            [q0, q1] => {
+                let all = [Pauli::I, Pauli::X, Pauli::Y, Pauli::Z];
+                let mut rho = vec![C64::new(0.0, 0.0); 16];
+                for p0 in all {
+                    for p1 in all {
+                        let e = if p0 == Pauli::I && p1 == Pauli::I {
+                            1.0
+                        } else {
+                            exp_pauli(self, &[(q0, p0), (q1, p1)])?
+                        };
+                        for r in 0..4 {
+                            let (r0, r1) = (r & 1, r >> 1);
+                            for c in 0..4 {
+                                let (c0, c1) = (c & 1, c >> 1);
+                                rho[r * 4 + c] +=
+                                    0.25 * e * pauli_entry(p0, r0, c0) * pauli_entry(p1, r1, c1);
+                            }
+                        }
+                    }
+                }
+                Ok(rho)
+            }
+            _ => Err(Error::InvalidArgument(format!(
+                "GpuStatevector noisy trajectories support 1- and 2-qubit Kraus channels, got {} qubits",
+                qubits.len()
+            ))),
+        }
+    }
+
     /// Draw `shots` basis-state indices from the Born distribution on the
     /// GPU, without changing the state. The GPU totals the probability of
     /// each block of amplitudes; only the blocks that are sampled come back.
@@ -1217,6 +1370,10 @@ impl Trajectory for GpuStatevector {
         self.try_clone()
     }
 
+    fn copy_from(&mut self, source: &Self) -> Result<(), Error> {
+        self.copy_from_gpu(source)
+    }
+
     fn sample_qubits<R: Rng>(
         &mut self,
         shots: usize,
@@ -1228,6 +1385,158 @@ impl Trajectory for GpuStatevector {
             .into_iter()
             .map(|index| pack(qubits, |q| index >> q & 1 == 1))
             .collect())
+    }
+}
+
+/// A GPU statevector following noisy quantum trajectories.
+struct NoisyGpu<'a> {
+    state: GpuStatevector,
+    noise: PreparedNoise<'a>,
+}
+
+impl Trajectory for NoisyGpu<'_> {
+    const DETERMINISTIC: bool = false;
+
+    fn n_qubits(&self) -> usize {
+        self.state.n_qubits
+    }
+
+    fn state_bytes(&self) -> usize {
+        // Keep noisy GPU shots sequential so one GPU buffer is reused via fast
+        // device-to-device copies without multiplying VRAM usage across threads.
+        usize::MAX
+    }
+
+    fn run_gates(&mut self, gates: &Circuit) -> Result<(), Error> {
+        self.state.run(gates)
+    }
+
+    fn run_gates_in<R: Rng>(&mut self, gates: &Circuit, rng: &mut R) -> Result<(), Error> {
+        let mut batch: Vec<GpuOp> = Vec::new();
+        for op in gates.ops() {
+            if let Operation::Repeat { body, count } = op {
+                if !batch.is_empty() {
+                    self.state.run_ops(&std::mem::take(&mut batch))?;
+                }
+                for _ in 0..*count {
+                    self.run_gates_in(body, rng)?;
+                }
+                continue;
+            }
+            match op {
+                Operation::ControlledSwap { controls, a, b } => {
+                    for part in Operation::controlled_swap_parts(controls, *a, *b) {
+                        batch.push(GpuOp::new(&part));
+                    }
+                }
+                _ => batch.push(GpuOp::new(op)),
+            }
+            for (channel, qubits) in self.noise.model.channels_after(op) {
+                match self.noise.prepared(channel) {
+                    Prepared::Mixture(terms) => {
+                        if let Some(u) = choose(terms, |(p, _)| *p, rng).1.as_ref() {
+                            match *qubits.as_slice() {
+                                [q] => batch.push(GpuOp::Pair {
+                                    target: q as u32,
+                                    control: 0,
+                                    m: [u[0], u[1], u[2], u[3]],
+                                }),
+                                [q0, q1] => batch.push(GpuOp::Quad {
+                                    q0: q0 as u32,
+                                    q1: q1 as u32,
+                                    m: u.as_slice().try_into().expect("4x4 matrix"),
+                                }),
+                                _ => {
+                                    return Err(Error::InvalidArgument(format!(
+                                        "unsupported {}-qubit noise channel",
+                                        qubits.len()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    Prepared::Kraus(kraus) => {
+                        if !batch.is_empty() {
+                            self.state.run_ops(&std::mem::take(&mut batch))?;
+                        }
+                        let rho = self.state.reduced_density_matrix(&qubits)?;
+                        let probs: Vec<f64> = kraus.iter().map(|k| kraus_prob(k, &rho)).collect();
+                        let i = choose_index(&probs, rng);
+                        let inv = 1.0 / probs[i].sqrt();
+                        let scaled: Vec<C64> = kraus[i].iter().map(|&x| x * inv).collect();
+                        match *qubits.as_slice() {
+                            [q] => batch.push(GpuOp::Pair {
+                                target: q as u32,
+                                control: 0,
+                                m: [scaled[0], scaled[1], scaled[2], scaled[3]],
+                            }),
+                            [q0, q1] => batch.push(GpuOp::Quad {
+                                q0: q0 as u32,
+                                q1: q1 as u32,
+                                m: scaled.as_slice().try_into().expect("4x4 matrix"),
+                            }),
+                            _ => {
+                                return Err(Error::InvalidArgument(format!(
+                                    "unsupported {}-qubit noise channel",
+                                    qubits.len()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if gates.global_phase() != 0.0 {
+            fold_global_phase(&mut batch, gates.global_phase());
+        }
+        if !batch.is_empty() {
+            self.state.run_ops(&batch)?;
+        }
+        Ok(())
+    }
+
+    fn record<R: Rng>(&self, outcome: bool, rng: &mut R) -> bool {
+        match self.noise.model.readout {
+            Some(p) if rng.random::<f64>() < p[outcome as usize] => !outcome,
+            _ => outcome,
+        }
+    }
+
+    fn measure_qubit<R: Rng>(&mut self, qubit: usize, rng: &mut R) -> Result<bool, Error> {
+        self.state.measure(qubit, rng)
+    }
+
+    fn qubit_weights(&mut self, qubit: usize) -> Result<(f64, f64), Error> {
+        self.state.qubit_weights(qubit)
+    }
+
+    fn collapse(
+        &mut self,
+        qubit: usize,
+        outcome: bool,
+        (one, total): (f64, f64),
+    ) -> Result<(), Error> {
+        self.state.project(qubit, outcome, one, total)
+    }
+
+    fn duplicate(&self) -> Result<Self, Error> {
+        Ok(NoisyGpu {
+            state: self.state.try_clone()?,
+            noise: self.noise.clone(),
+        })
+    }
+
+    fn copy_from(&mut self, source: &Self) -> Result<(), Error> {
+        self.state.copy_from_gpu(&source.state)
+    }
+
+    fn sample_qubits<R: Rng>(
+        &mut self,
+        shots: usize,
+        qubits: &[usize],
+        rng: &mut R,
+    ) -> Result<Vec<u64>, Error> {
+        Trajectory::sample_qubits(&mut self.state, shots, qubits, rng)
     }
 }
 

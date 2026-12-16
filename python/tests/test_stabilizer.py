@@ -53,9 +53,66 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
     import copy
 
     traj_st = ketrs.StabilizerState(2, seed=3)
-    bits = traj_st.run_trajectory(dyn, noise=noise)
+    bits = traj_st.run(dyn, noise=noise)
     assert len(bits) == 2
     assert copy.deepcopy(traj_st).n_qubits == 2
+
+    # Arbitrary >64 classical bits across StabilizerState, Statevector, MPS, and GpuStatevector.
+    wide_stab = ketrs.Circuit(100, 100).h(0)
+    for q in range(99):
+        wide_stab.cx(q, q + 1)
+    wide_stab.measure_all()
+    wcounts = ketrs.StabilizerState(100, seed=7).sample_circuit(wide_stab, shots=500)
+    assert set(wcounts.keys()) == {"0" * 100, "1" * 100}
+    assert sum(wcounts.values()) == 500
+    wnoisy = ketrs.StabilizerState(100, seed=7).sample_circuit(wide_stab, shots=200, noise=noise)
+    assert all(len(k) == 100 for k in wnoisy)
+    assert sum(wnoisy.values()) == 200
+
+    # Multi-round QEC-style repeated measurement (>64 clbits on 2 qubits) across engines + NoiseModel.
+    rounds = 70
+    qec = ketrs.Circuit(2, rounds)
+    for r in range(rounds):
+        qec.h(0).cx(0, 1).measure(0, r).reset(0).reset(1)
+    amp_noise = ketrs.NoiseModel(
+        one_qubit=ketrs.Channel.amplitude_damping(0.05),
+        two_qubit=ketrs.Channel.depolarizing(0.02, n_qubits=2),
+        readout=(0.01, 0.01),
+    )
+    for engine in (
+        ketrs.Statevector(2, seed=1),
+        ketrs.MPS(2, seed=1),
+        *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector(2, seed=1)]),
+    ):
+        c_ideal = engine.sample_circuit(qec, shots=20)
+        assert all(len(k) == rounds for k in c_ideal)
+        assert sum(c_ideal.values()) == 20
+        c_noisy = engine.sample_circuit(qec, shots=20, noise=amp_noise)
+        assert all(len(k) == rounds for k in c_noisy)
+        assert sum(c_noisy.values()) == 20
+        bits_one = engine.run(qec, noise=amp_noise)
+        assert bits_one is not None and len(bits_one) == rounds
+
+    # Statistical check: MPS and GpuStatevector noisy trajectories (Kraus + depolarizing)
+    # match exact DensityMatrix probabilities.
+    c2 = ketrs.Circuit(2, 2).h(0).ry(0.7, 1).cx(0, 1).measure_all()
+    c2_unitary = ketrs.Circuit(2).h(0).ry(0.7, 1).cx(0, 1)
+    kraus_noise = ketrs.NoiseModel(
+        one_qubit=ketrs.Channel.amplitude_damping(0.15),
+        two_qubit=ketrs.Channel.depolarizing(0.1, n_qubits=2),
+    )
+    dm = ketrs.DensityMatrix.from_circuit(c2_unitary, noise=kraus_noise)
+    exact_probs = dm.probabilities()
+    shots = 4000
+    for engine in (
+        ketrs.MPS(2, seed=42),
+        *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector(2, seed=42)]),
+    ):
+        got = engine.sample_circuit(c2, shots=shots, noise=kraus_noise)
+        for idx, p in enumerate(exact_probs):
+            key = f"{idx:02b}"
+            emp = got.get(key, 0) / shots
+            assert abs(emp - p) < 0.03, f"{engine}: {key} emp={emp:.4f} vs exact={p:.4f}"
 
 
 def test_stabilizer_500_qubits_and_errors():

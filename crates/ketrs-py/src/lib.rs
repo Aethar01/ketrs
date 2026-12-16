@@ -16,6 +16,18 @@ pub(crate) fn clbit_counts(
     Ok(dict)
 }
 
+/// Counts of arbitrary-width classical bitstrings as a Python dict.
+pub(crate) fn clbit_string_counts(
+    py: Python<'_>,
+    counts: std::collections::BTreeMap<String, usize>,
+) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    for (bits, count) in counts {
+        dict.set_item(bits, count)?;
+    }
+    Ok(dict)
+}
+
 /// Run `$body` with `$s` bound to the state of whatever dtype `$state`
 /// holds, for a dtype enum `$kind` (`State` or the sector `Kind`).
 macro_rules! dispatch {
@@ -2571,19 +2583,18 @@ impl PyStatevector {
         let SvInner::Qubit(ref state) = self.state else {
             unreachable!()
         };
-        let n = circ.n_clbits();
         let rng = &mut self.rng;
         let counts = match noise {
             Some(noise) => {
                 let noise = &noise.inner;
-                dispatch!(State, state, s => py.detach(|| s.sample_noisy(circ, noise, shots, rng)))
+                dispatch!(State, state, s => py.detach(|| s.sample_noisy_counts(circ, noise, shots, rng)))
             }
             None => {
-                dispatch!(State, state, s => py.detach(|| s.sample_circuit(circ, shots, rng)))
+                dispatch!(State, state, s => py.detach(|| s.sample_circuit_counts(circ, shots, rng)))
             }
         }
         .map_err(to_py_err)?;
-        clbit_counts(py, counts, n)
+        clbit_string_counts(py, counts)
     }
 
     /// A copy of the amplitudes, as an array of the state's dtype.

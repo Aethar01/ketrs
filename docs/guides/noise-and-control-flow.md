@@ -1,6 +1,6 @@
 # Noise & Dynamic Circuits
 
-`ketrs` supports exact density-matrix noise simulation, quantum trajectories on statevectors (with readout error), and dynamic mid-circuit measurements with full classical control flow across every engine.
+`ketrs` separates logical circuits (`Circuit`) from hardware noise (`NoiseModel`): pass the same `NoiseModel` to `DensityMatrix` for exact mixed states, or to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` via `run(circuit, noise=...)` and `sample_circuit(circuit, shots, noise=...)` for quantum trajectories and noisy Pauli-frame sampling. Dynamic mid-circuit measurements and classical control flow work across every engine with arbitrary classical register widths.
 
 ## Quantum Channels & Noise Models
 
@@ -38,33 +38,33 @@ print(f"Fidelity: {rho.fidelity(ideal):.6f}")
 print("⟨ZZ⟩:    ", rho.expectation("ZZ"))
 ```
 
-### Quantum Trajectories on `Statevector`
+### Quantum Trajectories (`Statevector`, `GpuStatevector`, `MPS`)
 
-For larger circuits where storing a $2^n \times 2^n$ density matrix is infeasible, pass `noise=` to `Statevector.run` or `Statevector.sample_circuit`. Each shot randomly samples Kraus operators after each gate and applies readout error on measurements:
+For larger circuits where storing a $2^n \times 2^n$ density matrix is infeasible, pass the same `NoiseModel` to `run(circuit, noise=...)` or `sample_circuit(circuit, shots, noise=...)` on `Statevector`, `GpuStatevector`, or `MPS`. Each shot randomly samples Kraus operators after each gate and applies readout error on measurements:
 
 ```python
 import ketrs
 
 bell_meas = ketrs.Circuit(2, 2).h(0).cx(0, 1).measure_all()
-counts = ketrs.Statevector(2, seed=0).sample_circuit(bell_meas, shots=2000, noise=noise)
-print(counts)
+counts_cpu = ketrs.Statevector(2, seed=0).sample_circuit(bell_meas, shots=2000, noise=noise)
+counts_mps = ketrs.MPS(2, seed=0).sample_circuit(bell_meas, shots=2000, noise=noise)
+# counts_gpu = ketrs.GpuStatevector(2, seed=0).sample_circuit(bell_meas, shots=2000, noise=noise)
 ```
 
 If you already have a Qiskit Aer `NoiseModel` with uniform gate errors, convert it directly with `ketrs.qiskit.noise_model_from_aer(aer_noise)`.
 
 ### High-Speed Noisy Clifford Sampling (`StabilizerState`)
 
-For Clifford / quantum error-correction circuits with Pauli noise and asymmetric readout error, `StabilizerState` scales to thousands of qubits using a bit-sliced Aaronson–Gottesman CHP tableau and a 256-shot SIMD Pauli-frame sampler:
+For Clifford circuits with Pauli noise and asymmetric readout error, `StabilizerState` scales to thousands of qubits using a bit-sliced Aaronson–Gottesman CHP tableau and a 256-shot SIMD Pauli-frame sampler (supporting arbitrary numbers of classical bits):
 
 ```python
 import ketrs
 
 n = 200
-c = ketrs.Circuit(n, 16).h(0)
+c = ketrs.Circuit(n, n).h(0)
 for q in range(n - 1):
     c.cx(q, q + 1)
-for q in range(16):
-    c.measure(q, q)
+c.measure_all()
 
 pauli_noise = ketrs.NoiseModel(
     one_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=1),
@@ -75,13 +75,13 @@ pauli_noise = ketrs.NoiseModel(
 counts = ketrs.StabilizerState(n, seed=0).sample_circuit(c, shots=10_000, noise=pauli_noise)
 ```
 
-`StabilizerState` also supports exact Pauli expectations (`stab.expectation("Z...Z")` or a list of Pauli strings), mid-circuit measurements, `reset`, `to_statevector()` (up to 24 qubits), and full dynamic control flow.
+`StabilizerState` also supports exact Pauli expectations (`stab.expectation("Z...Z")` or a list of Pauli strings), single noisy/dynamic trajectories (`stab.run(c, noise=pauli_noise)`), mid-circuit measurements, `reset`, `to_statevector()` (up to 24 qubits), and full dynamic control flow.
 
 ---
 
 ## Dynamic Circuits & Classical Control Flow
 
-Circuits can interleave gates with `measure`, `reset`, `if_test`, `if_expr`, `assign`, `while_loop`, `for_loop`, `break_loop`, and `continue_loop` on every engine (`Statevector`, `GpuStatevector`, `MPS`).
+Circuits can interleave gates with `measure`, `reset`, `if_test`, `if_expr`, `assign`, `while_loop`, `for_loop`, `break_loop`, and `continue_loop` on every engine (`Statevector`, `GpuStatevector`, `MPS`, `StabilizerState`), with arbitrary classical register widths (`n_clbits > 64` supported everywhere).
 
 ### Feed-Forward Corrections (`if_test`)
 

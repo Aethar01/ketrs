@@ -64,11 +64,28 @@ impl<T: Scalar> DenseState<T> {
         };
         trajectory::sample_circuit(&noisy, circuit, shots, rng)
     }
+
+    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_noisy_counts(
+        &self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        noise.check()?;
+        let noisy = Noisy {
+            state: self.clone(),
+            noise: PreparedNoise::new(noise),
+        };
+        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
+    }
 }
 
 /// A channel ready for sampling.
 #[derive(Clone)]
-enum Prepared {
+pub(crate) enum Prepared {
     /// Unitaries with fixed probabilities; `None` for the identity.
     Mixture(Vec<(f64, Option<Vec<C64>>)>),
     /// Kraus operators, chosen by the state.
@@ -76,7 +93,7 @@ enum Prepared {
 }
 
 impl Prepared {
-    fn new(channel: &Channel) -> Prepared {
+    pub(crate) fn new(channel: &Channel) -> Prepared {
         match channel.as_mixture() {
             Some(terms) => Prepared::Mixture(
                 terms
@@ -100,14 +117,14 @@ impl Prepared {
 }
 
 #[derive(Clone)]
-struct PreparedNoise<'a> {
-    model: &'a NoiseModel,
+pub(crate) struct PreparedNoise<'a> {
+    pub(crate) model: &'a NoiseModel,
     one_qubit: Option<Prepared>,
     two_qubit: Option<Prepared>,
 }
 
 impl<'a> PreparedNoise<'a> {
-    fn new(model: &'a NoiseModel) -> Self {
+    pub(crate) fn new(model: &'a NoiseModel) -> Self {
         PreparedNoise {
             model,
             one_qubit: model.one_qubit.as_ref().map(Prepared::new),
@@ -115,7 +132,7 @@ impl<'a> PreparedNoise<'a> {
         }
     }
 
-    fn prepared(&self, channel: &Channel) -> &Prepared {
+    pub(crate) fn prepared(&self, channel: &Channel) -> &Prepared {
         let one = self.model.one_qubit.as_ref();
         if one.is_some_and(|c| std::ptr::eq(c, channel)) {
             self.one_qubit.as_ref().expect("prepared with the model")
@@ -372,7 +389,7 @@ impl<T: Scalar> DenseState<T> {
 }
 
 /// `Tr(K ρ K†)`, the probability of Kraus operator `K`.
-fn expectation(k: &[C64], rho: &[C64]) -> f64 {
+pub(crate) fn expectation(k: &[C64], rho: &[C64]) -> f64 {
     let dim = (rho.len() as f64).sqrt() as usize;
     let mut total = 0.0;
     for r in 0..dim {
@@ -385,7 +402,7 @@ fn expectation(k: &[C64], rho: &[C64]) -> f64 {
     total.max(0.0)
 }
 
-fn choose_index(weights: &[f64], rng: &mut impl Rng) -> usize {
+pub(crate) fn choose_index(weights: &[f64], rng: &mut impl Rng) -> usize {
     let total: f64 = weights.iter().sum();
     let mut x = rng.random::<f64>() * total;
     for (i, &w) in weights.iter().enumerate() {
@@ -398,7 +415,11 @@ fn choose_index(weights: &[f64], rng: &mut impl Rng) -> usize {
     weights.iter().rposition(|&w| w > 0.0).unwrap_or(0)
 }
 
-fn choose<'t, I>(items: &'t [I], weight: impl Fn(&I) -> f64, rng: &mut impl Rng) -> &'t I {
+pub(crate) fn choose<'t, I>(
+    items: &'t [I],
+    weight: impl Fn(&I) -> f64,
+    rng: &mut impl Rng,
+) -> &'t I {
     let weights: Vec<f64> = items.iter().map(weight).collect();
     &items[choose_index(&weights, rng)]
 }

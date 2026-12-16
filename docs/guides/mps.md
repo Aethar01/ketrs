@@ -53,7 +53,7 @@ p0 = state_copy.project(0, 0)
 counts = mps.sample_counts(1000)
 ```
 
-`MPS.expectation_gradient(circuit, parameters, observable)` also supports variational gradients (single/batched parameters and single/multiple observables) directly on MPS states.
+`MPS.expectation_gradient(circuit, parameters, observable)` supports variational gradients (single/batched parameters and single/multiple observables), and `MPS.run(circuit, noise=...)` / `MPS.sample_circuit(circuit, shots, noise=...)` support quantum trajectories with arbitrary `NoiseModel` channels and classical register widths directly on MPS states.
 
 ---
 

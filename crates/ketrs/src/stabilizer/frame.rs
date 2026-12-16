@@ -523,7 +523,8 @@ impl rand::RngCore for ChunkRng {
 }
 
 /// Sample a static Clifford circuit (optionally with Pauli noise + readout
-/// error) using 256-shot SIMD-packed Pauli-frame propagation in parallel.
+/// error) using 256-shot SIMD-packed Pauli-frame propagation in parallel,
+/// returning `u64`-packed counts (for `n_clbits <= 64`).
 pub(crate) fn sample_pauli_frame(
     initial: &StabilizerState,
     circuit: &Circuit,
@@ -531,6 +532,46 @@ pub(crate) fn sample_pauli_frame(
     shots: usize,
     rng: &mut impl Rng,
 ) -> Result<BTreeMap<u64, usize>, Error> {
+    if circuit.n_clbits() > 64 {
+        return Err(Error::InvalidArgument(
+            "u64 outcome counts need at most 64 classical bits; use sample_circuit_counts for arbitrary width".into(),
+        ));
+    }
+    let keys = sample_pauli_frame_keys(initial, circuit, noise, shots, rng)?;
+    Ok(keys
+        .into_iter()
+        .map(|(k, v)| match k {
+            crate::trajectory::BitKey::Small(u) => (u, v),
+            crate::trajectory::BitKey::Wide(_) => unreachable!("n_clbits <= 64"),
+        })
+        .collect())
+}
+
+/// Sample a static Clifford circuit (optionally with Pauli noise + readout
+/// error) using 256-shot SIMD-packed Pauli-frame propagation in parallel,
+/// returning bitstring counts (`bit 0` rightmost) for any number of classical bits.
+pub(crate) fn sample_pauli_frame_counts(
+    initial: &StabilizerState,
+    circuit: &Circuit,
+    noise: Option<&PreparedPauliNoise>,
+    shots: usize,
+    rng: &mut impl Rng,
+) -> Result<BTreeMap<String, usize>, Error> {
+    let n_clbits = circuit.n_clbits();
+    let keys = sample_pauli_frame_keys(initial, circuit, noise, shots, rng)?;
+    Ok(keys
+        .into_iter()
+        .map(|(k, v)| (k.to_bitstring(n_clbits), v))
+        .collect())
+}
+
+fn sample_pauli_frame_keys(
+    initial: &StabilizerState,
+    circuit: &Circuit,
+    noise: Option<&PreparedPauliNoise>,
+    shots: usize,
+    rng: &mut impl Rng,
+) -> Result<BTreeMap<crate::trajectory::BitKey, usize>, Error> {
     circuit.check_qubit_only("StabilizerState")?;
     if circuit.n_qubits() != initial.n_qubits() {
         return Err(Error::QubitCountMismatch {
@@ -543,11 +584,6 @@ pub(crate) fn sample_pauli_frame(
             "circuit has {} unbound parameters; call bind first",
             circuit.n_parameters()
         )));
-    }
-    if circuit.n_clbits() > 64 {
-        return Err(Error::InvalidArgument(
-            "counting outcomes needs at most 64 classical bits".into(),
-        ));
     }
 
     // 1. Run a single noiseless reference pass on a clone of `initial` while
@@ -648,7 +684,7 @@ pub(crate) fn sample_pauli_frame(
     let n_chunks = shots.div_ceil(BLOCK_SHOTS);
     let base_seed: u64 = rng.random();
 
-    let run_chunk = |chunk_idx: usize| -> Vec<(u64, usize)> {
+    let run_chunk = |chunk_idx: usize| -> Vec<(crate::trajectory::BitKey, usize)> {
         let start = chunk_idx * BLOCK_SHOTS;
         let chunk = (shots - start).min(BLOCK_SHOTS);
         let mut crng = ChunkRng::from_chunk(base_seed, chunk_idx);
@@ -842,44 +878,92 @@ pub(crate) fn sample_pauli_frame(
             &mut crng,
         );
 
-        let mut keys = [0u64; BLOCK_SHOTS];
-        for (c, words) in clbits.iter().enumerate() {
-            let cbit = 1u64 << c;
-            for (lane, &word) in words.iter().enumerate() {
-                let base = lane * 64;
-                if base >= chunk {
-                    break;
-                }
-                let valid = (chunk - base).min(64);
-                let mut w = if valid < 64 {
-                    word & ((1u64 << valid) - 1)
-                } else {
-                    word
-                };
-                while w != 0 {
-                    let s = w.trailing_zeros() as usize;
-                    keys[base + s] |= cbit;
-                    w &= w - 1;
+        if n_clbits <= 64 {
+            let mut keys = [0u64; BLOCK_SHOTS];
+            for (c, words) in clbits.iter().enumerate() {
+                let cbit = 1u64 << c;
+                for (lane, &word) in words.iter().enumerate() {
+                    let base = lane * 64;
+                    if base >= chunk {
+                        break;
+                    }
+                    let valid = (chunk - base).min(64);
+                    let mut w = if valid < 64 {
+                        word & ((1u64 << valid) - 1)
+                    } else {
+                        word
+                    };
+                    while w != 0 {
+                        let s = w.trailing_zeros() as usize;
+                        keys[base + s] |= cbit;
+                        w &= w - 1;
+                    }
                 }
             }
-        }
-        let slice = &mut keys[..chunk];
-        slice.sort_unstable();
-        let mut rle = Vec::with_capacity(chunk.min(64));
-        let mut i = 0;
-        while i < slice.len() {
-            let k = slice[i];
-            let mut j = i + 1;
-            while j < slice.len() && slice[j] == k {
-                j += 1;
+            let slice = &mut keys[..chunk];
+            slice.sort_unstable();
+            let mut rle = Vec::with_capacity(chunk.min(64));
+            let mut i = 0;
+            while i < slice.len() {
+                let k = slice[i];
+                let mut j = i + 1;
+                while j < slice.len() && slice[j] == k {
+                    j += 1;
+                }
+                rle.push((crate::trajectory::BitKey::Small(k), j - i));
+                i = j;
             }
-            rle.push((k, j - i));
-            i = j;
+            rle
+        } else {
+            let n_words = n_clbits.div_ceil(64);
+            let mut keys = vec![0u64; chunk * n_words];
+            for (c, words) in clbits.iter().enumerate() {
+                let w_idx = c >> 6;
+                let cbit = 1u64 << (c & 63);
+                for (lane, &word) in words.iter().enumerate() {
+                    let base = lane * 64;
+                    if base >= chunk {
+                        break;
+                    }
+                    let valid = (chunk - base).min(64);
+                    let mut w = if valid < 64 {
+                        word & ((1u64 << valid) - 1)
+                    } else {
+                        word
+                    };
+                    while w != 0 {
+                        let s = w.trailing_zeros() as usize;
+                        keys[(base + s) * n_words + w_idx] |= cbit;
+                        w &= w - 1;
+                    }
+                }
+            }
+            let mut order: Vec<usize> = (0..chunk).collect();
+            order.sort_unstable_by(|&a, &b| {
+                keys[a * n_words..(a + 1) * n_words].cmp(&keys[b * n_words..(b + 1) * n_words])
+            });
+            let mut rle = Vec::with_capacity(chunk.min(64));
+            let mut i = 0;
+            while i < order.len() {
+                let first = &keys[order[i] * n_words..(order[i] + 1) * n_words];
+                let mut j = i + 1;
+                while j < order.len()
+                    && &keys[order[j] * n_words..(order[j] + 1) * n_words] == first
+                {
+                    j += 1;
+                }
+                rle.push((
+                    crate::trajectory::BitKey::Wide(first.to_vec().into_boxed_slice()),
+                    j - i,
+                ));
+                i = j;
+            }
+            rle
         }
-        rle
     };
 
-    let merge_into = |total: &mut BTreeMap<u64, usize>, rle: Vec<(u64, usize)>| {
+    let merge_into = |total: &mut BTreeMap<crate::trajectory::BitKey, usize>,
+                      rle: Vec<(crate::trajectory::BitKey, usize)>| {
         for (k, v) in rle {
             *total.entry(k).or_insert(0) += v;
         }
@@ -893,7 +977,8 @@ pub(crate) fn sample_pauli_frame(
         return Ok(total);
     }
 
-    let chunks: Vec<Vec<(u64, usize)>> = (0..n_chunks).into_par_iter().map(run_chunk).collect();
+    let chunks: Vec<Vec<(crate::trajectory::BitKey, usize)>> =
+        (0..n_chunks).into_par_iter().map(run_chunk).collect();
     let mut total = BTreeMap::new();
     for rle in chunks {
         merge_into(&mut total, rle);

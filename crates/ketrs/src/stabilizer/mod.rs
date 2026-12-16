@@ -1230,8 +1230,23 @@ impl StabilizerState {
         trajectory::sample_circuit(self, circuit, shots, rng)
     }
 
+    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_circuit_counts(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        circuit.check_qubit_only("StabilizerState")?;
+        if frame::is_static_clifford_circuit(circuit) {
+            return frame::sample_pauli_frame_counts(self, circuit, None, shots, rng);
+        }
+        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+    }
+
     /// Run `circuit` from this state `shots` times with Pauli `noise`,
-    /// dispatching static circuits through the 64-shot word-packed Pauli-frame
+    /// dispatching static circuits through the 256-shot SIMD Pauli-frame
     /// sampler and dynamic circuits through noisy trajectories.
     pub fn sample_noisy(
         &self,
@@ -1251,6 +1266,28 @@ impl StabilizerState {
             noise: prepared,
         };
         trajectory::sample_circuit(&noisy, circuit, shots, rng)
+    }
+
+    /// As [`sample_noisy`](Self::sample_noisy), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_noisy_counts(
+        &self,
+        circuit: &Circuit,
+        noise: &NoiseModel,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        circuit.check_qubit_only("StabilizerState")?;
+        noise.check()?;
+        let prepared = frame::PreparedPauliNoise::new(noise)?;
+        if frame::is_static_clifford_circuit(circuit) {
+            return frame::sample_pauli_frame_counts(self, circuit, Some(&prepared), shots, rng);
+        }
+        let noisy = NoisyStabilizer {
+            state: self.clone(),
+            noise: prepared,
+        };
+        trajectory::sample_circuit_counts(&noisy, circuit, shots, rng)
     }
 }
 

@@ -39,6 +39,17 @@ impl<T: Scalar> DenseState<T> {
     ) -> Result<BTreeMap<u64, usize>, Error> {
         trajectory::sample_circuit(self, circuit, shots, rng)
     }
+
+    /// As [`sample_circuit`](Self::sample_circuit), returning bitstring keys
+    /// (bit 0 rightmost) for any number of classical bits.
+    pub fn sample_circuit_counts(
+        &self,
+        circuit: &Circuit,
+        shots: usize,
+        rng: &mut impl Rng,
+    ) -> Result<BTreeMap<String, usize>, Error> {
+        trajectory::sample_circuit_counts(self, circuit, shots, rng)
+    }
 }
 
 impl<T: Scalar> Trajectory for DenseState<T> {

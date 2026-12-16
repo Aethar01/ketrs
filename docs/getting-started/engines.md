@@ -1,20 +1,18 @@
 # Choosing an Engine
 
-All discrete simulation engines in `ketrs` share the same `Circuit` (`d = 2` default or mixed `dims = [d_0, d_1, ...]`) and `Operator` / `PauliSum` representations, making it easy to prototype on a small CPU statevector and scale up to MPS or hardware OpenQASM 3 later.
+All discrete simulation engines in `ketrs` share the same `Circuit` (`d = 2` default or mixed `dims = [d_0, d_1, ...]`), `Operator` / `PauliSum`, and `NoiseModel`. Write one circuit, run it noiseless or noisy (`run(..., noise=)` / `sample_circuit(..., noise=)`) on any engine, estimate FTQC resources (`estimate_resources(eps)`), or compile to OpenQASM 3 / Clifford+T (`optimize(basis="cx" | "clifford+t")`).
 
 ## Quick Decision Table
 
 | Workload | Recommended Engine | Typical Scale | Key Strengths |
 |---|---|---|---|
-| **General exact circuits (CPU)** | `Statevector` | Up to ~28 qubits (or mixed `dims`) | Unified qubit SIMD/cache-blocked/gate-fused (`complex128`, `float64`, `complex64`, `float32`) and mixed-dimension qudit (`Statevector([2, 3, 4])`, auto real `float64`) engine; `Operator`/`MPO` `ground_state`, Krylov `evolve`, exact adjoint gradients, dynamic trajectories, and `apply_kraus`. |
-| **Large exact circuits (GPU)** | `GpuStatevector` | VRAM-bounded (64-bit chunking) | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon via MoltenVK); full CPU dtype parity (`complex128`, `complex64`, `float64`/`real`, `float32`); gates, expectations, sampling, gradients, and $\exp(-iHt)$ on GPU. |
+| **General exact circuits (CPU)** | `Statevector` | Up to ~28 qubits (or mixed `dims`) | Unified qubit (`complex128`, `float64`, `complex64`, `float32`) and mixed-dimension qudit (`Statevector([2, 3, 4])`) engine; `Operator`/`MPO` `ground_state`, Krylov `evolve`, exact adjoint gradients, dynamic trajectories, and noisy trajectories (`noise=`). |
+| **Large exact circuits (GPU)** | `GpuStatevector` | VRAM-bounded (64-bit chunking) | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon via MoltenVK); full CPU dtype parity (`complex128`, `complex64`, `float64`/`real`, `float32`); gates, expectations, sampling, gradients, $\exp(-iHt)$, and noisy trajectories (`noise=`) on GPU. |
 | **Conserved particle / spin number** | `SectorStatevector` | Sector-dependent | Stores only states matching fixed Hamming weights; rejects sector-breaking ops. |
-| **Exact mixed states & noise** | `DensityMatrix` | Up to ~14 qubits | Exact Kraus channels and per-gate `NoiseModel`s (1.3–4.2× faster than Aer). |
-| **Noisy circuits (>14 qubits)** | `Statevector` (`noise=...`) | Up to ~28 qubits | Quantum trajectories with per-gate Kraus channels and readout error. |
-| **Weakly entangled open chains** | `MPS` | Tens to hundreds of sites (qubits or mixed `dims`) | Unified qubit (TEBD, TDVP, DMRG, conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges, Vulkan FP64 GPU) and mixed-dimension qudit (`MPS([2, 3, 4])`, sparse CSR MPO contractions, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, parallel Ferris–Vidal sampling) engine. |
+| **Exact mixed states** | `DensityMatrix` | Up to ~14 qubits | Exact Kraus channels and per-gate `NoiseModel`s (1.3–4.2× faster than Aer). Above ~14 qubits, pass the same `NoiseModel` to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState`. |
+| **Weakly entangled open chains** | `MPS` | Tens to hundreds of sites (qubits or mixed `dims`) | Unified qubit and mixed-dimension qudit (`MPS([2, 3, 4])`) engine: DMRG, TDVP, TEBD, conserved $\mathrm{U}(1)$ / $\mathbb{Z}_n$ charges, gradients, noisy trajectories (`noise=`), and Vulkan FP64 GPU sweeps. |
 | **Weakly entangled closed rings** | `PeriodicMPS` | Tens to hundreds of qubits | Periodic-trace MPS with $(n-1, 0)$ seam gates, PWE compressed DMRG, TDVP, TEBD, conserved charges, GPU. |
-| **Clifford & QEC circuits** | `StabilizerState` | Thousands of qubits | Aaronson–Gottesman CHP bit-sliced tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout error); matches or beats raw C++ Stim at 500–1,000 qubits and runs 2× faster on noisy circuits. |
-| **Operators & hardware / FTQC** | `Operator` + `Circuit` | Any `dims` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`: compile lazily to sparse `MPO` or Binary/Gray `PauliSum`, estimate FTQC resources (`estimate_resources(eps)`), and lower circuits via `to_qubit_circuit("gray").optimize(3, basis="cx").to_qasm()` or `basis="clifford+t"` (Ross–Selinger `gridsynth`). |
+| **Clifford circuits** | `StabilizerState` | Thousands of qubits | Aaronson–Gottesman CHP bit-sliced tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout error); matches or beats raw C++ Stim at 500–1,000 qubits and runs 2× faster on noisy circuits. |
 
 ---
 

@@ -18,12 +18,12 @@
 
 ---
 
-`ketrs` is built for researchers and developers who want high-speed quantum circuit and many-body simulation without heavy runtime toolchains:
+`ketrs` is a high-speed quantum circuit and many-body simulator with zero heavy runtime toolchains:
 
-- **Fast out of the box:** 3–9× faster than Qiskit Aer on CPU statevectors, 18–460× faster on mid-circuit measurement circuits, 6–32× faster on MPS TEBD, 8–75× faster than PennyLane 2.0 on statevectors & adjoint gradients, up to 2× faster than raw C++ Stim on noisy Clifford sampling, 211–269× faster than PennyLane on Ross–Selinger Clifford+T `gridsynth`, and faster than The Walrus, Piquasso, Perceval, QuTiP, and Bosonic Qiskit across continuous-variable (qumode) and hybrid workloads.
-- **Vendor-neutral GPU support:** runs on NVIDIA, AMD, Intel, and Apple Silicon GPUs through Vulkan 1.2 (and MoltenVK on macOS, bounded only by VRAM across all 4 CPU dtypes: `complex128`, `complex64`, `float64`/`real`, `float32`, plus GPU MPS sweeps, CV Fock statevectors, and permanents). No CUDA or ROCm install needed.
-- **Qubits, qudits, stabilizers, FTQC, qumodes & hybrids:** unified `Circuit` (`d = 2` default or mixed `dims = [d_0, d_1, ...]`, compressed `Repeat` blocks, memoized `estimate_resources`, pure-Rust Ross–Selinger `gridsynth`), general physics-agnostic `Operator` (sparse `MPO` + Binary/Gray `PauliSum` compilation), exact `Statevector` and `MPS` absorbing both qubit SIMD/GPU fast-paths and native mixed-dimension engines (DMRG, TDVP, TEBD, unified single/multi/batched adjoint gradients, dynamic trajectories, conserved `U(1)`/`Zₙ` charges, `PeriodicMPS`), `StabilizerState` (thousands of qubits, 256-shot SIMD noisy Pauli-frame sampler), `DensityMatrix`, `SectorStatevector`, a full continuous-variable suite (`GaussianState`, `GaussianMixture`, `FixedNFockState`, `FockState`, `BosonicMps`, `WindowSampler`, exact GBS & boson samplers, automatic `plan_circuit`), and mixed-radix qubit–qumode `HybridState`.
-- **Drop-in interop & autodiff:** convert Qiskit (`QuantumCircuit`, `SparsePauliOp`, Aer `NoiseModel`) and PennyLane (`QNode`, tapes, templates with symbolic parameters, observables), differentiate directly inside JAX (`jit`/`grad`/`jacrev`/`vmap`) and PyTorch (`autograd`), or import/export OpenQASM 3.
+- **Fast out of the box:** 3–9× faster than Qiskit Aer on CPU statevectors, 8–75× faster than PennyLane 2.0 on statevectors & adjoint gradients, 18–460× faster on dynamic circuits, up to 2× faster than raw C++ Stim on noisy Clifford sampling, and 211–269× faster on Ross–Selinger `gridsynth`.
+- **Vendor-neutral GPU:** Vulkan 1.2 compute shaders across NVIDIA, AMD, Intel, and Apple Silicon (MoltenVK) with full 4-dtype CPU parity (`complex128`, `complex64`, `float64`/`real`, `float32`). No CUDA or ROCm install needed.
+- **Write once, pick an engine:** one `Circuit`, `Operator` / `PauliSum`, and `NoiseModel` across statevectors, GPU, density matrices, MPS/DMRG/TDVP, and stabilizers — plus a full continuous-variable (qumode) & qubit–qumode hybrid suite.
+- **Drop-in interop & autodiff:** Qiskit, PennyLane (preserving symbolic parameters), OpenQASM 3, JAX (`jit`/`grad`/`jacrev`/`vmap`), and PyTorch (`autograd`).
 
 ---
 
@@ -98,18 +98,19 @@ fn main() {
 
 ## Choosing an Engine
 
-All discrete engines share the same `Circuit` and `Operator` / `PauliSum` types (little-endian site ordering, matching Qiskit), so you can write one circuit and run it on `Statevector`, `MPS`, or compile to hardware OpenQASM 3 with minimal code changes.
+All discrete engines share the same `Circuit` (qubits or mixed `dims`), `Operator` / `PauliSum`, and `NoiseModel` (little-endian ordering, matching Qiskit). Write one circuit, run it noiseless or noisy (`run(..., noise=)` / `sample_circuit(..., noise=)`) on any engine, estimate FTQC resources (`estimate_resources()`), or compile to OpenQASM 3 / Clifford+T (`optimize(basis="cx" | "clifford+t")`).
 
-| What you need | Engine | Highlights & scale |
+| What you need | Engine | Highlights |
 |---|---|---|
-| **Exact circuits (CPU)** | `Statevector` | Unified qubit (`d = 2` SIMD/cache-blocked/gate-fused, `dtype="complex"`/`"real"`/`"complex64"`/`"float32"`) and mixed-dimension qudit (`Statevector([2, 3, 4])`, automatic real `f64` fast-path) engine. Supports `Operator`/`PauliSum`/`MPO` expectations, matrix-free Lanczos `ground_state`, Krylov `evolve`, exact single-pass adjoint `expectation_gradient`, dynamic `measure`/`reset`/`if_test` trajectories, and `apply_kraus`. |
-| **Large exact circuits (GPU)** | `GpuStatevector` | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon via MoltenVK), bounded only by VRAM (64-bit chunked buffer addressing, no artificial qubit cap). Full CPU dtype parity: `"complex128"`, `"complex64"`, `"float64"`/`"real"`, and `"float32"` (4 B/amp). Runs gates, expectations, sampling, `apply_pauli_sum`, adjoint gradients, and exact `exp(-iHt)` on GPU. |
-| **Fixed particle / spin / charge** | `SectorStatevector` | Stores only basis states matching fixed Hamming-weight constraints (`SectorBasis`), rejecting any operation that leaves the sector. |
-| **Noise & mixed states** | `DensityMatrix` | Exact Kraus channels (depolarizing, amplitude/phase damping, Pauli, custom) and per-gate `NoiseModel`s (matches Qiskit Aer and runs 1.3–4.2× faster). For larger qubit counts, run the same `NoiseModel` (plus readout error) on `Statevector` as quantum trajectories. |
-| **Many-body open chains** | `MPS` | Unified qubit (`d = 2`, TEBD, TDVP, DMRG, post-selection `project`, conserved `U(1)`/`Zₙ` charges, Vulkan FP64 GPU sweeps) and mixed-dimension qudit (`MPS([2, 3, 4])`, sparse CSR MPO contractions, auto 2-site vs GSE-1-site DMRG/TDVP, `tdvp_step`, zip-up `apply_mpo`, `local_probabilities`, parallel Ferris–Vidal sampling) engine. |
-| **Many-qubit closed rings** | `PeriodicMPS` | Periodic-trace MPS on closed rings with direct `(n-1, 0)` seam gates, Pippan–White–Evertz compressed periodic DMRG, time-reversible periodic TDVP, TEBD, conserved `U(1)`/`Zₙ` charges, and optional Vulkan FP64 GPU sweeps. |
-| **Clifford & QEC circuits** | `StabilizerState` | Thousands of qubits via bit-sliced Aaronson–Gottesman CHP tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout error). Matches or beats raw C++ Stim at 500–1,000 qubits and runs 2× faster than Stim on noisy circuits. |
-| **Operators & hardware / FTQC** | `Operator` + `Circuit` | Define mixed-dimension operators once with `Operator.from_terms(dims, ...)`; compile lazily to sparse `MPO` or Binary/Gray `PauliSum`; estimate FTQC resources (`estimate_resources(eps)`); lower to `{CX, 1Q}` OpenQASM 3 or Clifford+T (`basis="clifford+t"`, pure-Rust Ross–Selinger `gridsynth`). |
+| **Exact circuits (CPU)** | `Statevector` | Qubits (`complex128`/`complex64`/`float64`/`float32`, SIMD & gate-fused) and mixed-dimension qudits (`Statevector([2, 3, 4])`). Adjoint gradients, Krylov `evolve`, Lanczos `ground_state`, dynamic circuits, and noisy trajectories. |
+| **Large exact circuits (GPU)** | `GpuStatevector` | Any Vulkan 1.2 GPU (NVIDIA, AMD, Intel, Apple Silicon), bounded only by VRAM (64-bit chunking) across all 4 CPU dtypes. Gates, expectations, sampling, gradients, `evolve`, and noisy trajectories on GPU. |
+| **Fixed particle / spin / charge** | `SectorStatevector` | Stores only basis states matching fixed Hamming-weight constraints (`SectorBasis`), rejecting sector-leaving ops. |
+| **Exact mixed states** | `DensityMatrix` | Exact Kraus channels and `NoiseModel`s (1.3–4.2× faster than Aer). Above ~14 qubits, pass the same `NoiseModel` to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState`. |
+| **Many-body open chains** | `MPS` | Qubits or mixed `dims` (`MPS([2, 3, 4])`): DMRG, TDVP, TEBD, conserved `U(1)`/`Zₙ` charges, gradients, noisy trajectories, and Vulkan FP64 GPU sweeps. |
+| **Many-qubit closed rings** | `PeriodicMPS` | Closed-ring MPS with `(n-1, 0)` seam gates, compressed periodic DMRG, TDVP, TEBD, conserved charges, and Vulkan FP64 GPU sweeps. |
+| **Clifford circuits** | `StabilizerState` | Thousands of qubits via bit-sliced CHP tableau + 256-shot SIMD noisy Pauli-frame sampler (Pauli mixtures + asymmetric readout). Matches or beats raw C++ Stim at 500–1,000q and runs 2× faster on noisy circuits. |
+
+Continuous-variable (qumode) engines (`GaussianState`, `GaussianMixture`, `FixedNFockState`, `FockState`, `BosonicMps`, `WindowSampler`, GBS & boson samplers) and qubit–qumode `HybridState` are documented in the [Qumodes & Hybrids guide](https://aethar01.github.io/ketrs/guides/qumodes/).
 
 ---
 
@@ -134,9 +135,9 @@ state = ketrs.Statevector.from_circuit(circ)
 print(state.expectation(["ZZZ", "XXX"]))  # [0. 1.]
 ```
 
-`from_qiskit` preserves parametric circuits, `PauliEvolutionGate`s (applied directly as native Pauli rotations), multi-controlled gates (`ccx`, `mcx`, `cswap`, …), measurements, resets, and dynamic control flow (`if_test`, `while_loop`, `for_loop`, `store`), automatically decomposing any other custom gate through its Qiskit definition.
+`from_qiskit` preserves parameters, `PauliEvolutionGate`, multi-controlled gates, measurements, resets, and dynamic control flow (`if_test`, `while_loop`, `for_loop`, `store`).
 
-PennyLane circuits, QNodes, templates (e.g. `StronglyEntanglingLayers`), and observables convert with `ketrs.pennylane.from_pennylane` — preserving symbolic/trainable parameters, shared parameters, and affine expressions:
+PennyLane QNodes, tapes, templates, and observables convert with `ketrs.pennylane.from_pennylane`, preserving symbolic parameters and affine expressions:
 
 ```python
 import pennylane as qml
@@ -279,9 +280,9 @@ sector = ketrs.SectorBasis(n_qubits=12, constraints=[(range(12), 6)])  # half fi
 
 Need a general sparse Hermitian operator that isn't compact as a Pauli sum? Pass a `ketrs.SparseOperator.from_scipy(csr_matrix)` anywhere `Statevector.expectation`, `apply_pauli_sum`, or `evolve` expects a Hamiltonian.
 
-### 6. Noise models & dynamic circuits (mid-circuit measurement)
+### 6. Noise models & dynamic circuits
 
-Run exact noisy density matrices, or quantum trajectories on statevectors for more qubits (including readout error and `ketrs.qiskit.noise_model_from_aer`):
+Pass the same `NoiseModel` to `DensityMatrix` (exact mixed state) or as quantum trajectories to `Statevector`, `GpuStatevector`, `MPS`, or `StabilizerState` (`ketrs.qiskit.noise_model_from_aer` also converts Aer models):
 
 ```python
 import ketrs
@@ -300,7 +301,7 @@ rho.run(bell, noise=noise)
 ideal = ketrs.Statevector.from_circuit(bell)
 print(f"Fidelity: {rho.fidelity(ideal):.4f}, Purity: {rho.purity():.4f}")
 
-# Quantum trajectories with mid-circuit measurement & classical feedback
+# Dynamic circuit with mid-circuit measurement & classical feedback
 dyn = ketrs.Circuit(2, 2).h(0).measure(0, 0)
 dyn.if_test(0, 1, ketrs.Circuit(2, 2).x(1))
 dyn.measure(1, 1)
@@ -309,7 +310,7 @@ counts = ketrs.Statevector(2, seed=0).sample_circuit(dyn, shots=1000, noise=nois
 print("Noisy trajectory counts:", counts)
 ```
 
-Circuits also support `reset`, `while_loop`, `for_loop`, `break_loop`/`continue_loop`, `assign`, and arbitrary classical expressions (`if_expr`) across every engine.
+Circuits support `reset`, `while_loop`, `for_loop`, `break_loop`/`continue_loop`, `assign`, and arbitrary classical expressions (`if_expr`) across every engine.
 
 ### 7. Many-qubit chains & rings with MPS, DMRG, TDVP & symmetries
 
@@ -360,9 +361,9 @@ sym_mps = ketrs.MPS.from_circuit(neel, max_bond=64).with_charges([charge])
 
 For periodic rings, swap `ketrs.MPS` for `ketrs.PeriodicMPS`. It supports the same `dmrg`, `tdvp`, `tebd`, `with_charges`, `expectation`, `project`, `sample_counts`, and `gpu = True` workflow.
 
-### 8. Thousands of Clifford qubits & noisy QEC sampling (`StabilizerState`)
+### 8. Thousands of Clifford qubits (`StabilizerState`)
 
-Run large Clifford circuits and noisy Pauli-frame sampling (256-shot SIMD bit-sliced propagation) at Stim speed:
+Run large Clifford circuits and noisy 256-shot SIMD Pauli-frame sampling (for any number of classical bits):
 
 ```python
 import ketrs
@@ -376,17 +377,16 @@ for q in range(n - 1):
 stab = ketrs.StabilizerState.from_circuit(ghz)
 print("⟨Z_0 Z_999⟩ =", stab.expectation("Z" + "I" * (n - 2) + "Z"))  # 1.0
 
-# Noisy 256-shot SIMD Pauli-frame sampling (measure up to 64 classical bits)
+# Noisy 256-shot SIMD Pauli-frame sampling (arbitrary classical bit count)
 noise = ketrs.NoiseModel(
     one_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=1),
     two_qubit=ketrs.Channel.depolarizing(0.001, n_qubits=2),
     readout=(0.005, 0.005),
 )
-ghz_meas = ketrs.Circuit(100, 16).h(0)
+ghz_meas = ketrs.Circuit(100, 100).h(0)
 for q in range(99):
     ghz_meas.cx(q, q + 1)
-for q in range(16):
-    ghz_meas.measure(q, q)
+ghz_meas.measure_all()
 
 counts = ketrs.StabilizerState(100, seed=0).sample_circuit(ghz_meas, shots=10_000, noise=noise)
 ```

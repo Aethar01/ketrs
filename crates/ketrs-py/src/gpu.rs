@@ -1,7 +1,8 @@
 //! Python bindings for GPU statevectors.
 
+use super::density::PyNoiseModel;
 use super::{
-    Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State, clbit_counts,
+    Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State, clbit_string_counts,
     extract_params_input, grads_to_array3, is_writeable, matrix_to_array2, maybe_lower_circuit,
     rng_from_seed, to_py_err,
 };
@@ -239,16 +240,24 @@ impl PyGpuStatevector {
         )
     }
 
-    /// Apply `circuit`, which must have the same width. A circuit with
-    /// measurements, resets or classical control follows one random history
-    /// (using this state's generator) and returns its classical bits;
-    /// otherwise this returns None.
+    /// Apply `circuit`, which must have the same width, optionally with a
+    /// `NoiseModel` (quantum trajectory). Dynamic circuits return classical
+    /// bits; unitary circuits return None.
+    #[pyo3(signature = (circuit, noise=None))]
     fn run(
         &mut self,
         py: Python<'_>,
         circuit: PyRef<'_, PyCircuit>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Option<Vec<usize>>> {
         let (state, circ) = (&mut self.inner, &circuit.inner);
+        if let Some(noise) = noise {
+            let (nm, rng) = (&noise.inner, &mut self.rng);
+            let bits = py
+                .detach(|| state.run_noisy_trajectory(circ, nm, rng))
+                .map_err(to_py_err)?;
+            return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
+        }
         if circ.is_unitary() {
             py.detach(|| state.run(circ)).map_err(to_py_err)?;
             return Ok(None);
@@ -260,21 +269,29 @@ impl PyGpuStatevector {
         Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
-    /// Run `circuit` from this state `shots` times and count the final
-    /// classical bits, as bitstrings with bit 0 rightmost (as in Qiskit's
-    /// counts). The state itself is unchanged.
+    /// Run `circuit` from this state `shots` times (optionally with `noise`)
+    /// and count the final classical bits, as bitstrings with bit 0 rightmost
+    /// (as in Qiskit's counts). Works for any number of classical bits.
+    /// The state itself is unchanged.
+    #[pyo3(signature = (circuit, shots, noise=None))]
     fn sample_circuit<'py>(
         &mut self,
         py: Python<'py>,
         circuit: PyRef<'_, PyCircuit>,
         shots: usize,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (state, circ) = (&self.inner, &circuit.inner);
         let rng = &mut self.rng;
-        let counts = py
-            .detach(|| state.sample_circuit(circ, shots, rng))
-            .map_err(to_py_err)?;
-        clbit_counts(py, counts, circ.n_clbits())
+        let counts = match noise {
+            Some(noise) => {
+                let nm = &noise.inner;
+                py.detach(|| state.sample_noisy_counts(circ, nm, shots, rng))
+            }
+            None => py.detach(|| state.sample_circuit_counts(circ, shots, rng)),
+        }
+        .map_err(to_py_err)?;
+        clbit_string_counts(py, counts)
     }
 
     /// Download the amplitudes in the state's native dtype (`complex128`,

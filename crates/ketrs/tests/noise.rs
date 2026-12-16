@@ -152,3 +152,126 @@ fn noise_follows_classical_control() {
         );
     }
 }
+
+#[test]
+fn mps_and_gpu_noisy_trajectories_match_density_matrix() {
+    let mut circ = Circuit::with_clbits(2, 2);
+    circ.ry(0.9, 0)
+        .cx(0, 1)
+        .ry(0.5, 1)
+        .measure(0, 0)
+        .measure(1, 1);
+
+    let noise = NoiseModel {
+        one_qubit: Some(Channel::amplitude_damping(0.18).unwrap()),
+        two_qubit: Some(Channel::depolarizing(0.12, 2).unwrap()),
+        ..Default::default()
+    };
+
+    let mut pure_circ = Circuit::new(2);
+    pure_circ.ry(0.9, 0).cx(0, 1).ry(0.5, 1);
+    let mut rho = DensityMatrix::zero(2);
+    rho.run_noisy(&pure_circ, &noise).unwrap();
+    let want = rho.probabilities();
+
+    let shots = 1500;
+    let mps_counts = ketrs::Mps::zero(2, ketrs::MpsOptions::default())
+        .sample_noisy_counts(&circ, &noise, shots, &mut StdRng::seed_from_u64(11))
+        .unwrap();
+    for (idx, &w) in want.iter().enumerate() {
+        let key = format!("{idx:02b}");
+        let got = *mps_counts.get(&key).unwrap_or(&0) as f64 / shots as f64;
+        assert!(
+            (got - w).abs() < 0.045,
+            "MPS noisy P({key}) = {got:.4} vs {w:.4}"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    if let Ok(ctx) = ketrs::GpuContext::new()
+        && let Ok(gpu) = ketrs::gpu::GpuStatevector::zero_with_precision(
+            &ctx,
+            2,
+            ketrs::gpu::GpuPrecision::Single,
+        )
+    {
+        let gpu_counts = gpu
+            .sample_noisy_counts(&circ, &noise, shots, &mut StdRng::seed_from_u64(13))
+            .unwrap();
+        for (idx, &w) in want.iter().enumerate() {
+            let key = format!("{idx:02b}");
+            let got = *gpu_counts.get(&key).unwrap_or(&0) as f64 / shots as f64;
+            assert!(
+                (got - w).abs() < 0.045,
+                "GPU noisy P({key}) = {got:.4} vs {w:.4}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_clbits_over_64_across_engines() {
+    // 70-round repeated measurement on 2 qubits (n_clbits = 70 > 64).
+    let rounds = 70;
+    let mut circ = Circuit::with_clbits(2, rounds);
+    for r in 0..rounds {
+        circ.reset(0).x(0).measure(0, r);
+    }
+    let all_ones = "1".repeat(rounds);
+
+    let sv_counts = Statevector::zero(2)
+        .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(1))
+        .unwrap();
+    assert_eq!(sv_counts.get(&all_ones), Some(&8));
+
+    let mps_counts = ketrs::Mps::zero(2, ketrs::MpsOptions::default())
+        .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(2))
+        .unwrap();
+    assert_eq!(mps_counts.get(&all_ones), Some(&8));
+
+    let stab_counts = ketrs::StabilizerState::zero(2)
+        .sample_circuit_counts(&circ, 32, &mut StdRng::seed_from_u64(3))
+        .unwrap();
+    assert_eq!(stab_counts.get(&all_ones), Some(&32));
+
+    // 100-qubit GHZ on StabilizerState with all 100 qubits measured (both noiseless and noisy).
+    let n = 100;
+    let mut ghz = Circuit::with_clbits(n, n);
+    ghz.h(0);
+    for q in 0..n - 1 {
+        ghz.cx(q, q + 1);
+    }
+    ghz.measure_all();
+    let ghz_counts = ketrs::StabilizerState::zero(n)
+        .sample_circuit_counts(&ghz, 512, &mut StdRng::seed_from_u64(4))
+        .unwrap();
+    assert_eq!(ghz_counts.values().sum::<usize>(), 512);
+    for key in ghz_counts.keys() {
+        assert_eq!(key.len(), n);
+        assert!(key.chars().all(|c| c == '0') || key.chars().all(|c| c == '1'));
+    }
+
+    let noise = NoiseModel {
+        readout: Some([0.05, 0.05]),
+        ..Default::default()
+    };
+    let noisy_counts = ketrs::StabilizerState::zero(n)
+        .sample_noisy_counts(&ghz, &noise, 512, &mut StdRng::seed_from_u64(5))
+        .unwrap();
+    assert_eq!(noisy_counts.values().sum::<usize>(), 512);
+    assert!(noisy_counts.keys().all(|k| k.len() == n));
+
+    #[cfg(feature = "gpu")]
+    if let Ok(ctx) = ketrs::GpuContext::new()
+        && let Ok(gpu) = ketrs::gpu::GpuStatevector::zero_with_precision(
+            &ctx,
+            2,
+            ketrs::gpu::GpuPrecision::Single,
+        )
+    {
+        let gpu_counts = gpu
+            .sample_circuit_counts(&circ, 8, &mut StdRng::seed_from_u64(6))
+            .unwrap();
+        assert_eq!(gpu_counts.get(&all_ones), Some(&8));
+    }
+}

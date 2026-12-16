@@ -157,6 +157,56 @@ pub(crate) fn run_trajectory<E: Trajectory, R: Rng>(
     Ok(clbits)
 }
 
+/// Outcome key for classical bitstrings of arbitrary width.
+/// Uses a zero-allocation `u64` when `n_clbits <= 64` and packed little-endian
+/// `u64` words otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BitKey {
+    Small(u64),
+    Wide(Box<[u64]>),
+}
+
+impl BitKey {
+    pub(crate) fn from_clbits(clbits: &[bool]) -> Self {
+        if clbits.len() <= 64 {
+            BitKey::Small(pack_bits(clbits))
+        } else {
+            let mut words = vec![0u64; clbits.len().div_ceil(64)].into_boxed_slice();
+            for (c, &b) in clbits.iter().enumerate() {
+                if b {
+                    words[c >> 6] |= 1u64 << (c & 63);
+                }
+            }
+            BitKey::Wide(words)
+        }
+    }
+
+    pub(crate) fn to_bitstring(&self, n_clbits: usize) -> String {
+        let mut s = String::with_capacity(n_clbits);
+        match self {
+            BitKey::Small(bits) => {
+                for c in (0..n_clbits).rev() {
+                    s.push(if (bits >> c) & 1 == 1 { '1' } else { '0' });
+                }
+            }
+            BitKey::Wide(words) => {
+                for c in (0..n_clbits).rev() {
+                    let bit = (words[c >> 6] >> (c & 63)) & 1;
+                    s.push(if bit == 1 { '1' } else { '0' });
+                }
+            }
+        }
+        s
+    }
+
+    fn as_u64(&self) -> u64 {
+        match self {
+            BitKey::Small(v) => *v,
+            BitKey::Wide(_) => unreachable!("as_u64 only called when n_clbits <= 64"),
+        }
+    }
+}
+
 /// Run `circuit` from `engine`'s state `shots` times, counting each final
 /// value of the classical bits (classical bit 0 least significant).
 pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
@@ -168,9 +218,36 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
     check_runnable(engine, circuit)?;
     if circuit.n_clbits() > 64 {
         return Err(Error::InvalidArgument(
-            "counting outcomes needs at most 64 classical bits".into(),
+            "u64 outcome counts need at most 64 classical bits; use sample_circuit_counts for arbitrary width".into(),
         ));
     }
+    let keys = sample_circuit_keys(engine, circuit, shots, rng)?;
+    Ok(keys.into_iter().map(|(k, v)| (k.as_u64(), v)).collect())
+}
+
+/// Run `circuit` from `engine`'s state `shots` times, returning bitstring
+/// counts (`bit 0` rightmost) for any number of classical bits.
+pub(crate) fn sample_circuit_counts<E: Trajectory, R: Rng>(
+    engine: &E,
+    circuit: &Circuit,
+    shots: usize,
+    rng: &mut R,
+) -> Result<BTreeMap<String, usize>, Error> {
+    let n_clbits = circuit.n_clbits();
+    let keys = sample_circuit_keys(engine, circuit, shots, rng)?;
+    Ok(keys
+        .into_iter()
+        .map(|(k, v)| (k.to_bitstring(n_clbits), v))
+        .collect())
+}
+
+fn sample_circuit_keys<E: Trajectory, R: Rng>(
+    engine: &E,
+    circuit: &Circuit,
+    shots: usize,
+    rng: &mut R,
+) -> Result<BTreeMap<BitKey, usize>, Error> {
+    check_runnable(engine, circuit)?;
     let mut counts = BTreeMap::new();
     if shots == 0 {
         return Ok(counts);
@@ -189,7 +266,7 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
                 }
                 let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
                 top_level(follow(&mut state, &pieces, &mut clbits, &mut shot_rng)?)?;
-                *counts.entry(pack_bits(&clbits)).or_insert(0) += 1;
+                *counts.entry(BitKey::from_clbits(&clbits)).or_insert(0) += 1;
             }
             return Ok(counts);
         }
@@ -199,14 +276,14 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
                 || {
                     (
                         None::<(E, Vec<bool>)>,
-                        Ok::<BTreeMap<u64, usize>, Error>(BTreeMap::new()),
+                        Ok::<BTreeMap<BitKey, usize>, Error>(BTreeMap::new()),
                     )
                 },
                 |(mut buf, mut res), shot| {
                     if res.is_err() {
                         return (buf, res);
                     }
-                    let step: Result<u64, Error> = (|| {
+                    let step: Result<BitKey, Error> = (|| {
                         let (state, clbits) = match &mut buf {
                             Some((state, clbits)) => {
                                 state.copy_from(engine)?;
@@ -222,7 +299,7 @@ pub(crate) fn sample_circuit<E: Trajectory, R: Rng>(
                         };
                         let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
                         top_level(follow(state, &pieces, clbits, &mut shot_rng)?)?;
-                        Ok(pack_bits(clbits))
+                        Ok(BitKey::from_clbits(clbits))
                     })();
                     match step {
                         Ok(bits) => {
@@ -418,13 +495,13 @@ fn branch<E: Trajectory, R: Rng>(
     frames: &mut Vec<Frame<'_>>,
     tail: usize,
     mut shots: usize,
-    counts: &mut BTreeMap<u64, usize>,
+    counts: &mut BTreeMap<BitKey, usize>,
     rng: &mut R,
 ) -> Result<(), Error> {
     loop {
         let top_level = frames.len() == 1;
         let Some(frame) = frames.last_mut() else {
-            *counts.entry(pack_bits(clbits)).or_insert(0) += shots;
+            *counts.entry(BitKey::from_clbits(clbits)).or_insert(0) += shots;
             return Ok(());
         };
         if frame.next == frame.pieces.len() {
@@ -620,7 +697,7 @@ fn sample_tail<E: Trajectory, R: Rng>(
     clbits: &[bool],
     rest: &[Piece<'_>],
     shots: usize,
-    counts: &mut BTreeMap<u64, usize>,
+    counts: &mut BTreeMap<BitKey, usize>,
     rng: &mut R,
 ) -> Result<bool, Error> {
     let mut qubits = Vec::new();
@@ -656,7 +733,7 @@ fn sample_tail<E: Trajectory, R: Rng>(
                 _ => unreachable!("checked above"),
             }
         }
-        *counts.entry(pack_bits(&bits)).or_insert(0) += n;
+        *counts.entry(BitKey::from_clbits(&bits)).or_insert(0) += n;
     }
     Ok(true)
 }

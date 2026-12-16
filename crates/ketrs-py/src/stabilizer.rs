@@ -1,8 +1,8 @@
 //! Python bindings for [`StabilizerState`].
 
 use super::{
-    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_counts, rng_from_seed,
-    to_py_err,
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_counts,
+    clbit_string_counts, rng_from_seed, to_py_err,
 };
 use crate::density::PyNoiseModel;
 use ketrs::StabilizerState;
@@ -81,11 +81,34 @@ impl PyStabilizerState {
         self.copy(None)
     }
 
-    /// Apply a unitary bound Clifford `circuit` in place.
-    fn run(&mut self, py: Python<'_>, circuit: PyRef<'_, PyCircuit>) -> PyResult<()> {
+    /// Apply a bound Clifford `circuit` in place, optionally with Pauli
+    /// `noise`. Dynamic circuits return classical bits; unitary circuits
+    /// return None.
+    #[pyo3(signature = (circuit, noise=None))]
+    fn run(
+        &mut self,
+        py: Python<'_>,
+        circuit: PyRef<'_, PyCircuit>,
+        noise: Option<PyRef<'_, PyNoiseModel>>,
+    ) -> PyResult<Option<Vec<usize>>> {
         let state = &mut self.inner;
         let circ = &circuit.inner;
-        py.detach(|| state.run(circ)).map_err(to_py_err)
+        if let Some(noise) = noise {
+            let (nm, rng) = (&noise.inner, &mut self.rng);
+            let bits = py
+                .detach(|| state.run_noisy_trajectory(circ, nm, rng))
+                .map_err(to_py_err)?;
+            return Ok((!circ.is_unitary()).then(|| bits.into_iter().map(usize::from).collect()));
+        }
+        if circ.is_unitary() {
+            py.detach(|| state.run(circ)).map_err(to_py_err)?;
+            return Ok(None);
+        }
+        let rng = &mut self.rng;
+        let bits = py
+            .detach(|| state.run_trajectory(circ, rng))
+            .map_err(to_py_err)?;
+        Ok(Some(bits.into_iter().map(usize::from).collect()))
     }
 
     /// Measure `qubit` in the computational basis, collapsing in place.
@@ -212,34 +235,9 @@ impl PyStabilizerState {
 
     /// Run `circuit` (which may measure, reset, and branch) following one random
     /// history, optionally with Pauli `noise`. Returns the classical bits.
-    #[pyo3(signature = (circuit, noise=None, seed=None))]
-    fn run_trajectory(
-        &mut self,
-        py: Python<'_>,
-        circuit: PyRef<'_, PyCircuit>,
-        noise: Option<PyRef<'_, PyNoiseModel>>,
-        seed: Option<u64>,
-    ) -> PyResult<Vec<bool>> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
-        let state = &mut self.inner;
-        let circ = &circuit.inner;
-        let noise_ref = noise.as_ref().map(|n| &n.inner);
-        py.detach(|| match noise_ref {
-            Some(nm) => state.run_noisy_trajectory(circ, nm, rng),
-            None => state.run_trajectory(circ, rng),
-        })
-        .map_err(to_py_err)
-    }
-
     /// Run `circuit` `shots` times from this state (unchanged), optionally with
-    /// Pauli `noise`, returning `{bitstring: count}` (classical bit 0 rightmost).
+    /// Pauli `noise`, returning `{bitstring: count}` (classical bit 0 rightmost)
+    /// for any number of classical bits.
     #[pyo3(signature = (circuit, shots, noise=None, seed=None))]
     fn sample_circuit<'py>(
         &mut self,
@@ -259,15 +257,14 @@ impl PyStabilizerState {
         };
         let state = &self.inner;
         let circ = &circuit.inner;
-        let n_clbits = circ.n_clbits();
         let noise_ref = noise.as_ref().map(|n| &n.inner);
         let counts = py
             .detach(|| match noise_ref {
-                Some(nm) => state.sample_noisy(circ, nm, shots, rng),
-                None => state.sample_circuit(circ, shots, rng),
+                Some(nm) => state.sample_noisy_counts(circ, nm, shots, rng),
+                None => state.sample_circuit_counts(circ, shots, rng),
             })
             .map_err(to_py_err)?;
-        clbit_counts(py, counts, n_clbits)
+        clbit_string_counts(py, counts)
     }
 
     fn __repr__(&self) -> String {

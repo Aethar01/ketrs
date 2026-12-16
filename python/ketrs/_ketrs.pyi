@@ -824,7 +824,11 @@ class StabilizerState:
     def copy(self, seed: int | None = None) -> StabilizerState: ...
     def __copy__(self) -> StabilizerState: ...
     def __deepcopy__(self, memo: object) -> StabilizerState: ...
-    def run(self, circuit: Circuit) -> None: ...
+    def run(
+        self,
+        circuit: Circuit,
+        noise: NoiseModel | None = None,
+    ) -> list[int] | None: ...
     def measure(self, qubit: int, seed: int | None = None) -> bool: ...
     def reset(self, qubit: int, seed: int | None = None) -> None: ...
     def probability_one(self, qubit: int) -> float: ...
@@ -837,12 +841,6 @@ class StabilizerState:
     def to_statevector(self) -> Statevector: ...
     def sample(self, shots: int, seed: int | None = None) -> NDArray[np.uint64]: ...
     def sample_counts(self, shots: int, seed: int | None = None) -> dict[str, int]: ...
-    def run_trajectory(
-        self,
-        circuit: Circuit,
-        noise: NoiseModel | None = None,
-        seed: int | None = None,
-    ) -> list[bool]: ...
     def sample_circuit(
         self,
         circuit: Circuit,
@@ -1421,12 +1419,20 @@ class MPS:
         """Single TDVP step `exp(-i H dt)` (for time-dependent ramps `H(t)`)."""
         ...
 
-    def run(self, circuit: Circuit) -> list[int] | None:
-        """Apply `circuit` in place. Returns classical outcomes if non-unitary, else `None`."""
+    def run(self, circuit: Circuit, noise: NoiseModel | None = None) -> list[int] | None:
+        """Apply `circuit` in place, optionally with a `NoiseModel` (qubit MPS).
+
+        Returns classical outcomes if non-unitary, else `None`.
+        """
         ...
 
-    def sample_circuit(self, circuit: Circuit, shots: int) -> dict[Any, int]:
-        """Run `circuit` `shots` times from this MPS (unchanged) and return outcome counts."""
+    def sample_circuit(
+        self,
+        circuit: Circuit,
+        shots: int,
+        noise: NoiseModel | None = None,
+    ) -> dict[Any, int]:
+        """Run `circuit` `shots` times from this MPS (unchanged), optionally with `noise`, and return outcome counts."""
         ...
 
     @overload
@@ -1848,12 +1854,17 @@ class GpuStatevector:
         ...
 
     def __repr__(self) -> str: ...
-    def run(self, circuit: Circuit) -> list[int] | None:
-        """Apply `circuit` on the GPU. Returns classical bits if non-unitary, else `None`."""
+    def run(self, circuit: Circuit, noise: NoiseModel | None = None) -> list[int] | None:
+        """Apply `circuit` on the GPU, optionally with a `NoiseModel`. Returns classical bits if non-unitary, else `None`."""
         ...
 
-    def sample_circuit(self, circuit: Circuit, shots: int) -> dict[str, int]:
-        """Run `circuit` `shots` times from this GPU state (unchanged) and return bitstring counts."""
+    def sample_circuit(
+        self,
+        circuit: Circuit,
+        shots: int,
+        noise: NoiseModel | None = None,
+    ) -> dict[str, int]:
+        """Run `circuit` `shots` times from this GPU state (unchanged), optionally with `noise`, and return bitstring counts."""
         ...
 
     def amplitudes(

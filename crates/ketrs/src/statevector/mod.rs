@@ -11,7 +11,7 @@ pub(crate) mod hamiltonian;
 pub(crate) mod kernels;
 pub(crate) mod krylov;
 mod measure;
-mod noise;
+pub(crate) mod noise;
 pub(crate) mod shots;
 mod sparse;
 
