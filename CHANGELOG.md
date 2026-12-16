@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (Unreleased)
+## 0.4.0 (2026-12-16)
 
 ### Stabilizer / Clifford Engine (`StabilizerState`)
 
