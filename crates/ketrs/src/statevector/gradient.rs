@@ -9,8 +9,8 @@
 //! parameter's gradient for about two circuit runs and three statevectors of
 //! memory, however many parameters there are.
 
-use super::hamiltonian::{CompiledPauliSum, Imaginary, chunked_sum};
-use super::kernels::{CACHE_BLOCK_QUBITS, Local, Prepared, Tile};
+use super::hamiltonian::{CompiledPauliSum, DiagonalStorage, Imaginary, chunked_sum};
+use super::kernels::{CACHE_BLOCK_QUBITS, Local, Prepared, Tile, TileOrder};
 use super::krylov::dot;
 use super::{DenseState, fuses};
 use crate::circuit::{Circuit, Operation};
@@ -101,85 +101,59 @@ impl Generator {
         let aligned = len.is_power_of_two() && start.is_multiple_of(len);
 
         if aligned {
+            let lam = &lambda[start..end];
+            let ps = &psi[start..end];
             // Identity inside the range (e.g. a Z or Phase generator localised
             // to a tile that does not contain its qubit).
             if self.controls == 0 && m.x == 0 && m.z == 0 {
-                return slice_dot(&lambda[start..end], &psi[start..end]);
+                return slice_dot(lam, ps);
             }
             // Uncontrolled 1-qubit X generator: controls == 0, x == 2^q, z == 0.
             if self.controls == 0 && m.z == 0 && m.x.is_power_of_two() {
                 let stride = m.x;
-                if stride < len {
-                    let mut acc = T::ZERO;
-                    for (lc, pc) in lambda[start..end]
-                        .chunks_exact(2 * stride)
-                        .zip(psi[start..end].chunks_exact(2 * stride))
-                    {
-                        let (llo, lhi) = lc.split_at(stride);
-                        let (plo, phi) = pc.split_at(stride);
-                        acc += slice_dot(llo, phi) + slice_dot(lhi, plo);
-                    }
-                    return acc;
-                }
-                let other = start ^ stride;
-                return slice_dot(&lambda[start..end], &psi[other..other + len]);
+                return if stride < len {
+                    strided_dot(lam, ps, stride, |llo, lhi, plo, phi| {
+                        slice_dot(llo, phi) + slice_dot(lhi, plo)
+                    })
+                } else {
+                    let other = start ^ stride;
+                    slice_dot(lam, &psi[other..other + len])
+                };
             }
             // Uncontrolled 1-qubit Y generator: controls == 0, x == z == 2^q.
             if self.controls == 0 && m.x == m.z && m.x.is_power_of_two() {
                 let stride = m.x;
-                if stride < len {
-                    let mut acc = T::ZERO;
-                    for (lc, pc) in lambda[start..end]
-                        .chunks_exact(2 * stride)
-                        .zip(psi[start..end].chunks_exact(2 * stride))
-                    {
-                        let (llo, lhi) = lc.split_at(stride);
-                        let (plo, phi) = pc.split_at(stride);
-                        acc += slice_dot(lhi, plo) - slice_dot(llo, phi);
-                    }
-                    return acc;
-                }
-                let other = start ^ stride;
-                let s = slice_dot(&lambda[start..end], &psi[other..other + len]);
-                return if (start & stride) == 0 { -s } else { s };
+                return if stride < len {
+                    strided_dot(lam, ps, stride, |llo, lhi, plo, phi| {
+                        slice_dot(lhi, plo) - slice_dot(llo, phi)
+                    })
+                } else {
+                    let other = start ^ stride;
+                    let s = slice_dot(lam, &psi[other..other + len]);
+                    if (start & stride) == 0 { -s } else { s }
+                };
             }
             // Uncontrolled 1-qubit Z generator: controls == 0, x == 0, z == 2^q.
             if self.controls == 0 && m.x == 0 && m.z.is_power_of_two() {
                 let stride = m.z;
-                if stride < len {
-                    let mut acc = T::ZERO;
-                    for (lc, pc) in lambda[start..end]
-                        .chunks_exact(2 * stride)
-                        .zip(psi[start..end].chunks_exact(2 * stride))
-                    {
-                        let (llo, lhi) = lc.split_at(stride);
-                        let (plo, phi) = pc.split_at(stride);
-                        acc += slice_dot(llo, plo) - slice_dot(lhi, phi);
-                    }
-                    return acc;
-                }
-                let s = slice_dot(&lambda[start..end], &psi[start..end]);
-                return if (start & stride) != 0 { -s } else { s };
+                return if stride < len {
+                    strided_dot(lam, ps, stride, |llo, lhi, plo, phi| {
+                        slice_dot(llo, plo) - slice_dot(lhi, phi)
+                    })
+                } else {
+                    let s = slice_dot(lam, ps);
+                    if (start & stride) != 0 { -s } else { s }
+                };
             }
             // Uncontrolled 1-qubit Phase generator: x == 0, z == 0, controls == 2^q.
             if m.x == 0 && m.z == 0 && self.controls.is_power_of_two() {
                 let stride = self.controls;
-                if stride < len {
-                    let mut acc = T::ZERO;
-                    for (lc, pc) in lambda[start..end]
-                        .chunks_exact(2 * stride)
-                        .zip(psi[start..end].chunks_exact(2 * stride))
-                    {
-                        let (_, lhi) = lc.split_at(stride);
-                        let (_, phi) = pc.split_at(stride);
-                        acc += slice_dot(lhi, phi);
-                    }
-                    return acc;
-                }
-                return if (start & stride) == 0 {
+                return if stride < len {
+                    strided_dot(lam, ps, stride, |_, lhi, _, phi| slice_dot(lhi, phi))
+                } else if (start & stride) == 0 {
                     T::ZERO
                 } else {
-                    slice_dot(&lambda[start..end], &psi[start..end])
+                    slice_dot(lam, ps)
                 };
             }
         }
@@ -307,28 +281,39 @@ fn backward_steps<T: Scalar>(circuit: &Circuit, bound: &Circuit) -> Result<Vec<S
 /// Lookahead window for commuting tile scheduling in adjoint sweeps.
 const SWEEP_LOOKAHEAD: usize = 64;
 
-/// Run `steps` on ψ and λ, accumulating overlaps into `gradient`. Runs of
-/// commuting steps on few enough qubits go tile by tile (see [`Tile`]), so
-/// each tile of both vectors stays in cache while every gate and overlap in
-/// the batch passes over it.
-fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient: &mut [f64]) {
-    let mut record = |terms: &[(usize, f64)], overlap: C64| {
-        for &(parameter, scale) in terms {
-            gradient[parameter] += scale * overlap.im;
-        }
-    };
-    let n_qubits = psi.len().trailing_zeros() as usize;
-    // Below TILE_QUBITS + 1, Tile::cover always returns None; skip scheduling
+/// Target state and gradient accumulators for an adjoint backward sweep.
+trait SweepTarget<T: Scalar> {
+    fn apply_step(&mut self, step: &Step<T>);
+    fn apply_tile(&mut self, tile: &Tile, local: &[TileStep<T>], overlap_terms: &[&[(usize, f64)]]);
+}
+
+#[inline]
+fn record_terms(gradient: &mut [f64], terms: &[(usize, f64)], overlap: C64) {
+    for &(parameter, scale) in terms {
+        gradient[parameter] += scale * overlap.im;
+    }
+}
+
+fn add_overlap_sums(mut a: Vec<C64>, b: Vec<C64>) -> Vec<C64> {
+    for (ai, bi) in a.iter_mut().zip(b) {
+        *ai += bi;
+    }
+    a
+}
+
+/// Shared lookahead commuting-tile scheduler for single- and multi-observable
+/// adjoint backward sweeps.
+fn sweep_scheduled<T: Scalar>(
+    steps: &[Step<T>],
+    n_qubits: usize,
+    tile_bits: usize,
+    target: &mut impl SweepTarget<T>,
+) {
+    // Below tile_bits + 1, Tile::cover always returns None; skip scheduling
     // altogether so small-n sweeps stay O(steps).
-    if n_qubits <= TILE_QUBITS {
+    if n_qubits <= tile_bits {
         for step in steps {
-            match step {
-                Step::Overlap(g, terms) => record(terms, g.overlap(lambda, psi)),
-                Step::Apply(op) => {
-                    op.apply(psi);
-                    op.apply(lambda);
-                }
-            }
+            target.apply_step(step);
         }
         return;
     }
@@ -336,12 +321,13 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
     let mut pending: std::collections::VecDeque<usize> = (0..steps.len()).collect();
     let mut win_idx = Vec::with_capacity(SWEEP_LOOKAHEAD);
     let mut is_taken = [false; SWEEP_LOOKAHEAD];
+    let mut overlap_terms: Vec<&[(usize, f64)]> = Vec::new();
     while !pending.is_empty() {
         let window = pending.len().min(SWEEP_LOOKAHEAD);
         win_idx.clear();
         win_idx.extend(pending.iter().take(window).copied());
         let candidates = win_idx.iter().map(|&i| masks[i]);
-        let cover = Tile::cover(n_qubits, TILE_QUBITS, candidates, true);
+        let cover = Tile::cover(n_qubits, tile_bits, candidates, TileOrder::Reorder);
         if let Some((tile, taken)) = cover.filter(|(_, taken)| taken.len() >= 2) {
             let local: Vec<_> = taken
                 .iter()
@@ -350,40 +336,13 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
                     Step::Apply(op) => TileStep::Apply(op.localize(&tile)),
                 })
                 .collect();
-            let n_overlaps = taken
-                .iter()
-                .filter(|&&t| matches!(steps[win_idx[t]], Step::Overlap(..)))
-                .count();
-            let sums = tile.map_reduce(
-                [&mut *psi, &mut *lambda],
-                |base, [psi, lambda]| {
-                    let mut sums = Vec::with_capacity(n_overlaps);
-                    for step in &local {
-                        match step {
-                            TileStep::Overlap(g) => sums.push(g.overlap(base, lambda, psi)),
-                            TileStep::Apply(op) => {
-                                op.apply(base, psi);
-                                op.apply(base, lambda);
-                            }
-                        }
-                    }
-                    sums
-                },
-                || vec![C64::ZERO; n_overlaps],
-                |mut a, b| {
-                    for (ai, bi) in a.iter_mut().zip(b) {
-                        *ai += bi;
-                    }
-                    a
-                },
-            );
-            let overlaps = taken.iter().filter_map(|&t| match &steps[win_idx[t]] {
-                Step::Overlap(_, terms) => Some(terms),
-                Step::Apply(_) => None,
-            });
-            for (terms, sum) in overlaps.zip(sums) {
-                record(terms, sum);
+            overlap_terms.clear();
+            for &t in &taken {
+                if let Step::Overlap(_, terms) = &steps[win_idx[t]] {
+                    overlap_terms.push(terms.as_slice());
+                }
             }
+            target.apply_tile(&tile, &local, &overlap_terms);
             is_taken[..window].fill(false);
             for &t in &taken {
                 is_taken[t] = true;
@@ -394,17 +353,139 @@ fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient
                     pending.push_front(win_idx[j]);
                 }
             }
-        } else {
-            let first = pending.pop_front().unwrap();
-            match &steps[first] {
-                Step::Overlap(g, terms) => record(terms, g.overlap(lambda, psi)),
-                Step::Apply(op) => {
-                    op.apply(psi);
+        } else if let Some(first) = pending.pop_front() {
+            target.apply_step(&steps[first]);
+        }
+    }
+}
+
+struct SingleTarget<'a, T> {
+    psi: &'a mut [T],
+    lambda: &'a mut [T],
+    gradient: &'a mut [f64],
+}
+
+impl<T: Scalar> SweepTarget<T> for SingleTarget<'_, T> {
+    fn apply_step(&mut self, step: &Step<T>) {
+        match step {
+            Step::Overlap(g, terms) => {
+                record_terms(self.gradient, terms, g.overlap(self.lambda, self.psi));
+            }
+            Step::Apply(op) => {
+                op.apply(self.psi);
+                op.apply(self.lambda);
+            }
+        }
+    }
+
+    fn apply_tile(
+        &mut self,
+        tile: &Tile,
+        local: &[TileStep<T>],
+        overlap_terms: &[&[(usize, f64)]],
+    ) {
+        let n_overlaps = overlap_terms.len();
+        let sums = tile.map_reduce(
+            [&mut *self.psi, &mut *self.lambda],
+            |base, [psi, lambda]| {
+                let mut sums = Vec::with_capacity(n_overlaps);
+                for step in local {
+                    match step {
+                        TileStep::Overlap(g) => sums.push(g.overlap(base, lambda, psi)),
+                        TileStep::Apply(op) => {
+                            op.apply(base, psi);
+                            op.apply(base, lambda);
+                        }
+                    }
+                }
+                sums
+            },
+            || vec![C64::ZERO; n_overlaps],
+            add_overlap_sums,
+        );
+        for (&terms, sum) in overlap_terms.iter().zip(sums) {
+            record_terms(self.gradient, terms, sum);
+        }
+    }
+}
+
+struct MultiTarget<'a, T> {
+    psi: &'a mut [T],
+    lambdas: &'a mut [Vec<T>],
+    gradients: &'a mut [Vec<f64>],
+}
+
+impl<T: Scalar> SweepTarget<T> for MultiTarget<'_, T> {
+    fn apply_step(&mut self, step: &Step<T>) {
+        match step {
+            Step::Overlap(g, terms) => {
+                for (lambda, grad) in self.lambdas.iter().zip(self.gradients.iter_mut()) {
+                    record_terms(grad, terms, g.overlap(lambda, self.psi));
+                }
+            }
+            Step::Apply(op) => {
+                op.apply(self.psi);
+                for lambda in self.lambdas.iter_mut() {
                     op.apply(lambda);
                 }
             }
         }
     }
+
+    fn apply_tile(
+        &mut self,
+        tile: &Tile,
+        local: &[TileStep<T>],
+        overlap_terms: &[&[(usize, f64)]],
+    ) {
+        let m = self.lambdas.len();
+        let n_overlaps = overlap_terms.len();
+        let sums = tile.map_reduce_multi(
+            self.psi,
+            self.lambdas,
+            |base, psi_tile, lam_tiles| {
+                let mut sums = Vec::with_capacity(n_overlaps * m);
+                for step in local {
+                    match step {
+                        TileStep::Overlap(g) => {
+                            for lam in lam_tiles.iter() {
+                                sums.push(g.overlap(base, lam, psi_tile));
+                            }
+                        }
+                        TileStep::Apply(op) => {
+                            op.apply(base, psi_tile);
+                            for lam in lam_tiles.iter_mut() {
+                                op.apply(base, lam);
+                            }
+                        }
+                    }
+                }
+                sums
+            },
+            || vec![C64::ZERO; n_overlaps * m],
+            add_overlap_sums,
+        );
+        for (ov_idx, &terms) in overlap_terms.iter().enumerate() {
+            let row = &sums[ov_idx * m..(ov_idx + 1) * m];
+            for (grad, &ov) in self.gradients.iter_mut().zip(row) {
+                record_terms(grad, terms, ov);
+            }
+        }
+    }
+}
+
+/// Run `steps` on ψ and λ, accumulating overlaps into `gradient`. Runs of
+/// commuting steps on few enough qubits go tile by tile (see [`Tile`]), so
+/// each tile of both vectors stays in cache while every gate and overlap in
+/// the batch passes over it.
+fn sweep<T: Scalar>(steps: &[Step<T>], psi: &mut [T], lambda: &mut [T], gradient: &mut [f64]) {
+    let n_qubits = psi.len().trailing_zeros() as usize;
+    let mut target = SingleTarget {
+        psi,
+        lambda,
+        gradient,
+    };
+    sweep_scheduled(steps, n_qubits, TILE_QUBITS, &mut target);
 }
 
 /// Tiled multi-observable backward sweep sharing `psi`'s uncomputation across
@@ -420,121 +501,33 @@ fn sweep_multi<T: Scalar>(
     // Shrink tile size so `(m + 1)` vectors (psi + m lambdas) still fit in L2 cache.
     let shrink = ((m + 1).next_power_of_two().trailing_zeros() as usize).saturating_sub(1);
     let tile_bits = TILE_QUBITS.saturating_sub(shrink).max(8);
-    if n_qubits <= tile_bits {
-        for step in steps {
-            match step {
-                Step::Overlap(g, terms) => {
-                    for (lambda, grad) in lambdas.iter().zip(gradients.iter_mut()) {
-                        let ov = g.overlap(lambda, psi);
-                        for &(parameter, scale) in terms {
-                            grad[parameter] += scale * ov.im;
-                        }
-                    }
-                }
-                Step::Apply(op) => {
-                    op.apply(psi);
-                    for lambda in lambdas.iter_mut() {
-                        op.apply(lambda);
-                    }
-                }
-            }
-        }
-        return;
+    let mut target = MultiTarget {
+        psi,
+        lambdas,
+        gradients,
+    };
+    sweep_scheduled(steps, n_qubits, tile_bits, &mut target);
+}
+
+/// Accumulate `combine(llo, lhi, plo, phi)` over consecutive `2 * stride`
+/// blocks of `lambda` and `psi`.
+#[inline]
+fn strided_dot<T: Scalar>(
+    lambda: &[T],
+    psi: &[T],
+    stride: usize,
+    mut combine: impl FnMut(&[T], &[T], &[T], &[T]) -> T,
+) -> T {
+    let mut acc = T::ZERO;
+    for (lc, pc) in lambda
+        .chunks_exact(2 * stride)
+        .zip(psi.chunks_exact(2 * stride))
+    {
+        let (llo, lhi) = lc.split_at(stride);
+        let (plo, phi) = pc.split_at(stride);
+        acc += combine(llo, lhi, plo, phi);
     }
-    let masks: Vec<_> = steps.iter().map(Step::masks).collect();
-    let mut pending: std::collections::VecDeque<usize> = (0..steps.len()).collect();
-    let mut win_idx = Vec::with_capacity(SWEEP_LOOKAHEAD);
-    let mut is_taken = [false; SWEEP_LOOKAHEAD];
-    while !pending.is_empty() {
-        let window = pending.len().min(SWEEP_LOOKAHEAD);
-        win_idx.clear();
-        win_idx.extend(pending.iter().take(window).copied());
-        let candidates = win_idx.iter().map(|&i| masks[i]);
-        let cover = Tile::cover(n_qubits, tile_bits, candidates, true);
-        if let Some((tile, taken)) = cover.filter(|(_, taken)| taken.len() >= 2) {
-            let local: Vec<_> = taken
-                .iter()
-                .map(|&t| match &steps[win_idx[t]] {
-                    Step::Overlap(g, _) => TileStep::Overlap(g.localize(&tile)),
-                    Step::Apply(op) => TileStep::Apply(op.localize(&tile)),
-                })
-                .collect();
-            let n_overlaps = taken
-                .iter()
-                .filter(|&&t| matches!(steps[win_idx[t]], Step::Overlap(..)))
-                .count();
-            let sums = tile.map_reduce_multi(
-                psi,
-                lambdas,
-                |base, psi_tile, lam_tiles| {
-                    let mut sums = Vec::with_capacity(n_overlaps * m);
-                    for step in &local {
-                        match step {
-                            TileStep::Overlap(g) => {
-                                for lam in lam_tiles.iter() {
-                                    sums.push(g.overlap(base, lam, psi_tile));
-                                }
-                            }
-                            TileStep::Apply(op) => {
-                                op.apply(base, psi_tile);
-                                for lam in lam_tiles.iter_mut() {
-                                    op.apply(base, lam);
-                                }
-                            }
-                        }
-                    }
-                    sums
-                },
-                || vec![C64::ZERO; n_overlaps * m],
-                |mut a, b| {
-                    for (ai, bi) in a.iter_mut().zip(b) {
-                        *ai += bi;
-                    }
-                    a
-                },
-            );
-            let mut ov_idx = 0usize;
-            for &t in &taken {
-                if let Step::Overlap(_, terms) = &steps[win_idx[t]] {
-                    let row = &sums[ov_idx * m..(ov_idx + 1) * m];
-                    for (grad, &ov) in gradients.iter_mut().zip(row) {
-                        for &(parameter, scale) in terms {
-                            grad[parameter] += scale * ov.im;
-                        }
-                    }
-                    ov_idx += 1;
-                }
-            }
-            is_taken[..window].fill(false);
-            for &t in &taken {
-                is_taken[t] = true;
-            }
-            pending.drain(..window);
-            for j in (0..window).rev() {
-                if !is_taken[j] {
-                    pending.push_front(win_idx[j]);
-                }
-            }
-        } else {
-            let first = pending.pop_front().unwrap();
-            match &steps[first] {
-                Step::Overlap(g, terms) => {
-                    for (lambda, grad) in lambdas.iter().zip(gradients.iter_mut()) {
-                        let ov = g.overlap(lambda, psi);
-                        for &(parameter, scale) in terms {
-                            grad[parameter] += scale * ov.im;
-                        }
-                    }
-                }
-                Step::Apply(op) => {
-                    op.apply(psi);
-                    for lambda in lambdas.iter_mut() {
-                        op.apply(lambda);
-                    }
-                }
-            }
-        }
-    }
+    acc
 }
 
 /// `Σ a[k]* · b[k]` over two equal-length contiguous slices (4-way unrolled to
@@ -590,6 +583,8 @@ impl<T: Scalar> DenseState<T> {
         final_state: &Self,
         cotangent: &Self,
     ) -> Result<Vec<f64>, Error> {
+        circuit.check_qubit_only("adjoint_gradient")?;
+        circuit.check_unitary()?;
         if circuit.has_repeats() {
             let flat = circuit.flatten()?;
             return Self::adjoint_gradient(&flat, parameters, final_state, cotangent);
@@ -625,7 +620,12 @@ impl<T: Scalar> DenseState<T> {
         final_state.run(&bound)?;
         // On a real state, terms with an odd number of Ys vanish identically,
         // so dropping them changes neither the value nor the gradient.
-        let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
+        let op = CompiledPauliSum::<T>::new(
+            observable,
+            self.n_qubits,
+            Imaginary::Skip,
+            DiagonalStorage::Inline,
+        )?;
         let mut h_psi = vec![T::ZERO; self.amps.len()];
         op.apply(&final_state.amps, &mut h_psi);
         let value = dot(&final_state.amps, &h_psi).to_complex().re;
@@ -654,7 +654,14 @@ impl<T: Scalar> DenseState<T> {
         }
         let compiled_obs: Vec<CompiledPauliSum<T>> = observables
             .iter()
-            .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
+            .map(|&obs| {
+                CompiledPauliSum::<T>::new(
+                    obs,
+                    self.n_qubits,
+                    Imaginary::Skip,
+                    DiagonalStorage::Inline,
+                )
+            })
             .collect::<Result<_, _>>()?;
         self.expectations_gradient_compiled(circuit, parameters, &compiled_obs)
     }
@@ -729,6 +736,50 @@ impl<T: Scalar> DenseState<T> {
         Ok((values, gradients))
     }
 
+    /// Validate `circuit` (flattening repeats once if present), compile once
+    /// via `prepare`, and evaluate `eval_one` over `parameters_batch` (serially
+    /// for `n_qubits >= 20`, in parallel otherwise), unzipping `(value, grad)`.
+    fn eval_gradient_batch<C, V, G>(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        prepare: impl FnOnce() -> Result<C, Error>,
+        eval_one: impl Fn(&Circuit, &[f64], &C) -> Result<(V, G), Error> + Sync,
+    ) -> Result<(Vec<V>, Vec<G>), Error>
+    where
+        C: Sync,
+        V: Send,
+        G: Send,
+    {
+        let flat;
+        let circuit = if circuit.has_repeats() {
+            flat = circuit.flatten()?;
+            &flat
+        } else {
+            circuit
+        };
+        if circuit.n_qubits() != self.n_qubits {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits,
+                found: circuit.n_qubits(),
+            });
+        }
+        circuit.check_unitary()?;
+        let compiled = prepare()?;
+        let results: Vec<(V, G)> = if self.n_qubits >= 20 {
+            parameters_batch
+                .iter()
+                .map(|&p| eval_one(circuit, p, &compiled))
+                .collect::<Result<_, _>>()?
+        } else {
+            parameters_batch
+                .par_iter()
+                .map(|&p| eval_one(circuit, p, &compiled))
+                .collect::<Result<_, _>>()?
+        };
+        Ok(results.into_iter().unzip())
+    }
+
     /// Evaluate [`expectation_gradient`](Self::expectation_gradient) over a
     /// batch of parameter vectors in parallel, compiling `observable` once.
     pub fn expectation_gradient_batch(
@@ -737,47 +788,34 @@ impl<T: Scalar> DenseState<T> {
         parameters_batch: &[&[f64]],
         observable: &PauliSum,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
-        if circuit.has_repeats() {
-            let flat = circuit.flatten()?;
-            return self.expectation_gradient_batch(&flat, parameters_batch, observable);
-        }
-        if circuit.n_qubits() != self.n_qubits {
-            return Err(Error::QubitCountMismatch {
-                expected: self.n_qubits,
-                found: circuit.n_qubits(),
-            });
-        }
-        circuit.check_unitary()?;
-        let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
-        let eval_one = |parameters: &[f64]| -> Result<(f64, Vec<f64>), Error> {
-            let bound = circuit.bind(parameters)?;
-            let mut final_state = self.clone();
-            final_state.run(&bound)?;
-            let mut h_psi = vec![T::ZERO; self.amps.len()];
-            op.apply(&final_state.amps, &mut h_psi);
-            let value = dot(&final_state.amps, &h_psi).to_complex().re;
-            let gradient = adjoint_gradient_in_place(
-                circuit,
-                &bound,
-                parameters.len(),
-                &mut final_state.amps,
-                &mut h_psi,
-            )?;
-            Ok((value, gradient))
-        };
-        let results: Result<Vec<(f64, Vec<f64>)>, Error> = if self.n_qubits >= 20 {
-            parameters_batch.iter().map(|&p| eval_one(p)).collect()
-        } else {
-            parameters_batch.par_iter().map(|&p| eval_one(p)).collect()
-        };
-        let results = results?;
-        let mut values = Vec::with_capacity(results.len());
-        let mut grads = Vec::with_capacity(results.len());
-        for (v, g) in results {
-            values.push(v);
-            grads.push(g);
-        }
-        Ok((values, grads))
+        self.eval_gradient_batch(
+            circuit,
+            parameters_batch,
+            || {
+                CompiledPauliSum::<T>::new(
+                    observable,
+                    self.n_qubits,
+                    Imaginary::Skip,
+                    DiagonalStorage::Inline,
+                )
+            },
+            |circuit, parameters, op| {
+                let bound = circuit.bind(parameters)?;
+                let mut final_state = self.clone();
+                final_state.run(&bound)?;
+                let mut h_psi = vec![T::ZERO; self.amps.len()];
+                op.apply(&final_state.amps, &mut h_psi);
+                let value = dot(&final_state.amps, &h_psi).to_complex().re;
+                let gradient = adjoint_gradient_in_place(
+                    circuit,
+                    &bound,
+                    parameters.len(),
+                    &mut final_state.amps,
+                    &mut h_psi,
+                )?;
+                Ok((value, gradient))
+            },
+        )
     }
 
     /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
@@ -793,39 +831,25 @@ impl<T: Scalar> DenseState<T> {
         parameters_batch: &[&[f64]],
         observables: &[&PauliSum],
     ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
-        if circuit.has_repeats() {
-            let flat = circuit.flatten()?;
-            return self.expectations_gradient_batch(&flat, parameters_batch, observables);
-        }
-        if circuit.n_qubits() != self.n_qubits {
-            return Err(Error::QubitCountMismatch {
-                expected: self.n_qubits,
-                found: circuit.n_qubits(),
-            });
-        }
-        circuit.check_unitary()?;
-        let compiled_obs: Vec<CompiledPauliSum<T>> = observables
-            .iter()
-            .map(|&obs| CompiledPauliSum::<T>::new(obs, self.n_qubits, Imaginary::Skip, false))
-            .collect::<Result<_, _>>()?;
-        let results: Result<Vec<(Vec<f64>, Vec<Vec<f64>>)>, Error> = if self.n_qubits >= 20 {
-            parameters_batch
-                .iter()
-                .map(|&p| self.expectations_gradient_compiled(circuit, p, &compiled_obs))
-                .collect()
-        } else {
-            parameters_batch
-                .par_iter()
-                .map(|&p| self.expectations_gradient_compiled(circuit, p, &compiled_obs))
-                .collect()
-        };
-        let results = results?;
-        let mut values = Vec::with_capacity(results.len());
-        let mut grads = Vec::with_capacity(results.len());
-        for (v, g) in results {
-            values.push(v);
-            grads.push(g);
-        }
-        Ok((values, grads))
+        self.eval_gradient_batch(
+            circuit,
+            parameters_batch,
+            || {
+                observables
+                    .iter()
+                    .map(|&obs| {
+                        CompiledPauliSum::<T>::new(
+                            obs,
+                            self.n_qubits,
+                            Imaginary::Skip,
+                            DiagonalStorage::Inline,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+            |circuit, parameters, compiled_obs| {
+                self.expectations_gradient_compiled(circuit, parameters, compiled_obs)
+            },
+        )
     }
 }

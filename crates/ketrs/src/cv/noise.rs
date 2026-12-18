@@ -84,15 +84,32 @@ impl CvChannel {
             }
         }
     }
+
+    /// Exact loss–amplifier decomposition of [`CvChannel::ThermalLoss`]:
+    /// `ThermalLoss(η, n̄) = Amp(g) ∘ Loss(η / g)` with `g = 1 + (1 − η) n̄`.
+    ///
+    /// Returns `(loss_eta, amp_gain)`, where `amp_gain` is `Some(g)` iff
+    /// `g > 1 + 1e-15`.
+    pub(crate) fn thermal_loss_params(eta: f64, mean_photons: f64) -> (f64, Option<f64>) {
+        let g = 1.0 + (1.0 - eta) * mean_photons;
+        let amp = (g > 1.0 + 1e-15).then_some(g);
+        (eta / g, amp)
+    }
+}
+
+/// Precompute `ln(k!)` for `k = 0..=n`.
+fn log_factorial_table(n: usize) -> Vec<f64> {
+    let mut log_fact = vec![0.0f64; n + 1];
+    for i in 1..=n {
+        log_fact[i] = log_fact[i - 1] + (i as f64).ln();
+    }
+    log_fact
 }
 
 /// Sparse representation of a pure-loss Kraus operator `K_l`:
 /// `K_l |n + l⟩ = coeff[n] |n⟩` for `n = 0..cutoff - l`.
 pub(crate) fn loss_kraus_diags(cutoff: usize, eta: f64) -> Vec<Vec<f64>> {
-    let mut log_fact = vec![0.0f64; cutoff + 1];
-    for i in 1..=cutoff {
-        log_fact[i] = log_fact[i - 1] + (i as f64).ln();
-    }
+    let log_fact = log_factorial_table(cutoff);
     let log_eta = if eta > 0.0 {
         eta.ln()
     } else {
@@ -127,10 +144,6 @@ pub(crate) fn loss_kraus_diags(cutoff: usize, eta: f64) -> Vec<Vec<f64>> {
 /// Sparse representation of a quantum-limited amplifier Kraus operator `A_l`
 /// with gain `g ≥ 1`: `A_l |n⟩ = coeff[n] |n + l⟩` for `n = 0..cutoff - l`.
 pub(crate) fn amp_kraus_diags(cutoff: usize, g: f64) -> Vec<Vec<f64>> {
-    let mut log_fact = vec![0.0f64; cutoff + 1];
-    for i in 1..=cutoff {
-        log_fact[i] = log_fact[i - 1] + (i as f64).ln();
-    }
     if (g - 1.0).abs() < 1e-15 {
         let mut ops = vec![Vec::new(); cutoff];
         ops[0] = vec![1.0; cutoff];
@@ -139,6 +152,7 @@ pub(crate) fn amp_kraus_diags(cutoff: usize, g: f64) -> Vec<Vec<f64>> {
         }
         return ops;
     }
+    let log_fact = log_factorial_table(cutoff);
     let log_g = g.ln();
     let log_1m = (1.0 - 1.0 / g).ln();
     let mut ops = Vec::with_capacity(cutoff);

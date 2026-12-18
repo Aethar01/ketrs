@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// `(x_bits, z_bits)` bit vectors describing a Pauli string on `n` qubits.
-pub(crate) type PauliBits = (Vec<bool>, Vec<bool>);
+type PauliBits = (Vec<bool>, Vec<bool>);
 
 /// Tolerance for recognizing Clifford rotation angles and unitaries.
 const CLIFFORD_TOL: f64 = 1e-10;
@@ -125,7 +125,7 @@ impl StabilizerState {
     }
 
     /// Apply Hadamard `H` on qubit `q`.
-    pub(crate) fn apply_h(&mut self, q: usize) {
+    fn apply_h(&mut self, q: usize) {
         let n = self.row_words;
         let xq = &self.x[q][..n];
         let zq = &self.z[q][..n];
@@ -137,7 +137,7 @@ impl StabilizerState {
     }
 
     /// Apply phase gate `S` on qubit `q`.
-    pub(crate) fn apply_s(&mut self, q: usize) {
+    fn apply_s(&mut self, q: usize) {
         let n = self.row_words;
         let xq = &self.x[q][..n];
         let zq = &mut self.z[q][..n];
@@ -149,7 +149,7 @@ impl StabilizerState {
     }
 
     /// Apply inverse phase gate `S†` on qubit `q`.
-    pub(crate) fn apply_sdg(&mut self, q: usize) {
+    fn apply_sdg(&mut self, q: usize) {
         let n = self.row_words;
         let xq = &self.x[q][..n];
         let zq = &mut self.z[q][..n];
@@ -161,7 +161,7 @@ impl StabilizerState {
     }
 
     /// Apply Pauli `X` on qubit `q`.
-    pub(crate) fn apply_x(&mut self, q: usize) {
+    fn apply_x(&mut self, q: usize) {
         let n = self.row_words;
         let zq = &self.z[q][..n];
         let r = &mut self.r[..n];
@@ -171,7 +171,7 @@ impl StabilizerState {
     }
 
     /// Apply Pauli `Z` on qubit `q`.
-    pub(crate) fn apply_z(&mut self, q: usize) {
+    fn apply_z(&mut self, q: usize) {
         let n = self.row_words;
         let xq = &self.x[q][..n];
         let r = &mut self.r[..n];
@@ -181,7 +181,7 @@ impl StabilizerState {
     }
 
     /// Apply Pauli `Y` on qubit `q`.
-    pub(crate) fn apply_y(&mut self, q: usize) {
+    fn apply_y(&mut self, q: usize) {
         let n = self.row_words;
         let xq = &self.x[q][..n];
         let zq = &self.z[q][..n];
@@ -192,21 +192,21 @@ impl StabilizerState {
     }
 
     /// Apply `√X` on qubit `q` (`H · S · H` up to global phase).
-    pub(crate) fn apply_sx(&mut self, q: usize) {
+    fn apply_sx(&mut self, q: usize) {
         self.apply_h(q);
         self.apply_s(q);
         self.apply_h(q);
     }
 
     /// Apply `√X†` on qubit `q` (`H · S† · H` up to global phase).
-    pub(crate) fn apply_sxdg(&mut self, q: usize) {
+    fn apply_sxdg(&mut self, q: usize) {
         self.apply_h(q);
         self.apply_sdg(q);
         self.apply_h(q);
     }
 
     /// Apply `CX(control, target)`.
-    pub(crate) fn apply_cx(&mut self, control: usize, target: usize) {
+    fn apply_cx(&mut self, control: usize, target: usize) {
         debug_assert_ne!(control, target);
         let n = self.row_words;
         let (xc, xt) = borrow_two_mut(&mut self.x, control, target);
@@ -224,7 +224,7 @@ impl StabilizerState {
     }
 
     /// Apply `CZ(a, b)`.
-    pub(crate) fn apply_cz(&mut self, a: usize, b: usize) {
+    fn apply_cz(&mut self, a: usize, b: usize) {
         debug_assert_ne!(a, b);
         let n = self.row_words;
         let xa = &self.x[a][..n];
@@ -241,14 +241,14 @@ impl StabilizerState {
     }
 
     /// Apply `CY(control, target) = S(target) · CX(control, target) · S†(target)`.
-    pub(crate) fn apply_cy(&mut self, control: usize, target: usize) {
+    fn apply_cy(&mut self, control: usize, target: usize) {
         self.apply_sdg(target);
         self.apply_cx(control, target);
         self.apply_s(target);
     }
 
     /// Apply `SWAP(a, b)` in `O(1)` via column pointer swaps.
-    pub(crate) fn apply_swap(&mut self, a: usize, b: usize) {
+    fn apply_swap(&mut self, a: usize, b: usize) {
         if a != b {
             self.x.swap(a, b);
             self.z.swap(a, b);
@@ -823,10 +823,7 @@ impl StabilizerState {
     /// Measure `qubit`, forcing any random outcome to `false` and returning
     /// `(outcome, Option<(old_x, old_z)>)` where `Some(...)` indicates the
     /// measurement was random (used by the Pauli-frame sampler).
-    pub(crate) fn measure_reference(
-        &mut self,
-        qubit: usize,
-    ) -> Result<(bool, Option<PauliBits>), Error> {
+    fn measure_reference(&mut self, qubit: usize) -> Result<(bool, Option<PauliBits>), Error> {
         self.check_qubit(qubit)?;
         if let Some(p) = self.find_anticommuting_stabilizer(qubit) {
             let old = self.collapse_random(qubit, p, false);
@@ -1112,7 +1109,7 @@ impl StabilizerState {
     }
 
     /// Sample `qubits` from `self` `shots` times (packing `qubits[k]` into bit `k`).
-    pub(crate) fn sample_qubits_readonly<R: Rng>(
+    fn sample_qubits_readonly<R: Rng>(
         &self,
         shots: usize,
         qubits: &[usize],
@@ -1131,12 +1128,12 @@ impl StabilizerState {
         // Single reference collapse + 64-shot Pauli-frame sampling!
         let mut ref_state = self.clone();
         let mut ref_outcomes = Vec::with_capacity(qubits.len());
-        let mut random_flips: Vec<(usize, Vec<bool>, Vec<bool>)> = Vec::new();
+        let mut random_flips: Vec<(usize, Vec<bool>)> = Vec::new();
         for (k, &q) in qubits.iter().enumerate() {
             let (bit, rand_op) = ref_state.measure_reference(q)?;
             ref_outcomes.push(bit);
-            if let Some((ox, oz)) = rand_op {
-                random_flips.push((k, ox, oz));
+            if let Some((ox, _oz)) = rand_op {
+                random_flips.push((k, ox));
             }
         }
         let mut ref_packed = 0u64;
@@ -1160,7 +1157,7 @@ impl StabilizerState {
             for (k, &q) in qubits.iter().enumerate() {
                 if rf_idx < random_flips.len() && random_flips[rf_idx].0 == k {
                     let rbits: u64 = rng.random();
-                    let (_, ref ox, _) = random_flips[rf_idx];
+                    let (_, ref ox) = random_flips[rf_idx];
                     for (j, &has_x) in ox.iter().enumerate() {
                         if has_x {
                             fx[j] ^= rbits;
@@ -1368,8 +1365,12 @@ impl Trajectory for NoisyStabilizer {
         }
         for op in gates.ops() {
             if let Operation::Repeat { body, count } = op {
-                for _ in 0..*count {
-                    self.run_gates_in(body, rng)?;
+                if *count == 0 {
+                    validate_repeat_body(body, self.state.n_qubits)?;
+                } else {
+                    for _ in 0..*count {
+                        self.run_gates_in(body, rng)?;
+                    }
                 }
                 continue;
             }
@@ -1455,8 +1456,32 @@ fn mul_signed_pauli(a: SignedPauli, b: SignedPauli) -> SignedPauli {
     }
 }
 
+/// Validate a repeat body without executing it (used when `count == 0`).
+fn validate_repeat_body(body: &Circuit, n_qubits: usize) -> Result<(), Error> {
+    body.check_qubit_only("StabilizerState")?;
+    body.check_unitary()?;
+    if body.n_qubits() != n_qubits {
+        return Err(Error::QubitCountMismatch {
+            expected: n_qubits,
+            found: body.n_qubits(),
+        });
+    }
+    if body.n_parameters() > 0 {
+        return Err(Error::InvalidArgument(format!(
+            "circuit has {} unbound parameters; call bind first",
+            body.n_parameters()
+        )));
+    }
+    for op in body.ops() {
+        if let Operation::Repeat { body: inner, .. } = op {
+            validate_repeat_body(inner, n_qubits)?;
+        }
+    }
+    Ok(())
+}
+
 /// If `theta` is an integer multiple of `π/2` within `CLIFFORD_TOL`, return `k mod 4`.
-pub(crate) fn clifford_quarter_turns(theta: f64) -> Option<i64> {
+fn clifford_quarter_turns(theta: f64) -> Option<i64> {
     if !theta.is_finite() || theta.abs() > (1i64 << 50) as f64 {
         return None;
     }
@@ -1470,7 +1495,7 @@ pub(crate) fn clifford_quarter_turns(theta: f64) -> Option<i64> {
 }
 
 /// Verify that a 2×2 matrix `u` is unitary (`u u† = I`) within `CLIFFORD_TOL`.
-pub(crate) fn verify_unitary2(u: &Matrix2) -> Result<(), Error> {
+fn verify_unitary2(u: &Matrix2) -> Result<(), Error> {
     let udag = crate::gate::adjoint(u);
     for (r, row) in u.iter().enumerate() {
         for c in 0..2 {
@@ -1480,7 +1505,8 @@ pub(crate) fn verify_unitary2(u: &Matrix2) -> Result<(), Error> {
             } else {
                 C64::new(0.0, 0.0)
             };
-            if (entry - want).norm() > CLIFFORD_TOL {
+            let err = (entry - want).norm();
+            if err.is_nan() || err > CLIFFORD_TOL {
                 return Err(Error::InvalidArgument(
                     "single-qubit matrix is not unitary (cannot be a Clifford gate)".into(),
                 ));

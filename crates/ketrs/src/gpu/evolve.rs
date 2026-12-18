@@ -12,7 +12,7 @@
 
 use super::context::{Kernel, Push};
 use super::gradient::{Sets, hamil_params, hamil_push};
-use super::{BATCH_UNITS, GpuStatevector, ParamBuf};
+use super::{GpuStatevector, ParamBuf, checked_u32, for_each_batch};
 use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::statevector::evolve::{
@@ -53,12 +53,10 @@ impl GpuStatevector {
             krylov.evolve(time)?;
         }
         if shift != 0.0 {
-            let mut sets = Sets::new(&self.ctx);
-            let set = sets.pair(self, self, self)?;
             let mut params = ParamBuf::new(self.precision);
-            let push = scale(&mut params, C64::cis(-shift * time), self.len());
+            let push = scale(&mut params, C64::cis(-shift * time), self.len())?;
             self.ensure_buffers(&params, 0)?;
-            self.submit_with_sets(&[(set, Kernel::Phase, push)])?;
+            self.submit_dispatches(&[(Kernel::Phase, push)])?;
         }
         Ok(())
     }
@@ -94,7 +92,7 @@ impl<'a> Krylov<'a> {
             (hamil.len() + EXTRA_PARAMS) * word_bytes,
             (RECORDS + per) * psi.amplitude_bytes() as usize,
         )?;
-        psi.params.write(hamil.as_bytes());
+        psi.params.try_write(hamil.as_bytes())?;
         let mut owner = Sets::new(&psi.ctx);
         let mut sets = [[vk::DescriptorSet::null(); 4]; 4];
         let state = |k: usize| if k == 3 { &*psi } else { &vectors[k] };
@@ -125,68 +123,62 @@ impl<'a> Krylov<'a> {
         extra: &ParamBuf,
         dispatches: &[(vk::DescriptorSet, Kernel, Push)],
     ) -> Result<(), Error> {
-        let base = self.hamil_len as u32;
+        let base = checked_u32(self.hamil_len, "Hamiltonian parameter buffer offset")?;
         let byte_offset = self.hamil_len * self.psi.real_bytes() as usize;
         let extra_bytes = extra.as_bytes();
-        assert!(
-            byte_offset + extra_bytes.len() <= self.psi.params.size as usize,
-            "parameters fit"
-        );
+        let fits = byte_offset
+            .checked_add(extra_bytes.len())
+            .is_some_and(|end| end as u64 <= self.psi.params.size());
+        if !fits {
+            return Err(Error::InvalidArgument(format!(
+                "Krylov parameters exceed buffer capacity: offset {byte_offset} + {} bytes > {} bytes",
+                extra_bytes.len(),
+                self.psi.params.size()
+            )));
+        }
         if !extra_bytes.is_empty() {
-            self.psi.params.write_at(byte_offset, extra_bytes);
+            self.psi.params.write_at(byte_offset, extra_bytes)?;
         }
         let amps = self.amps() as u64;
-        let mut start = 0;
-        while start < dispatches.len() {
-            let mut work = 0;
-            let mut end = start;
-            while end < dispatches.len() && (end == start || work < BATCH_UNITS) {
-                let (_, kernel, _) = dispatches[end];
-                work += if kernel == Kernel::Hamil {
-                    amps * self.n_groups as u64 / 4 + amps
+        let n_groups = self.n_groups as u64;
+        for_each_batch(
+            dispatches.len(),
+            |i| {
+                if dispatches[i].1 == Kernel::Hamil {
+                    amps * n_groups / 4 + amps
                 } else {
                     amps
-                };
-                end += 1;
-            }
-            let batch: Vec<_> = dispatches[start..end]
-                .iter()
-                .map(|&(set, kernel, push)| {
-                    let offset = if kernel == Kernel::Hamil {
-                        0
-                    } else {
-                        push.offset + base
-                    };
-                    (set, kernel, Push { offset, ..push })
-                })
-                .collect();
-            self.psi.submit_with_sets(&batch)?;
-            start = end;
-        }
-        Ok(())
+                }
+            },
+            |range| {
+                let batch = dispatches[range]
+                    .iter()
+                    .map(|&(set, kernel, push)| {
+                        let offset = if kernel == Kernel::Hamil {
+                            0
+                        } else {
+                            push.offset.checked_add(base).ok_or_else(|| {
+                                Error::Gpu("parameter buffer offset exceeds u32::MAX".into())
+                            })?
+                        };
+                        Ok((set, kernel, Push { offset, ..push }))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                self.psi.submit_with_sets(&batch)
+            },
+        )
     }
 
     /// Copy ψ into vector `v`.
     fn copy_psi_to(&self, v: usize) -> Result<(), Error> {
-        let size = self.psi.amplitude_bytes() << self.psi.chunk_bits;
-        let ctx = &self.psi.ctx;
-        ctx.submit(|cmd| {
-            for (from, to) in self.psi.chunks.iter().zip(&self.vectors[v].chunks) {
-                let region = [vk::BufferCopy::default().size(size)];
-                // SAFETY: both chunks hold `size` bytes.
-                unsafe {
-                    ctx.device
-                        .cmd_copy_buffer(cmd, from.buffer, to.buffer, &region)
-                };
-            }
-        })
+        self.psi.copy_chunks_to(&self.vectors[v])
     }
 
     /// `‖ψ‖`.
     fn psi_norm(&mut self) -> Result<f64, Error> {
         let mut extra = ParamBuf::new(self.psi.precision);
         let set = self.sets[3][3];
-        let push = overlap(&mut extra, 0, self.amps());
+        let push = overlap(&mut extra, 0, self.amps())?;
         self.submit(&extra, &[(set, Kernel::Overlap, push)])?;
         let per = Kernel::Overlap.groups(self.amps() as u64) as usize;
         let sum: C64 = self.psi.read_output(per)?.iter().sum();
@@ -223,7 +215,7 @@ impl<'a> Krylov<'a> {
                 // after the batch: scale_v (4 slots as a phase), −β_prev (2),
                 // and −α (2). The first step's come from the host; the rest
                 // from `lanczos.comp`.
-                let block = |j: usize| 8 * (j - k) as u32;
+                let block = |j: usize| checked_u32(8 * (j - k), "Krylov parameter block offset");
                 let (scale_v, beta_prev) = match k {
                     0 => (1.0 / beta0, 0.0),
                     _ => (1.0 / betas[k - 1], betas[k - 1]),
@@ -234,7 +226,7 @@ impl<'a> Krylov<'a> {
                 extra.resize_zero(extra.len() + 8 * (end - k));
                 let mut dispatches = Vec::new();
                 for j in k..end {
-                    let at = block(j);
+                    let at = block(j)?;
                     let plain = |offset: u32| Push {
                         units,
                         offset,
@@ -276,7 +268,7 @@ impl<'a> Krylov<'a> {
                     dispatches.push((
                         self.sets[w][w],
                         Kernel::Lanczos,
-                        lanczos(1, j - k, per, block(j + 1)),
+                        lanczos(1, j - k, per, block(j + 1)?),
                     ));
                     (prev, v, w) = (v, w, prev);
                 }
@@ -317,7 +309,7 @@ impl<'a> Krylov<'a> {
             // a zero-fill pass and the first axpy).
             let mut extra = ParamBuf::new(precision);
             if m == 1 {
-                let push = scale(&mut extra, y[0], amps);
+                let push = scale(&mut extra, y[0], amps)?;
                 self.submit(&extra, &[(self.sets[3][3], Kernel::Phase, push)])?;
             } else {
                 let (mut prev, mut v, mut w) = (0usize, 1usize, 2usize);
@@ -326,12 +318,12 @@ impl<'a> Krylov<'a> {
                     (
                         self.sets[v][v],
                         Kernel::Phase,
-                        scale(&mut extra, C64::new(1.0 / beta0, 0.0), amps),
+                        scale(&mut extra, C64::new(1.0 / beta0, 0.0), amps)?,
                     ),
                     (
                         self.sets[3][3],
                         Kernel::Phase,
-                        scale(&mut extra, y[0], amps),
+                        scale(&mut extra, y[0], amps)?,
                     ),
                 ];
                 for k in 0..m {
@@ -339,7 +331,7 @@ impl<'a> Krylov<'a> {
                         dispatches.push((
                             self.sets[v][3],
                             Kernel::Axpy,
-                            axpy(&mut extra, y[k] * beta0, amps),
+                            axpy(&mut extra, y[k] * beta0, amps)?,
                         ));
                     }
                     if k + 1 == m {
@@ -353,20 +345,20 @@ impl<'a> Krylov<'a> {
                     dispatches.push((
                         self.sets[v][w],
                         Kernel::Axpy,
-                        axpy(&mut extra, C64::new(-alphas[k], 0.0), amps),
+                        axpy(&mut extra, C64::new(-alphas[k], 0.0), amps)?,
                     ));
                     if k > 0 {
                         dispatches.push((
                             self.sets[prev][w],
                             Kernel::Axpy,
-                            axpy(&mut extra, C64::new(-betas[k - 1], 0.0), amps),
+                            axpy(&mut extra, C64::new(-betas[k - 1], 0.0), amps)?,
                         ));
                     }
                     (prev, v, w) = (v, w, prev);
                     dispatches.push((
                         self.sets[v][v],
                         Kernel::Phase,
-                        scale(&mut extra, C64::new(1.0 / betas[k], 0.0), amps),
+                        scale(&mut extra, C64::new(1.0 / betas[k], 0.0), amps)?,
                     ));
                 }
                 self.submit(&extra, &dispatches)?;
@@ -396,41 +388,41 @@ fn lanczos(mode: u32, record: usize, per: usize, offset: u32) -> Push {
 }
 
 /// `phase.comp` multiplying every amplitude by `a`.
-fn scale(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
-    let offset = extra.len() as u32;
+fn scale(extra: &mut ParamBuf, a: C64, amps: usize) -> Result<Push, Error> {
+    let offset = checked_u32(extra.len(), "parameter buffer offset")?;
     extra.push_cplx(a);
     extra.push_cplx(a);
-    Push {
+    Ok(Push {
         units: amps as u64,
         offset,
         ..Push::default()
-    }
+    })
 }
 
 /// `axpy.comp`: partner += a · state.
-fn axpy(extra: &mut ParamBuf, a: C64, amps: usize) -> Push {
-    let offset = extra.len() as u32;
+fn axpy(extra: &mut ParamBuf, a: C64, amps: usize) -> Result<Push, Error> {
+    let offset = checked_u32(extra.len(), "parameter buffer offset")?;
     extra.push_cplx(a);
-    Push {
+    Ok(Push {
         units: amps as u64,
         offset,
         ..Push::default()
-    }
+    })
 }
 
 /// `overlap.comp` with `G = 1`: `⟨partner|state⟩` into partial sums at
 /// `output`.
-fn overlap(extra: &mut ParamBuf, output: u32, amps: usize) -> Push {
-    let offset = extra.len() as u32;
+fn overlap(extra: &mut ParamBuf, output: u32, amps: usize) -> Result<Push, Error> {
+    let offset = checked_u32(extra.len(), "parameter buffer offset")?;
     extra.push_u64(0);
     extra.push_u64(0);
     extra.push_cplx(C64::new(1.0, 0.0));
-    Push {
+    Ok(Push {
         a: 0,
         b: 1,
         c: output as u64,
         units: amps as u64,
         offset,
         ..Push::default()
-    }
+    })
 }

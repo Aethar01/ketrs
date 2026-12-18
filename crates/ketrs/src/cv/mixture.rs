@@ -17,13 +17,16 @@
 
 use super::circuit::{Measurement, ModeCircuit, ModeOp};
 use super::gate::{ModeGate, TwoModeGate};
+use super::linalg::{
+    cholesky_real, forward_solve_into, forward_solve_norm_sqr, forward_solve_real,
+};
 use super::noise::CvChannel;
 use super::state::{ModeState, gkp_peaks};
 use crate::error::Error;
+use crate::util::try_run_shots;
 use faer::Mat;
 use num_complex::Complex64 as C64;
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::Rng;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
@@ -36,7 +39,7 @@ const SAMPLE_PAR_MIN_SHOTS: usize = 32;
 
 /// Maximum Fock photon number `n` supported by the shared-covariance
 /// coherent-state ring decomposition in [`GaussianMixture`].
-pub(crate) const MAX_LCG_FOCK_N: usize = 64;
+const MAX_LCG_FOCK_N: usize = 64;
 
 /// Accuracy and pruning settings for [`GaussianMixture`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +71,32 @@ impl Default for MixtureOptions {
 struct TermMeta {
     w_tilde: C64,
     cov_id: usize,
+}
+
+/// Precomputed 2D heterodyne marginal parameters for a single mixture component.
+#[derive(Clone, Copy)]
+struct HetMarginalComponent {
+    eff_w: C64,
+    ax: f64,
+    ap: f64,
+    bx: f64,
+    bp: f64,
+    w00: f64,
+    w01: f64,
+    w11: f64,
+    norm: f64,
+}
+
+impl HetMarginalComponent {
+    #[inline]
+    fn density_at(&self, rx: f64, rp: f64) -> f64 {
+        let ux = rx - self.ax;
+        let up = rp - self.ap;
+        let quad = self.w00 * ux * ux + 2.0 * self.w01 * ux * up + self.w11 * up * up;
+        let ph =
+            self.bx * (self.w00 * ux + self.w01 * up) + self.bp * (self.w01 * ux + self.w11 * up);
+        (self.eff_w * C64::from_polar(self.norm * (-0.5 * quad).exp(), ph)).re
+    }
 }
 
 /// Exact / controlled-accuracy Linear-Combination-of-Gaussians simulator
@@ -320,28 +349,12 @@ impl GaussianMixture {
         }
 
         let n_res = circuit.n_results();
-        if shots >= SAMPLE_PAR_MIN_SHOTS {
-            let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
-            seeds
-                .into_par_iter()
-                .map(|seed| {
-                    let mut local_rng = StdRng::seed_from_u64(seed);
-                    let mut st = prefix.clone();
-                    let mut res = Vec::with_capacity(n_res);
-                    st.run_ops(suffix, &mut res, &mut local_rng)?;
-                    Ok(res)
-                })
-                .collect()
-        } else {
-            let mut out = Vec::with_capacity(shots);
-            for _ in 0..shots {
-                let mut st = prefix.clone();
-                let mut res = Vec::with_capacity(n_res);
-                st.run_ops(suffix, &mut res, rng)?;
-                out.push(res);
-            }
-            Ok(out)
-        }
+        try_run_shots(shots, SAMPLE_PAR_MIN_SHOTS, rng, |local_rng| {
+            let mut st = prefix.clone();
+            let mut res = Vec::with_capacity(n_res);
+            st.run_ops(suffix, &mut res, local_rng)?;
+            Ok(res)
+        })
     }
 
     fn run_ops<R: Rng + ?Sized>(
@@ -565,7 +578,7 @@ impl GaussianMixture {
         let cov_info: Vec<CovMarginal> = self
             .covs
             .iter()
-            .map(|v| {
+            .map(|v| -> Result<CovMarginal, Error> {
                 let sigma2 = v[ix * dim + ix].max(1e-30);
                 let inv_sigma2 = 1.0 / sigma2;
                 let v_col: Vec<f64> = rest_idx.iter().map(|&i| v[i * dim + ix]).collect();
@@ -577,25 +590,32 @@ impl GaussianMixture {
                     }
                 }
                 let chol_rest = if rest_dim > 0 {
-                    cholesky_real(&v_rest, rest_dim).unwrap_or_else(|| {
-                        // Tiny numerical floor if nearly singular
-                        let mut vr = v_rest;
-                        for i in 0..rest_dim {
-                            vr[i * rest_dim + i] += 1e-13;
+                    match cholesky_real(&v_rest, rest_dim) {
+                        Some(chol) => chol,
+                        None => {
+                            // Tiny numerical floor if nearly singular
+                            let mut vr = v_rest;
+                            for i in 0..rest_dim {
+                                vr[i * rest_dim + i] += 1e-13;
+                            }
+                            cholesky_real(&vr, rest_dim).ok_or_else(|| {
+                                Error::InvalidArgument(
+                                    "mixture Schur complement is not positive definite".into(),
+                                )
+                            })?
                         }
-                        cholesky_real(&vr, rest_dim).expect("Schur complement must be PD")
-                    })
+                    }
                 } else {
                     Vec::new()
                 };
-                CovMarginal {
+                Ok(CovMarginal {
                     inv_sigma2,
                     inv_sqrt_2pi_s2: 1.0 / (TAU * sigma2).sqrt(),
                     v_col,
                     chol_rest,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Precompute damped effective weight `eff_w[k]`, `a_m`, `b_m`, `inv_s2`, `norm` per term.
         let prep_term =
@@ -666,13 +686,13 @@ impl GaussianMixture {
     /// `⟨x̂⟩` on `mode`.
     pub fn mean_x(&self, mode: usize) -> Result<f64, Error> {
         self.check_mode(mode)?;
-        Ok(self.quadrature_mean(mode))
+        self.quadrature_mean(mode)
     }
 
     /// `⟨p̂⟩` on `mode`.
     pub fn mean_p(&self, mode: usize) -> Result<f64, Error> {
         self.check_mode(mode)?;
-        Ok(self.quadrature_mean(self.n_modes + mode))
+        self.quadrature_mean(self.n_modes + mode)
     }
 
     /// Mean photon number `⟨n̂⟩ = ¼(⟨x̂²⟩ + ⟨p̂²⟩ − 2)` on `mode`.
@@ -682,7 +702,7 @@ impl GaussianMixture {
         let ix = mode;
         let ip = self.n_modes + mode;
         // Fused single pass: compute `true_weights()` once for both x² and p².
-        let ws = self.true_weights();
+        let ws = self.true_weights()?;
         let mut total = C64::new(0.0, 0.0);
         for (((t, ta), tb), &c) in self
             .meta
@@ -701,16 +721,24 @@ impl GaussianMixture {
         Ok(0.25 * (total.re - 2.0))
     }
 
-    fn true_weights(&self) -> Vec<C64> {
+    fn cholesky_covs(&self) -> Result<Vec<Vec<f64>>, Error> {
+        let dim = 2 * self.n_modes;
+        self.covs
+            .iter()
+            .map(|v| {
+                cholesky_real(v, dim).ok_or_else(|| {
+                    Error::InvalidArgument("mixture covariance is not positive definite".into())
+                })
+            })
+            .collect()
+    }
+
+    fn true_weights(&self) -> Result<Vec<C64>, Error> {
         let dim = 2 * self.n_modes;
         if dim == 0 {
-            return self.meta.iter().map(|t| t.w_tilde).collect();
+            return Ok(self.meta.iter().map(|t| t.w_tilde).collect());
         }
-        let chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("covariance is PD"))
-            .collect();
+        let chols = self.cholesky_covs()?;
         let compute = |t: &TermMeta, tb: &[f64]| {
             if tb.iter().all(|&bi| bi == 0.0) {
                 t.w_tilde
@@ -719,7 +747,7 @@ impl GaussianMixture {
                 t.w_tilde * (-0.5 * q).exp()
             }
         };
-        if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
+        let ws = if self.meta.len() >= MIXTURE_PAR_MIN_TERMS {
             self.meta
                 .par_iter()
                 .zip(self.b.par_chunks_exact(dim))
@@ -731,12 +759,13 @@ impl GaussianMixture {
                 .zip(self.b.chunks_exact(dim))
                 .map(|(t, tb)| compute(t, tb))
                 .collect()
-        }
+        };
+        Ok(ws)
     }
 
-    fn quadrature_mean(&self, coord: usize) -> f64 {
+    fn quadrature_mean(&self, coord: usize) -> Result<f64, Error> {
         let dim = 2 * self.n_modes;
-        let ws = self.true_weights();
+        let ws = self.true_weights()?;
         let mut total = C64::new(0.0, 0.0);
         for ((ta, tb), &c) in self
             .a
@@ -746,7 +775,7 @@ impl GaussianMixture {
         {
             total += c * C64::new(ta[coord], tb[coord]);
         }
-        total.re
+        Ok(total.re)
     }
 
     // -----------------------------------------------------------------------
@@ -1043,11 +1072,7 @@ impl GaussianMixture {
         let s = eta.sqrt();
 
         // Precompute old Cholesky factors to compute exact damping `exp(½(b'^T V'^{-1} b' - b^T V^{-1} b))`.
-        let old_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let old_chols = self.cholesky_covs()?;
 
         for cov in &mut self.covs {
             let vxx = cov[ix * dim + ix];
@@ -1069,11 +1094,7 @@ impl GaussianMixture {
             cov[ip * dim + ip] = eta * vpp + added;
         }
 
-        let new_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let new_chols = self.cholesky_covs()?;
 
         let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
             let has_b = tb.iter().any(|&bi| bi != 0.0);
@@ -1328,11 +1349,7 @@ impl GaussianMixture {
         // Precompute old Cholesky factors so we include the exact marginalization
         // damping `exp(½(b_new^T V_new^{-1} b_new + b_m²/σ² - b_old^T V_old^{-1} b_old)) <= 1`
         // from integrating out the conjugate quadrature `p_mode`.
-        let old_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let old_chols = self.cholesky_covs()?;
 
         // Precompute per-covariance conditioning vectors and update `covs` in place.
         let mut cov_updates = Vec::with_capacity(self.covs.len());
@@ -1367,11 +1384,7 @@ impl GaussianMixture {
             cov_updates.push((inv_s2, norm, v));
         }
 
-        let new_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let new_chols = self.cholesky_covs()?;
 
         // Exact overflow-free update of each term's `(c̃, a, b)`!
         let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
@@ -1476,13 +1489,8 @@ impl GaussianMixture {
             let rx = 2.0 * (x_lo + (i as f64 + 0.5) * dx);
             let rp = 2.0 * (p_lo + (j as f64 + 0.5) * dp);
             let mut sum = 0.0;
-            for &(ew, ax, ap, bx, bp, w00, w01, w11, norm) in &het_terms {
-                let ux = rx - ax;
-                let up = rp - ap;
-                let quad = w00 * ux * ux + 2.0 * w01 * ux * up + w11 * up * up;
-                let ph = bx * (w00 * ux + w01 * up) + bp * (w01 * ux + w11 * up);
-                let g = norm * (-0.5 * quad).exp();
-                sum += (ew * C64::from_polar(g, ph)).re;
+            for c in &het_terms {
+                sum += c.density_at(rx, rp);
             }
             sum.max(0.0)
         };
@@ -1523,20 +1531,12 @@ impl GaussianMixture {
 
         let het_terms = self.precompute_het_marginal(mode)?;
         let mut dens = 0.0;
-        for &(ew, ax, ap, bx, bp, w00, w01, w11, norm) in &het_terms {
-            let ux = rx - ax;
-            let up = rp - ap;
-            let quad = w00 * ux * ux + 2.0 * w01 * ux * up + w11 * up * up;
-            let ph = bx * (w00 * ux + w01 * up) + bp * (w01 * ux + w11 * up);
-            dens += (ew * C64::from_polar(norm * (-0.5 * quad).exp(), ph)).re;
+        for c in &het_terms {
+            dens += c.density_at(rx, rp);
         }
 
         // Exact conditioning with old/new Cholesky damping for `w_tilde`.
-        let old_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let old_chols = self.cholesky_covs()?;
 
         struct HetCovUpd {
             w00: f64,
@@ -1595,11 +1595,7 @@ impl GaussianMixture {
             });
         }
 
-        let new_chols: Vec<Vec<f64>> = self
-            .covs
-            .iter()
-            .map(|v| cholesky_real(v, dim).expect("cov is PD"))
-            .collect();
+        let new_chols = self.cholesky_covs()?;
 
         let update_term = |((t, ta), tb): ((&mut TermMeta, &mut [f64]), &mut [f64])| {
             let u = &upds[t.cov_id];
@@ -1658,11 +1654,7 @@ impl GaussianMixture {
         Ok(dens)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn precompute_het_marginal(
-        &self,
-        mode: usize,
-    ) -> Result<Vec<(C64, f64, f64, f64, f64, f64, f64, f64, f64)>, Error> {
+    fn precompute_het_marginal(&self, mode: usize) -> Result<Vec<HetMarginalComponent>, Error> {
         let dim = 2 * self.n_modes;
         let ix = mode;
         let ip = self.n_modes + mode;
@@ -1694,7 +1686,17 @@ impl GaussianMixture {
             };
             let eff_w = t.w_tilde * (0.5 * (quad_b - old_q)).exp();
             if eff_w.norm() >= 1e-18 {
-                Some((eff_w, ta[ix], ta[ip], bx, bp, *w00, *w01, *w11, *norm))
+                Some(HetMarginalComponent {
+                    eff_w,
+                    ax: ta[ix],
+                    ap: ta[ip],
+                    bx,
+                    bp,
+                    w00: *w00,
+                    w01: *w01,
+                    w11: *w11,
+                    norm: *norm,
+                })
             } else {
                 None
             }
@@ -1719,7 +1721,7 @@ impl GaussianMixture {
     }
 
     fn renormalize_and_compress(&mut self) -> Result<(), Error> {
-        let ws = self.true_weights();
+        let ws = self.true_weights()?;
         let norm: f64 = ws.iter().map(|z| z.re).sum();
         if norm <= 1e-300 || !norm.is_finite() {
             return Err(Error::InvalidArgument(
@@ -1998,7 +2000,7 @@ fn ln_factorial(k: usize) -> f64 {
 
 /// Choose `(k_pts, radius, norm2, err_bound)` for the coherent-state ring
 /// representation of `ModeState::Fock(n)`.
-pub(crate) fn fock_ring_params(n: usize, tol: f64) -> Option<(usize, f64, f64, f64)> {
+fn fock_ring_params(n: usize, tol: f64) -> Option<(usize, f64, f64, f64)> {
     if n == 0 || n > MAX_LCG_FOCK_N {
         return None;
     }
@@ -2049,29 +2051,6 @@ pub(crate) fn fock_lcg_term_count(n: usize, tol: f64) -> Option<usize> {
     Some(k_pts * k_pts)
 }
 
-fn cholesky_real(a: &[f64], dim: usize) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; dim * dim];
-    for i in 0..dim {
-        for j in 0..i {
-            let mut s = a[i * dim + j];
-            for k in 0..j {
-                s -= l[i * dim + k] * l[j * dim + k];
-            }
-            l[i * dim + j] = s / l[j * dim + j];
-        }
-        let mut diag = a[i * dim + i];
-        for k in 0..i {
-            let v = l[i * dim + k];
-            diag -= v * v;
-        }
-        if diag <= 0.0 || !diag.is_finite() {
-            return None;
-        }
-        l[i * dim + i] = diag.sqrt();
-    }
-    Some(l)
-}
-
 #[inline(always)]
 fn mix_u64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e3779b97f4a7c15);
@@ -2080,51 +2059,13 @@ fn mix_u64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[inline]
-fn forward_solve_into(l: &[f64], dim: usize, b: &[f64], y: &mut [f64]) {
-    for i in 0..dim {
-        let mut s = b[i];
-        let row = i * dim;
-        for j in 0..i {
-            s -= l[row + j] * y[j];
-        }
-        y[i] = s / l[row + i];
-    }
-}
-
-fn forward_solve_real(l: &[f64], dim: usize, b: &[f64]) -> Vec<f64> {
-    let mut y = vec![0.0; dim];
-    forward_solve_into(l, dim, b, &mut y);
-    y
-}
-
-/// Compute `‖L^{-1} b‖₂² = b^T (L L^T)^{-1} b` without heap allocation for `dim <= 64`.
-fn forward_solve_norm_sqr(l: &[f64], dim: usize, b: &[f64]) -> f64 {
-    if dim <= 64 {
-        let mut y = [0.0f64; 64];
-        let mut sum = 0.0;
-        for i in 0..dim {
-            let mut s = b[i];
-            let row = i * dim;
-            for j in 0..i {
-                s -= l[row + j] * y[j];
-            }
-            let yi = s / l[row + i];
-            y[i] = yi;
-            sum += yi * yi;
-        }
-        sum
-    } else {
-        let y = forward_solve_real(l, dim, b);
-        y.iter().map(|v| v * v).sum()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cv::FockState;
     use crate::cv::fock_ops::hermite_fock_wavefunctions;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     fn close(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} vs {b} (diff {})", (a - b).abs());
@@ -2246,7 +2187,7 @@ mod tests {
         assert!(mix1.homodyne_pdf(0, 0.0, 0.0).unwrap() < 1e-3);
 
         // Apply logical Hadamard H_L = R(π/2) to |0_GKP⟩ -> |+_GKP⟩ (peaks at BOTH 0 and √(2π)!).
-        let mut mix_plus = mix0.clone();
+        let mut mix_plus = mix0;
         mix_plus.rotation(std::f64::consts::FRAC_PI_2, 0).unwrap();
         let pp0 = mix_plus.homodyne_pdf(0, 0.0, 0.0).unwrap();
         let pp1 = mix_plus.homodyne_pdf(0, 0.0, d_grid).unwrap();

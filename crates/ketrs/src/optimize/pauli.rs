@@ -12,22 +12,33 @@
 //!
 //! Works losslessly for both fixed and parametric rotations (linear bindings).
 
-use crate::circuit::{Circuit, Operation};
+use crate::circuit::{Circuit, Operation, decompose_pauli_rotation_ordered};
 use crate::gate::Gate;
 use crate::observable::{Pauli, PauliString};
 use crate::optimize::one_qubit::{wrap_2pi, wrap_pi};
-use crate::optimize::passes::{Node, ParamBinding, Segment, reduce_gf2_greedy};
+use crate::optimize::passes::{
+    Node, ParamBinding, Segment, conjugate_1q_clifford, reduce_gf2_gaussian, reduce_gf2_greedy,
+};
 use crate::statevector::Statevector;
 use std::collections::HashMap;
 
+/// Strategy for lowering multi-qubit `PauliRotation` operations into `{CX, 1q}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauliLowering {
+    /// Plain CNOT ladder decomposition per rotation (Level 1).
+    Direct,
+    /// Commuting-cluster diagonalization / GraySynth and Pauli-network synthesis (Level 2/3).
+    Network,
+}
+
 /// Lower all weight-≥-2 `PauliRotation` operations into `{CX, 1q}`.
 ///
-/// At `smart = false` (Level 1), uses plain ladder decomposition.
-/// At `smart = true` (Level 2/3), partitions contiguous `PauliRotation` runs
+/// Under [`PauliLowering::Direct`], uses plain ladder decomposition.
+/// Under [`PauliLowering::Network`], partitions contiguous `PauliRotation` runs
 /// into maximal mutually-commuting clusters, synthesizes each cluster with the
 /// best of Simultaneous Clifford Diagonalization + GraySynth vs Gray-ordered
 /// tree-aligned ladders, and aligns single-term ladders with their neighbors.
-pub(crate) fn lower_pauli_rotations(seg: &mut Segment, smart: bool, tol: f64) -> bool {
+pub(super) fn lower_pauli_rotations(seg: &mut Segment, mode: PauliLowering, tol: f64) -> bool {
     let has_multi_pauli = seg
         .nodes
         .iter()
@@ -86,7 +97,7 @@ pub(crate) fn lower_pauli_rotations(seg: &mut Segment, smart: bool, tol: f64) ->
             continue;
         }
 
-        if !smart {
+        if mode == PauliLowering::Direct {
             for node in run {
                 emit_plain_ladder(node, &mut out);
             }
@@ -221,34 +232,19 @@ fn merge_cluster_duplicates(cluster: Vec<PauliTerm>, tol: f64) -> Vec<PauliTerm>
     let mut out: Vec<PauliTerm> = Vec::with_capacity(cluster.len());
     for term in cluster {
         if let Some(existing) = out.iter_mut().find(|e| e.pauli == term.pauli) {
-            match (existing.binding.take(), term.binding) {
-                (None, None) => {
-                    existing.theta = wrap_2pi(existing.theta + term.theta);
-                }
-                (Some(a), None) => {
-                    let merged = a.with_added_offset(term.theta);
-                    existing.theta = merged.offset;
-                    existing.binding = Some(merged);
-                }
-                (None, Some(b)) => {
-                    let merged = b.with_added_offset(existing.theta);
-                    existing.theta = merged.offset;
-                    existing.binding = Some(merged);
-                }
-                (Some(a), Some(b)) => {
-                    let offset = a.offset + b.offset;
-                    match a.add(&b, tol) {
-                        None => {
-                            existing.binding = None;
-                            existing.theta = wrap_2pi(offset);
-                        }
-                        Some(merged) => {
-                            existing.theta = merged.offset;
-                            existing.binding = Some(merged);
-                        }
-                    }
-                }
-            }
+            let (angle, binding) = ParamBinding::merge_angles(
+                existing.theta,
+                existing.binding.as_ref(),
+                term.theta,
+                term.binding.as_ref(),
+                tol,
+            );
+            existing.theta = if binding.is_some() {
+                angle
+            } else {
+                wrap_2pi(angle)
+            };
+            existing.binding = binding;
         } else {
             out.push(term);
         }
@@ -280,21 +276,8 @@ fn emit_aligned_ladder(
     out: &mut Vec<Node>,
 ) {
     let ops = term.pauli.ops();
-    if ops.is_empty() {
-        return;
-    }
-    if ops.len() == 1 {
-        let (q, p) = ops[0];
-        let gate = match p {
-            Pauli::X => Gate::Rx(term.theta),
-            Pauli::Y => Gate::Ry(term.theta),
-            Pauli::Z => Gate::Rz(term.theta),
-            Pauli::I => return,
-        };
-        out.push(Node {
-            op: Operation::Gate { gate, target: q },
-            binding: term.binding.clone(),
-        });
+    if ops.len() <= 1 {
+        emit_ordered_ladder(ops, term.theta, term.binding.clone(), out);
         return;
     }
 
@@ -337,7 +320,7 @@ fn emit_aligned_ladder(
 fn emit_ordered_ladder(
     order: &[(usize, Pauli)],
     theta: f64,
-    binding: Option<ParamBinding>,
+    mut binding: Option<ParamBinding>,
     out: &mut Vec<Node>,
 ) {
     if order.is_empty() {
@@ -358,65 +341,19 @@ fn emit_ordered_ladder(
         return;
     }
 
-    let push_g = |out: &mut Vec<Node>, gate: Gate, target: usize| {
-        out.push(Node {
-            op: Operation::Gate { gate, target },
-            binding: None,
-        });
-    };
-
-    // Basis change into Z.
-    for &(q, p) in order {
-        match p {
-            Pauli::X => push_g(out, Gate::H, q),
-            Pauli::Y => {
-                push_g(out, Gate::Sdg, q);
-                push_g(out, Gate::H, q);
+    for op in decompose_pauli_rotation_ordered(order, theta) {
+        let b = if matches!(
+            op,
+            Operation::Gate {
+                gate: Gate::Rz(_),
+                ..
             }
-            Pauli::Z | Pauli::I => {}
-        }
-    }
-    // Forward parity ladder.
-    for w in order.windows(2) {
-        out.push(Node {
-            op: Operation::Controlled {
-                gate: Gate::X,
-                control: w[0].0,
-                target: w[1].0,
-            },
-            binding: None,
-        });
-    }
-    // Central Rz on the last qubit.
-    let root = order.last().unwrap().0;
-    out.push(Node {
-        op: Operation::Gate {
-            gate: Gate::Rz(theta),
-            target: root,
-        },
-        binding,
-    });
-    // Reverse parity ladder.
-    for w in order.windows(2).rev() {
-        out.push(Node {
-            op: Operation::Controlled {
-                gate: Gate::X,
-                control: w[0].0,
-                target: w[1].0,
-            },
-            binding: None,
-        });
-    }
-    // Inverse basis change.
-    for &(q, p) in order {
-        match p {
-            Pauli::X => push_g(out, Gate::H, q),
-            Pauli::Y => {
-                push_g(out, Gate::H, q);
-                push_g(out, Gate::S, q);
-            }
-            Pauli::Z | Pauli::I => {}
-        }
+        ) {
+            binding.take()
+        } else {
+            None
+        };
+        out.push(Node { op, binding: b });
     }
 }
 
@@ -476,37 +413,32 @@ enum CliffGate {
 }
 
 impl CliffGate {
+    fn as_1q(self) -> Option<(usize, Gate)> {
+        match self {
+            CliffGate::H(q) => Some((q, Gate::H)),
+            CliffGate::S(q) => Some((q, Gate::S)),
+            CliffGate::Sdg(q) => Some((q, Gate::Sdg)),
+            CliffGate::X(q) => Some((q, Gate::X)),
+            CliffGate::Y(q) => Some((q, Gate::Y)),
+            CliffGate::Z(q) => Some((q, Gate::Z)),
+            CliffGate::Cx(..) => None,
+        }
+    }
+
     fn to_node(self, qubits: &[usize]) -> Node {
         let op = match self {
-            CliffGate::H(q) => Operation::Gate {
-                gate: Gate::H,
-                target: qubits[q],
-            },
-            CliffGate::S(q) => Operation::Gate {
-                gate: Gate::S,
-                target: qubits[q],
-            },
-            CliffGate::Sdg(q) => Operation::Gate {
-                gate: Gate::Sdg,
-                target: qubits[q],
-            },
-            CliffGate::X(q) => Operation::Gate {
-                gate: Gate::X,
-                target: qubits[q],
-            },
-            CliffGate::Y(q) => Operation::Gate {
-                gate: Gate::Y,
-                target: qubits[q],
-            },
-            CliffGate::Z(q) => Operation::Gate {
-                gate: Gate::Z,
-                target: qubits[q],
-            },
             CliffGate::Cx(c, t) => Operation::Controlled {
                 gate: Gate::X,
                 control: qubits[c],
                 target: qubits[t],
             },
+            other => {
+                let (q, gate) = other.as_1q().expect("1q Clifford");
+                Operation::Gate {
+                    gate,
+                    target: qubits[q],
+                }
+            }
         };
         Node { op, binding: None }
     }
@@ -526,65 +458,36 @@ impl CliffGate {
 
 /// Conjugate a Pauli row `P` by `g`: `P <- g · P · g†`, updating `sign`.
 fn conj_row(row: &mut [Pauli], sign: &mut f64, g: CliffGate) {
-    match g {
-        CliffGate::H(q) => match row[q] {
-            Pauli::I => {}
-            Pauli::X => row[q] = Pauli::Z,
-            Pauli::Z => row[q] = Pauli::X,
-            Pauli::Y => *sign = -*sign,
-        },
-        CliffGate::S(q) => match row[q] {
-            Pauli::I | Pauli::Z => {}
-            Pauli::X => row[q] = Pauli::Y,
-            Pauli::Y => {
-                row[q] = Pauli::X;
-                *sign = -*sign;
-            }
-        },
-        CliffGate::Sdg(q) => match row[q] {
-            Pauli::I | Pauli::Z => {}
-            Pauli::X => {
-                row[q] = Pauli::Y;
-                *sign = -*sign;
-            }
-            Pauli::Y => row[q] = Pauli::X,
-        },
-        CliffGate::X(q) => match row[q] {
-            Pauli::Y | Pauli::Z => *sign = -*sign,
-            Pauli::I | Pauli::X => {}
-        },
-        CliffGate::Y(q) => match row[q] {
-            Pauli::X | Pauli::Z => *sign = -*sign,
-            Pauli::I | Pauli::Y => {}
-        },
-        CliffGate::Z(q) => match row[q] {
-            Pauli::X | Pauli::Y => *sign = -*sign,
-            Pauli::I | Pauli::Z => {}
-        },
-        CliffGate::Cx(c, t) => {
-            let (nc, nt, s) = match (row[c], row[t]) {
-                (Pauli::I, Pauli::I) => (Pauli::I, Pauli::I, 1.0),
-                (Pauli::I, Pauli::X) => (Pauli::I, Pauli::X, 1.0),
-                (Pauli::I, Pauli::Y) => (Pauli::Z, Pauli::Y, 1.0),
-                (Pauli::I, Pauli::Z) => (Pauli::Z, Pauli::Z, 1.0),
-                (Pauli::X, Pauli::I) => (Pauli::X, Pauli::X, 1.0),
-                (Pauli::X, Pauli::X) => (Pauli::X, Pauli::I, 1.0),
-                (Pauli::X, Pauli::Y) => (Pauli::Y, Pauli::Z, 1.0),
-                (Pauli::X, Pauli::Z) => (Pauli::Y, Pauli::Y, -1.0),
-                (Pauli::Y, Pauli::I) => (Pauli::Y, Pauli::X, 1.0),
-                (Pauli::Y, Pauli::X) => (Pauli::Y, Pauli::I, 1.0),
-                (Pauli::Y, Pauli::Y) => (Pauli::X, Pauli::Z, -1.0),
-                (Pauli::Y, Pauli::Z) => (Pauli::X, Pauli::Y, 1.0),
-                (Pauli::Z, Pauli::I) => (Pauli::Z, Pauli::I, 1.0),
-                (Pauli::Z, Pauli::X) => (Pauli::Z, Pauli::X, 1.0),
-                (Pauli::Z, Pauli::Y) => (Pauli::I, Pauli::Y, 1.0),
-                (Pauli::Z, Pauli::Z) => (Pauli::I, Pauli::Z, 1.0),
-            };
-            row[c] = nc;
-            row[t] = nt;
-            *sign *= s;
-        }
+    if let Some((q, gate)) = g.as_1q() {
+        let (np, s) = conjugate_1q_clifford(gate, row[q]).expect("1q Clifford");
+        row[q] = np;
+        *sign *= s;
+        return;
     }
+    let CliffGate::Cx(c, t) = g else {
+        unreachable!("all 1q Cliffords handled above");
+    };
+    let (nc, nt, s) = match (row[c], row[t]) {
+        (Pauli::I, Pauli::I) => (Pauli::I, Pauli::I, 1.0),
+        (Pauli::I, Pauli::X) => (Pauli::I, Pauli::X, 1.0),
+        (Pauli::I, Pauli::Y) => (Pauli::Z, Pauli::Y, 1.0),
+        (Pauli::I, Pauli::Z) => (Pauli::Z, Pauli::Z, 1.0),
+        (Pauli::X, Pauli::I) => (Pauli::X, Pauli::X, 1.0),
+        (Pauli::X, Pauli::X) => (Pauli::X, Pauli::I, 1.0),
+        (Pauli::X, Pauli::Y) => (Pauli::Y, Pauli::Z, 1.0),
+        (Pauli::X, Pauli::Z) => (Pauli::Y, Pauli::Y, -1.0),
+        (Pauli::Y, Pauli::I) => (Pauli::Y, Pauli::X, 1.0),
+        (Pauli::Y, Pauli::X) => (Pauli::Y, Pauli::I, 1.0),
+        (Pauli::Y, Pauli::Y) => (Pauli::X, Pauli::Z, -1.0),
+        (Pauli::Y, Pauli::Z) => (Pauli::X, Pauli::Y, 1.0),
+        (Pauli::Z, Pauli::I) => (Pauli::Z, Pauli::I, 1.0),
+        (Pauli::Z, Pauli::X) => (Pauli::Z, Pauli::X, 1.0),
+        (Pauli::Z, Pauli::Y) => (Pauli::I, Pauli::Y, 1.0),
+        (Pauli::Z, Pauli::Z) => (Pauli::I, Pauli::Z, 1.0),
+    };
+    row[c] = nc;
+    row[t] = nt;
+    *sign *= s;
 }
 
 /// Simultaneous Clifford diagonalization + GraySynth for a mutually-commuting
@@ -760,224 +663,359 @@ fn synth_cluster_clifford_graysynth(cluster: &[PauliTerm], tol: f64) -> Option<V
     Some(quick_cancel_cx_1q(out))
 }
 
-/// Clifford-tracked Pauli-network synthesis for an arbitrary (commuting or
-/// non-commuting) sequence of `PauliRotation`s on at most 10 active qubits.
-///
-/// Reduces each front-layer Pauli rotation to weight 1 using lookahead-guided
-/// CNOTs without uncomputing between terms, accumulating the running Clifford
-/// `C` in a `2k × 2k` symplectic tableau and restoring `C†` once at the end.
-/// Returns `Some((nodes, global_phase_adjustment))`.
-fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)> {
-    let mut qubits: Vec<usize> = Vec::new();
-    for t in items {
-        for q in t.pauli.qubits() {
-            if !qubits.contains(&q) {
-                qubits.push(q);
-            }
+/// Live Clifford stabilizer/destabilizer tableau tracking
+/// `x_img[q] = C X_q C†`, `z_img[q] = C Z_q C†`, and applied gates.
+struct Tableau {
+    x_img: Vec<Vec<Pauli>>,
+    x_sign: Vec<f64>,
+    z_img: Vec<Vec<Pauli>>,
+    z_sign: Vec<f64>,
+    gates: Vec<CliffGate>,
+}
+
+impl Tableau {
+    fn identity(k: usize) -> Self {
+        let x_img = (0..k)
+            .map(|q| {
+                let mut r = vec![Pauli::I; k];
+                r[q] = Pauli::X;
+                r
+            })
+            .collect();
+        let z_img = (0..k)
+            .map(|q| {
+                let mut r = vec![Pauli::I; k];
+                r[q] = Pauli::Z;
+                r
+            })
+            .collect();
+        Self {
+            x_img,
+            x_sign: vec![1.0; k],
+            z_img,
+            z_sign: vec![1.0; k],
+            gates: Vec::new(),
         }
     }
-    qubits.sort_unstable();
-    let k = qubits.len();
-    if !(2..=10).contains(&k) {
-        return None;
-    }
-    let q_to_local: HashMap<usize, usize> =
-        qubits.iter().enumerate().map(|(i, &q)| (q, i)).collect();
 
-    struct LiveTerm {
-        row: Vec<Pauli>,
-        sign: f64,
-        theta: f64,
-        binding: Option<ParamBinding>,
-        done: bool,
+    fn n_qubits(&self) -> usize {
+        self.x_img.len()
     }
 
-    let mut terms: Vec<LiveTerm> = items
-        .iter()
-        .map(|t| {
-            let mut row = vec![Pauli::I; k];
-            for &(q, p) in t.pauli.ops() {
-                row[q_to_local[&q]] = p;
-            }
-            LiveTerm {
-                row,
-                sign: 1.0,
-                theta: t.theta,
-                binding: t.binding.clone(),
-                done: false,
-            }
-        })
-        .collect();
-
-    // Live Clifford tableau representing C = G_{L-1} ... G_0:
-    // x_img[q] = C X_q C†, z_img[q] = C Z_q C†.
-    let mut x_img: Vec<Vec<Pauli>> = (0..k)
-        .map(|q| {
-            let mut r = vec![Pauli::I; k];
-            r[q] = Pauli::X;
-            r
-        })
-        .collect();
-    let mut z_img: Vec<Vec<Pauli>> = (0..k)
-        .map(|q| {
-            let mut r = vec![Pauli::I; k];
-            r[q] = Pauli::Z;
-            r
-        })
-        .collect();
-    let mut x_sign = vec![1.0f64; k];
-    let mut z_sign = vec![1.0f64; k];
-
-    let mut forward_cliff: Vec<CliffGate> = Vec::new();
-    let mut out: Vec<Node> = Vec::new();
-
-    let rows_commute = |a: &[Pauli], b: &[Pauli]| -> bool {
-        let mut diff = 0usize;
-        for (&pa, &pb) in a.iter().zip(b.iter()) {
-            if pa != Pauli::I && pb != Pauli::I && pa != pb {
-                diff += 1;
-            }
+    fn apply(&mut self, g: CliffGate) {
+        self.gates.push(g);
+        for i in 0..self.x_img.len() {
+            conj_row(&mut self.x_img[i], &mut self.x_sign[i], g);
+            conj_row(&mut self.z_img[i], &mut self.z_sign[i], g);
         }
-        diff.is_multiple_of(2)
-    };
+    }
 
-    let row_weight = |r: &[Pauli]| -> usize { r.iter().filter(|&&p| p != Pauli::I).count() };
+    fn apply_h(&mut self, q: usize) {
+        self.apply(CliffGate::H(q));
+    }
 
-    let apply_cliff = |g: CliffGate,
-                       terms: &mut [LiveTerm],
-                       x_img: &mut [Vec<Pauli>],
-                       x_sign: &mut [f64],
-                       z_img: &mut [Vec<Pauli>],
-                       z_sign: &mut [f64],
-                       forward_cliff: &mut Vec<CliffGate>,
-                       out: &mut Vec<Node>| {
-        forward_cliff.push(g);
-        out.push(g.to_node(&qubits));
+    fn apply_s(&mut self, q: usize) {
+        self.apply(CliffGate::S(q));
+    }
+
+    fn apply_sdg(&mut self, q: usize) {
+        self.apply(CliffGate::Sdg(q));
+    }
+
+    fn apply_x(&mut self, q: usize) {
+        self.apply(CliffGate::X(q));
+    }
+
+    fn apply_y(&mut self, q: usize) {
+        self.apply(CliffGate::Y(q));
+    }
+
+    fn apply_z(&mut self, q: usize) {
+        self.apply(CliffGate::Z(q));
+    }
+
+    fn apply_cx(&mut self, c: usize, t: usize) {
+        self.apply(CliffGate::Cx(c, t));
+    }
+
+    fn take_gates(&mut self) -> Vec<CliffGate> {
+        std::mem::take(&mut self.gates)
+    }
+
+    /// Synthesize a minimal-CNOT Clifford sequence `D` that maps this tableau
+    /// back to `(+X_q, +Z_q)` for every qubit `q = 0..k-1`.
+    fn synthesize_inverse(mut self) -> Vec<CliffGate> {
+        self.gates.clear();
+        let k = self.n_qubits();
+        let mut done = vec![false; k];
+
+        // Process qubits in greedy minimum-weight order so fewer CNOTs are emitted.
+        for _ in 0..k {
+            let q = (0..k)
+                .filter(|&i| !done[i])
+                .min_by_key(|&i| {
+                    let wz = row_weight(&self.z_img[i]);
+                    let wx = row_weight(&self.x_img[i]);
+                    (wz + wx, wz, i)
+                })
+                .unwrap();
+
+            self.reduce_z_row(q, &done);
+            self.reduce_x_row(q, &done);
+            done[q] = true;
+        }
+
+        // Fix signs with single-qubit Paulis (0 CNOTs).
         for q in 0..k {
-            conj_row(&mut x_img[q], &mut x_sign[q], g);
-            conj_row(&mut z_img[q], &mut z_sign[q], g);
+            match (self.x_sign[q] < 0.0, self.z_sign[q] < 0.0) {
+                (true, true) => self.apply_y(q),
+                (true, false) => self.apply_z(q),
+                (false, true) => self.apply_x(q),
+                (false, false) => {}
+            }
         }
-        for t in terms.iter_mut() {
+
+        self.gates
+    }
+
+    /// Reduce `z_img[q]` to `±Z_q` on the remaining active qubits.
+    fn reduce_z_row(&mut self, q: usize, done: &[bool]) {
+        let k = self.n_qubits();
+        for (j, &is_done) in done.iter().enumerate() {
+            if is_done {
+                continue;
+            }
+            match self.z_img[q][j] {
+                Pauli::I | Pauli::Z => {}
+                Pauli::X => self.apply_h(j),
+                Pauli::Y => {
+                    self.apply_sdg(j);
+                    self.apply_h(j);
+                }
+            }
+        }
+
+        // Ensure z_img[q][q] == Z.
+        if self.z_img[q][q] != Pauli::Z {
+            let p = (0..k)
+                .find(|&j| !done[j] && self.z_img[q][j] == Pauli::Z)
+                .expect("stabilizer row is non-identity");
+            // CX(q, p) maps (I_q, Z_p) -> (Z_q, Z_p)!
+            self.apply_cx(q, p);
+        }
+        // Clear all other Z entries in z_img[q]: CX(j, q) maps (Z_j, Z_q) -> (I_j, Z_q)!
+        for (j, &is_done) in done.iter().enumerate() {
+            if !is_done && j != q && self.z_img[q][j] == Pauli::Z {
+                self.apply_cx(j, q);
+            }
+        }
+    }
+
+    /// Reduce `x_img[q]` to `±X_q` without disturbing `z_img[q] == ±Z_q`.
+    fn reduce_x_row(&mut self, q: usize, done: &[bool]) {
+        if self.x_img[q][q] == Pauli::Y {
+            self.apply_s(q);
+        }
+        debug_assert_eq!(self.x_img[q][q], Pauli::X);
+
+        for (j, &is_done) in done.iter().enumerate() {
+            if is_done || j == q {
+                continue;
+            }
+            match self.x_img[q][j] {
+                Pauli::I => continue,
+                Pauli::X => {}
+                Pauli::Z => self.apply_h(j),
+                Pauli::Y => self.apply_sdg(j),
+            }
+            // CX(q, j) maps (X_q, X_j) -> (X_q, I_j) and leaves (Z_q, I_j) untouched!
+            self.apply_cx(q, j);
+        }
+    }
+}
+
+fn rows_commute(a: &[Pauli], b: &[Pauli]) -> bool {
+    let mut diff = 0usize;
+    for (&pa, &pb) in a.iter().zip(b.iter()) {
+        if pa != Pauli::I && pb != Pauli::I && pa != pb {
+            diff += 1;
+        }
+    }
+    diff.is_multiple_of(2)
+}
+
+fn row_weight(r: &[Pauli]) -> usize {
+    r.iter().filter(|&&p| p != Pauli::I).count()
+}
+
+struct LiveTerm {
+    row: Vec<Pauli>,
+    sign: f64,
+    theta: f64,
+    binding: Option<ParamBinding>,
+    done: bool,
+}
+
+/// Synthesis state for Clifford-tracked Pauli-network reduction.
+struct PauliNetworkSynth {
+    qubits: Vec<usize>,
+    terms: Vec<LiveTerm>,
+    tableau: Tableau,
+    out: Vec<Node>,
+    tol: f64,
+}
+
+impl PauliNetworkSynth {
+    fn new(items: &[PauliTerm], tol: f64) -> Option<Self> {
+        let mut qubits: Vec<usize> = Vec::new();
+        for t in items {
+            for q in t.pauli.qubits() {
+                if !qubits.contains(&q) {
+                    qubits.push(q);
+                }
+            }
+        }
+        qubits.sort_unstable();
+        let k = qubits.len();
+        if !(2..=10).contains(&k) {
+            return None;
+        }
+        let q_to_local: HashMap<usize, usize> =
+            qubits.iter().enumerate().map(|(i, &q)| (q, i)).collect();
+
+        let terms = items
+            .iter()
+            .map(|t| {
+                let mut row = vec![Pauli::I; k];
+                for &(q, p) in t.pauli.ops() {
+                    row[q_to_local[&q]] = p;
+                }
+                LiveTerm {
+                    row,
+                    sign: 1.0,
+                    theta: t.theta,
+                    binding: t.binding.clone(),
+                    done: false,
+                }
+            })
+            .collect();
+
+        Some(Self {
+            qubits,
+            terms,
+            tableau: Tableau::identity(k),
+            out: Vec::new(),
+            tol,
+        })
+    }
+
+    fn apply_cliff(&mut self, g: CliffGate) {
+        self.tableau.apply(g);
+        self.out.push(g.to_node(&self.qubits));
+        for t in &mut self.terms {
             if !t.done {
                 conj_row(&mut t.row, &mut t.sign, g);
             }
         }
-    };
+    }
 
-    // Compute front commuting layer of undone terms: indices `j` that commute
-    // with every earlier undone index `i < j`.
-    let front_layer = |terms: &[LiveTerm]| -> Vec<usize> {
+    /// Compute front commuting layer of undone terms: indices `j` that commute
+    /// with every earlier undone index `i < j`.
+    fn front_layer(&self) -> Vec<usize> {
         let mut front = Vec::new();
         let mut undone = Vec::new();
-        for (j, t) in terms.iter().enumerate() {
+        for (j, t) in self.terms.iter().enumerate() {
             if t.done {
                 continue;
             }
             if undone
                 .iter()
-                .all(|&i: &usize| rows_commute(&terms[i].row, &t.row))
+                .all(|&i: &usize| rows_commute(&self.terms[i].row, &t.row))
             {
                 front.push(j);
             }
             undone.push(j);
         }
         front
-    };
+    }
 
-    // Emit any front-layer term that has reached weight 0 or 1, and merge
-    // duplicate Pauli strings in the front layer!
-    let emit_ready = |terms: &mut [LiveTerm], out: &mut Vec<Node>, tol: f64| {
-        loop {
-            let mut progress = false;
-            let front = front_layer(terms);
-
-            // Merge identical Pauli strings in the front layer.
-            for a_pos in 0..front.len() {
-                let ia = front[a_pos];
-                if terms[ia].done {
+    /// Merge identical Pauli strings within `front`.
+    fn merge_front_duplicates(&mut self, front: &[usize]) -> bool {
+        let mut progress = false;
+        for a_pos in 0..front.len() {
+            let ia = front[a_pos];
+            if self.terms[ia].done {
+                continue;
+            }
+            for &ib in &front[a_pos + 1..] {
+                if self.terms[ib].done || self.terms[ia].row != self.terms[ib].row {
                     continue;
                 }
-                for &ib in &front[a_pos + 1..] {
-                    if terms[ib].done || terms[ia].row != terms[ib].row {
-                        continue;
-                    }
-                    let eff_a = terms[ia].sign * terms[ia].theta;
-                    let eff_b = terms[ib].sign * terms[ib].theta;
-                    let sign_a = terms[ia].sign;
-                    let sign_b = terms[ib].sign;
-                    let ba = terms[ia].binding.take();
-                    let bb = terms[ib].binding.take();
-                    match (ba, bb) {
-                        (None, None) => {
-                            terms[ia].sign = 1.0;
-                            terms[ia].theta = wrap_2pi(eff_a + eff_b);
-                        }
-                        (Some(ba), None) => {
-                            let merged = ba.scaled(sign_a).with_added_offset(eff_b);
-                            terms[ia].sign = 1.0;
-                            terms[ia].theta = merged.offset;
-                            terms[ia].binding = Some(merged);
-                        }
-                        (None, Some(bb)) => {
-                            let merged = bb.scaled(sign_b).with_added_offset(eff_a);
-                            terms[ia].sign = 1.0;
-                            terms[ia].theta = merged.offset;
-                            terms[ia].binding = Some(merged);
-                        }
-                        (Some(ba), Some(bb)) => {
-                            let sa = ba.scaled(sign_a);
-                            let sb = bb.scaled(sign_b);
-                            let offset = sa.offset + sb.offset;
-                            terms[ia].sign = 1.0;
-                            match sa.add(&sb, tol) {
-                                None => {
-                                    terms[ia].binding = None;
-                                    terms[ia].theta = wrap_2pi(offset);
-                                }
-                                Some(merged) => {
-                                    terms[ia].theta = merged.offset;
-                                    terms[ia].binding = Some(merged);
-                                }
-                            }
-                        }
-                    }
-                    terms[ib].done = true;
-                    progress = true;
-                }
+                let eff_a = self.terms[ia].sign * self.terms[ia].theta;
+                let eff_b = self.terms[ib].sign * self.terms[ib].theta;
+                let sa = self.terms[ia]
+                    .binding
+                    .take()
+                    .map(|b| b.scaled(self.terms[ia].sign));
+                let sb = self.terms[ib]
+                    .binding
+                    .take()
+                    .map(|b| b.scaled(self.terms[ib].sign));
+                let (angle, binding) =
+                    ParamBinding::merge_angles(eff_a, sa.as_ref(), eff_b, sb.as_ref(), self.tol);
+                self.terms[ia].sign = 1.0;
+                self.terms[ia].theta = if binding.is_some() {
+                    angle
+                } else {
+                    wrap_2pi(angle)
+                };
+                self.terms[ia].binding = binding;
+                self.terms[ib].done = true;
+                progress = true;
             }
+        }
+        progress
+    }
+
+    /// Emit any front-layer term that has reached weight 0 or 1, and merge
+    /// duplicate Pauli strings in the front layer.
+    fn emit_ready(&mut self) {
+        loop {
+            let front = self.front_layer();
+            let mut progress = self.merge_front_duplicates(&front);
 
             // Emit any front-layer term of weight <= 1.
             for &j in &front {
-                if terms[j].done {
+                if self.terms[j].done {
                     continue;
                 }
-                let w = row_weight(&terms[j].row);
+                let w = row_weight(&self.terms[j].row);
                 if w == 0 {
-                    terms[j].done = true;
+                    self.terms[j].done = true;
                     progress = true;
                 } else if w == 1 {
-                    let (q, p) = terms[j]
+                    let (q, p) = self.terms[j]
                         .row
                         .iter()
                         .enumerate()
                         .find(|&(_, &p)| p != Pauli::I)
                         .map(|(q, &p)| (q, p))
                         .unwrap();
-                    let s = terms[j].sign;
-                    let theta = s * terms[j].theta;
-                    let binding = terms[j].binding.as_ref().map(|b| b.scaled(s));
-                    terms[j].done = true;
-                    if binding.is_some() || wrap_2pi(theta).abs() > tol {
+                    let s = self.terms[j].sign;
+                    let theta = s * self.terms[j].theta;
+                    let binding = self.terms[j].binding.as_ref().map(|b| b.scaled(s));
+                    self.terms[j].done = true;
+                    if binding.is_some() || wrap_2pi(theta).abs() > self.tol {
                         let gate = match p {
                             Pauli::X => Gate::Rx(theta),
                             Pauli::Y => Gate::Ry(theta),
                             Pauli::Z => Gate::Rz(theta),
                             Pauli::I => unreachable!(),
                         };
-                        out.push(Node {
+                        self.out.push(Node {
                             op: Operation::Gate {
                                 gate,
-                                target: qubits[q],
+                                target: self.qubits[q],
                             },
                             binding,
                         });
@@ -990,18 +1028,15 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
                 break;
             }
         }
-    };
+    }
 
-    // Main loop: repeatedly reduce the best front-layer term to weight 1.
-    loop {
-        emit_ready(&mut terms, &mut out, tol);
-        let front = front_layer(&terms);
-        if front.is_empty() {
-            break;
-        }
-
+    /// Pick the best lookahead-scored single-CNOT reduction sequence across
+    /// minimum-weight front-layer terms.
+    fn pick_best_reduction(&self, front: &[usize]) -> Vec<CliffGate> {
+        let k = self.qubits.len();
         // Collect upcoming undone terms (lookahead window up to 24 terms) for scoring.
-        let lookahead: Vec<usize> = terms
+        let lookahead: Vec<usize> = self
+            .terms
             .iter()
             .enumerate()
             .filter(|(_, t)| !t.done)
@@ -1009,16 +1044,15 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
             .take(24)
             .collect();
 
-        // Pick best single-CNOT reduction across all minimum-weight front-layer terms!
         let min_w = front
             .iter()
-            .map(|&j| row_weight(&terms[j].row))
+            .map(|&j| row_weight(&self.terms[j].row))
             .min()
             .unwrap();
         let candidates_j: Vec<usize> = front
             .iter()
             .copied()
-            .filter(|&j| row_weight(&terms[j].row) <= min_w + 1)
+            .filter(|&j| row_weight(&self.terms[j].row) <= min_w + 1)
             .take(8)
             .collect();
 
@@ -1026,68 +1060,16 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
         let mut best_score = i64::MAX;
 
         for &j in &candidates_j {
-            let supp: Vec<usize> = (0..k).filter(|&q| terms[j].row[q] != Pauli::I).collect();
+            let supp: Vec<usize> = (0..k)
+                .filter(|&q| self.terms[j].row[q] != Pauli::I)
+                .collect();
             for &c in &supp {
                 for &t in &supp {
                     if c == t {
                         continue;
                     }
-                    // Try both Z-reduction (removes `c` via CX(c,t) when c=Z, t∈{Z,Y})
-                    // and X-reduction (removes `t` via CX(c,t) when c∈{X,Y}, t=X)!
-                    let mut z_seq = Vec::with_capacity(4);
-                    match terms[j].row[c] {
-                        Pauli::Z => {}
-                        Pauli::X => z_seq.push(CliffGate::H(c)),
-                        Pauli::Y => {
-                            z_seq.push(CliffGate::Sdg(c));
-                            z_seq.push(CliffGate::H(c));
-                        }
-                        Pauli::I => unreachable!(),
-                    }
-                    match terms[j].row[t] {
-                        Pauli::Z | Pauli::Y => {}
-                        Pauli::X => z_seq.push(CliffGate::H(t)),
-                        Pauli::I => unreachable!(),
-                    }
-                    z_seq.push(CliffGate::Cx(c, t));
-
-                    let mut x_seq = Vec::with_capacity(4);
-                    match terms[j].row[c] {
-                        Pauli::X | Pauli::Y => {}
-                        Pauli::Z => x_seq.push(CliffGate::H(c)),
-                        Pauli::I => unreachable!(),
-                    }
-                    match terms[j].row[t] {
-                        Pauli::X => {}
-                        Pauli::Z => x_seq.push(CliffGate::H(t)),
-                        Pauli::Y => x_seq.push(CliffGate::Sdg(t)),
-                        Pauli::I => unreachable!(),
-                    }
-                    x_seq.push(CliffGate::Cx(c, t));
-
-                    for seq in [z_seq, x_seq] {
-                        // Score `seq` on the lookahead window: smaller score = better!
-                        let mut score = (seq.len() as i64) * 2;
-                        for (rank, &idx) in lookahead.iter().enumerate() {
-                            let w_before = row_weight(&terms[idx].row) as i64;
-                            let mut sim = terms[idx].row.clone();
-                            let mut dummy_sign = 1.0;
-                            for &g in &seq {
-                                conj_row(&mut sim, &mut dummy_sign, g);
-                            }
-                            let w_after = row_weight(&sim) as i64;
-                            let is_front = front.contains(&idx);
-                            let weight = if is_front {
-                                16
-                            } else {
-                                (12i64 - (rank as i64 / 2)).max(2)
-                            };
-                            score += weight * (w_after - w_before);
-                            if is_front && w_after == 1 {
-                                score -= 40;
-                            }
-                        }
-
+                    for seq in reduction_sequences(&self.terms[j].row, c, t) {
+                        let score = self.score_reduction_seq(&seq, front, &lookahead);
                         if score < best_score {
                             best_score = score;
                             best_seq = Some(seq);
@@ -1097,31 +1079,107 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
             }
         }
 
-        let seq = best_seq.expect("front layer has at least one weight >= 2 term");
-        for g in seq {
-            apply_cliff(
-                g,
-                &mut terms,
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut forward_cliff,
-                &mut out,
-            );
-        }
+        best_seq.expect("front layer has at least one weight >= 2 term")
     }
 
-    // Synthesize C† from the live tableau (x_img, z_img) with minimal CNOTs!
-    let d_gates = synthesize_clifford_inverse(x_img, x_sign, z_img, z_sign);
+    fn score_reduction_seq(&self, seq: &[CliffGate], front: &[usize], lookahead: &[usize]) -> i64 {
+        let mut score = (seq.len() as i64) * 2;
+        for (rank, &idx) in lookahead.iter().enumerate() {
+            let w_before = row_weight(&self.terms[idx].row) as i64;
+            let mut sim = self.terms[idx].row.clone();
+            let mut dummy_sign = 1.0;
+            for &g in seq {
+                conj_row(&mut sim, &mut dummy_sign, g);
+            }
+            let w_after = row_weight(&sim) as i64;
+            let is_front = front.contains(&idx);
+            let weight = if is_front {
+                16
+            } else {
+                (12i64 - (rank as i64 / 2)).max(2)
+            };
+            score += weight * (w_after - w_before);
+            if is_front && w_after == 1 {
+                score -= 40;
+            }
+        }
+        score
+    }
 
-    // Compute exact global phase of (D · C) = e^{iφ} I on k <= 10 qubits!
+    fn run(mut self) -> (Vec<Node>, f64) {
+        // Main loop: repeatedly reduce the best front-layer term to weight 1.
+        loop {
+            self.emit_ready();
+            let front = self.front_layer();
+            if front.is_empty() {
+                break;
+            }
+            let seq = self.pick_best_reduction(&front);
+            for g in seq {
+                self.apply_cliff(g);
+            }
+        }
+
+        // Synthesize C† from the live tableau with minimal CNOTs!
+        let k = self.qubits.len();
+        let forward_cliff = self.tableau.take_gates();
+        let d_gates = self.tableau.synthesize_inverse();
+        let phase_fix = clifford_product_phase(k, &forward_cliff, &d_gates);
+
+        for g in d_gates {
+            self.out.push(g.to_node(&self.qubits));
+        }
+
+        (quick_cancel_cx_1q(self.out), phase_fix)
+    }
+}
+
+/// Build the two single-CNOT weight-reduction sequences on `(c, t)` for `row`:
+/// Z-reduction (removes `c` via `CX(c, t)` when `c=Z, t∈{Z,Y}`) and
+/// X-reduction (removes `t` via `CX(c, t)` when `c∈{X,Y}, t=X`).
+fn reduction_sequences(row: &[Pauli], c: usize, t: usize) -> [Vec<CliffGate>; 2] {
+    let mut z_seq = Vec::with_capacity(4);
+    match row[c] {
+        Pauli::Z => {}
+        Pauli::X => z_seq.push(CliffGate::H(c)),
+        Pauli::Y => {
+            z_seq.push(CliffGate::Sdg(c));
+            z_seq.push(CliffGate::H(c));
+        }
+        Pauli::I => unreachable!(),
+    }
+    match row[t] {
+        Pauli::Z | Pauli::Y => {}
+        Pauli::X => z_seq.push(CliffGate::H(t)),
+        Pauli::I => unreachable!(),
+    }
+    z_seq.push(CliffGate::Cx(c, t));
+
+    let mut x_seq = Vec::with_capacity(4);
+    match row[c] {
+        Pauli::X | Pauli::Y => {}
+        Pauli::Z => x_seq.push(CliffGate::H(c)),
+        Pauli::I => unreachable!(),
+    }
+    match row[t] {
+        Pauli::X => {}
+        Pauli::Z => x_seq.push(CliffGate::H(t)),
+        Pauli::Y => x_seq.push(CliffGate::Sdg(t)),
+        Pauli::I => unreachable!(),
+    }
+    x_seq.push(CliffGate::Cx(c, t));
+
+    [z_seq, x_seq]
+}
+
+/// Compute exact global phase adjustment `-φ` where `D · C = e^{iφ} I` on `k <= 10` qubits.
+fn clifford_product_phase(k: usize, forward_cliff: &[CliffGate], d_gates: &[CliffGate]) -> f64 {
     let mut check_circ = Circuit::new(k);
     let local_qubits: Vec<usize> = (0..k).collect();
-    for &g in &forward_cliff {
+    for &g in forward_cliff {
         check_circ.push(g.to_node(&local_qubits).op).unwrap();
     }
-    for &g in &d_gates {
+    for &g in d_gates {
         check_circ.push(g.to_node(&local_qubits).op).unwrap();
     }
     let state = Statevector::from_circuit(&check_circ);
@@ -1131,200 +1189,18 @@ fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)
         "Clifford inverse verification failed: |⟨0|DC|0⟩| = {}",
         amp0.norm()
     );
-    let phase_fix = wrap_pi(-amp0.arg());
-
-    for g in d_gates {
-        out.push(g.to_node(&qubits));
-    }
-
-    Some((quick_cancel_cx_1q(out), phase_fix))
+    wrap_pi(-amp0.arg())
 }
 
-/// Synthesize a minimal-CNOT Clifford sequence `D` that maps the tableau
-/// `(x_img, x_sign, z_img, z_sign)` back to `(+X_q, +Z_q)` for every qubit
-/// `q = 0..k-1`.
-fn synthesize_clifford_inverse(
-    mut x_img: Vec<Vec<Pauli>>,
-    mut x_sign: Vec<f64>,
-    mut z_img: Vec<Vec<Pauli>>,
-    mut z_sign: Vec<f64>,
-) -> Vec<CliffGate> {
-    let k = x_img.len();
-    let mut gates = Vec::new();
-    let mut done = vec![false; k];
-
-    let apply = |g: CliffGate,
-                 x_img: &mut [Vec<Pauli>],
-                 x_sign: &mut [f64],
-                 z_img: &mut [Vec<Pauli>],
-                 z_sign: &mut [f64],
-                 gates: &mut Vec<CliffGate>| {
-        gates.push(g);
-        for i in 0..k {
-            conj_row(&mut x_img[i], &mut x_sign[i], g);
-            conj_row(&mut z_img[i], &mut z_sign[i], g);
-        }
-    };
-
-    // Process qubits in greedy minimum-weight order so fewer CNOTs are emitted.
-    for _ in 0..k {
-        let q = (0..k)
-            .filter(|&i| !done[i])
-            .min_by_key(|&i| {
-                let wz = z_img[i].iter().filter(|&&p| p != Pauli::I).count();
-                let wx = x_img[i].iter().filter(|&&p| p != Pauli::I).count();
-                (wz + wx, wz, i)
-            })
-            .unwrap();
-
-        // Step 1: Turn every non-I entry of z_img[q] into Z using 1q Cliffords.
-        for j in 0..k {
-            if done[j] {
-                continue;
-            }
-            match z_img[q][j] {
-                Pauli::I | Pauli::Z => {}
-                Pauli::X => apply(
-                    CliffGate::H(j),
-                    &mut x_img,
-                    &mut x_sign,
-                    &mut z_img,
-                    &mut z_sign,
-                    &mut gates,
-                ),
-                Pauli::Y => {
-                    apply(
-                        CliffGate::Sdg(j),
-                        &mut x_img,
-                        &mut x_sign,
-                        &mut z_img,
-                        &mut z_sign,
-                        &mut gates,
-                    );
-                    apply(
-                        CliffGate::H(j),
-                        &mut x_img,
-                        &mut x_sign,
-                        &mut z_img,
-                        &mut z_sign,
-                        &mut gates,
-                    );
-                }
-            }
-        }
-
-        // Ensure z_img[q][q] == Z.
-        if z_img[q][q] != Pauli::Z {
-            let p = (0..k)
-                .find(|&j| !done[j] && z_img[q][j] == Pauli::Z)
-                .expect("stabilizer row is non-identity");
-            // CX(q, p) maps (I_q, Z_p) -> (Z_q, Z_p)!
-            apply(
-                CliffGate::Cx(q, p),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            );
-        }
-        // Clear all other Z entries in z_img[q]: CX(j, q) maps (Z_j, Z_q) -> (I_j, Z_q)!
-        for j in 0..k {
-            if !done[j] && j != q && z_img[q][j] == Pauli::Z {
-                apply(
-                    CliffGate::Cx(j, q),
-                    &mut x_img,
-                    &mut x_sign,
-                    &mut z_img,
-                    &mut z_sign,
-                    &mut gates,
-                );
-            }
-        }
-
-        // Step 2: Reduce x_img[q] to ±X_q without touching z_img[q] == ±Z_q.
-        if x_img[q][q] == Pauli::Y {
-            apply(
-                CliffGate::S(q),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            );
-        }
-        debug_assert_eq!(x_img[q][q], Pauli::X);
-
-        for j in 0..k {
-            if done[j] || j == q {
-                continue;
-            }
-            match x_img[q][j] {
-                Pauli::I => continue,
-                Pauli::X => {}
-                Pauli::Z => apply(
-                    CliffGate::H(j),
-                    &mut x_img,
-                    &mut x_sign,
-                    &mut z_img,
-                    &mut z_sign,
-                    &mut gates,
-                ),
-                Pauli::Y => apply(
-                    CliffGate::Sdg(j),
-                    &mut x_img,
-                    &mut x_sign,
-                    &mut z_img,
-                    &mut z_sign,
-                    &mut gates,
-                ),
-            }
-            // CX(q, j) maps (X_q, X_j) -> (X_q, I_j) and leaves (Z_q, I_j) untouched!
-            apply(
-                CliffGate::Cx(q, j),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            );
-        }
-
-        done[q] = true;
-    }
-
-    // Step 3: Fix signs with single-qubit Paulis (0 CNOTs).
-    for q in 0..k {
-        match (x_sign[q] < 0.0, z_sign[q] < 0.0) {
-            (true, true) => apply(
-                CliffGate::Y(q),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            ),
-            (true, false) => apply(
-                CliffGate::Z(q),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            ),
-            (false, true) => apply(
-                CliffGate::X(q),
-                &mut x_img,
-                &mut x_sign,
-                &mut z_img,
-                &mut z_sign,
-                &mut gates,
-            ),
-            (false, false) => {}
-        }
-    }
-
-    gates
+/// Clifford-tracked Pauli-network synthesis for an arbitrary (commuting or
+/// non-commuting) sequence of `PauliRotation`s on at most 10 active qubits.
+///
+/// Reduces each front-layer Pauli rotation to weight 1 using lookahead-guided
+/// CNOTs without uncomputing between terms, accumulating the running Clifford
+/// `C` in a `2k × 2k` symplectic tableau and restoring `C†` once at the end.
+/// Returns `Some((nodes, global_phase_adjustment))`.
+fn synth_pauli_network(items: &[PauliTerm], tol: f64) -> Option<(Vec<Node>, f64)> {
+    Some(PauliNetworkSynth::new(items, tol)?.run())
 }
 
 struct ZTerm {
@@ -1495,36 +1371,12 @@ fn graysynth(terms: &mut [ZTerm], qubits: &[usize], tol: f64) -> Vec<Node> {
 /// sequence of `(control, target)` CNOTs (`row[t] ^= row[c]`) in forward order.
 fn reduce_parity_to_identity(parity: &[u64]) -> Vec<(usize, usize)> {
     let k = parity.len();
-    if parity.iter().enumerate().all(|(i, &r)| r == (1u64 << i)) {
-        return Vec::new();
+    if k <= 16
+        && let Some(ops) = reduce_gf2_greedy(parity, k * k + 1)
+    {
+        return ops;
     }
-    if k <= 16 {
-        let small: Vec<u16> = parity.iter().map(|&r| r as u16).collect();
-        if let Some(ops) = reduce_gf2_greedy(&small, k * k + 1) {
-            return ops;
-        }
-    }
-    // General Gaussian elimination for k <= 64.
-    let mut m = parity.to_vec();
-    let mut ops = Vec::new();
-    for col in 0..k {
-        let bit = 1u64 << col;
-        if m[col] & bit == 0 {
-            let src = (col + 1..k)
-                .find(|&r| m[r] & bit != 0)
-                .or_else(|| (0..col).find(|&r| m[r] & bit != 0))
-                .expect("parity matrix is invertible");
-            m[col] ^= m[src];
-            ops.push((src, col));
-        }
-        for r in 0..k {
-            if r != col && m[r] & bit != 0 {
-                m[r] ^= m[col];
-                ops.push((col, r));
-            }
-        }
-    }
-    ops
+    reduce_gf2_gaussian(parity).expect("parity matrix is invertible")
 }
 
 /// Fast local cancellation of adjacent self-inverse gates (`CX`, `H`, `S/Sdg`)
@@ -1539,11 +1391,12 @@ fn quick_cancel_cx_1q(nodes: Vec<Node>) -> Vec<Node> {
     let mut last_on: Vec<Option<usize>> = vec![None; max_q];
 
     for node in nodes {
-        let qs = node.op.qubits();
+        let qs = node.op.qubits_iter();
         let same_pred = qs
-            .first()
-            .and_then(|&q0| last_on[q0])
-            .filter(|&p| qs.iter().all(|&q| last_on[q] == Some(p)));
+            .clone()
+            .next()
+            .and_then(|q0| last_on[q0])
+            .filter(|&p| qs.clone().all(|q| last_on[q] == Some(p)));
         if let Some(p) = same_pred
             && let Some(prev) = &out[p]
             && prev.binding.is_none()
@@ -1551,11 +1404,11 @@ fn quick_cancel_cx_1q(nodes: Vec<Node>) -> Vec<Node> {
             && is_exact_inverse_pair(&prev.op, &node.op)
         {
             out[p] = None;
-            for &q in &qs {
+            for q in qs {
                 last_on[q] = None;
                 for (idx, maybe) in out.iter().enumerate().rev() {
                     if let Some(n) = maybe
-                        && n.op.qubits().contains(&q)
+                        && n.op.qubits_iter().contains(q)
                     {
                         last_on[q] = Some(idx);
                         break;
@@ -1565,7 +1418,7 @@ fn quick_cancel_cx_1q(nodes: Vec<Node>) -> Vec<Node> {
             continue;
         }
         let idx = out.len();
-        for &q in &qs {
+        for q in qs {
             last_on[q] = Some(idx);
         }
         out.push(Some(node));

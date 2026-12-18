@@ -61,6 +61,7 @@ pub mod sparse;
 pub mod stabilizer;
 pub mod statevector;
 mod trajectory;
+mod util;
 
 pub use circuit::{Circuit, Operation, QuditRotationKind};
 pub use classical::{BinaryOp, Condition, Expr, Instruction};

@@ -1,7 +1,9 @@
 //! Scalar abstraction for real (`f64`) and complex (`Complex64`) qudit MPS/MPO
 //! linear algebra, enabling a zero-overhead automatic `f64` fast path.
 
-use crate::mps::linalg::{matmul, matmul_f64, thin_qr, thin_qr_f64, thin_svd, thin_svd_f64};
+use crate::mps::linalg::{
+    matmul, matmul_f64, matmul_seq, thin_qr, thin_qr_f64, thin_svd, thin_svd_f64,
+};
 use crate::scalar::Scalar;
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
@@ -13,10 +15,14 @@ pub(crate) trait QuditScalar: Scalar + faer::traits::ComplexField {
     fn q_matmul(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
     /// `a† · b`.
     fn q_matmul_adj_left(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
-    /// `a · bᵀ`.
-    fn q_matmul_trans_right(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
+    /// Sequential `a† · b` for callers already inside a Rayon parallel loop.
+    fn q_matmul_adj_left_seq(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
+    /// Sequential `a · bᵀ` for callers already inside a Rayon parallel loop.
+    fn q_matmul_trans_right_seq(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
     /// `a* · bᵀ`.
     fn q_matmul_conj_left_trans_right(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
+    /// Sequential `a* · bᵀ` for callers already inside a Rayon parallel loop.
+    fn q_matmul_conj_left_trans_right_seq(a: MatRef<'_, Self>, b: MatRef<'_, Self>) -> Mat<Self>;
     /// `dst = a · b` with explicit parallelism.
     fn q_matmul_into(dst: MatMut<'_, Self>, a: MatRef<'_, Self>, b: MatRef<'_, Self>, par: Par);
     /// Thin QR `a = Q R` (`Q` has orthonormal columns).
@@ -41,6 +47,13 @@ pub(crate) trait QuditScalar: Scalar + faer::traits::ComplexField {
     }
 }
 
+#[inline]
+fn matmul_f64_seq(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    let mut out = Mat::<f64>::zeros(a.nrows(), b.ncols());
+    faer_matmul(out.as_mut(), Accum::Replace, a, b, 1.0, Par::Seq);
+    out
+}
+
 impl QuditScalar for f64 {
     #[inline]
     fn q_matmul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
@@ -53,13 +66,23 @@ impl QuditScalar for f64 {
     }
 
     #[inline]
-    fn q_matmul_trans_right(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-        matmul_f64(a, b.transpose())
+    fn q_matmul_adj_left_seq(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+        matmul_f64_seq(a.transpose(), b)
+    }
+
+    #[inline]
+    fn q_matmul_trans_right_seq(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+        matmul_f64_seq(a, b.transpose())
     }
 
     #[inline]
     fn q_matmul_conj_left_trans_right(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
         matmul_f64(a, b.transpose())
+    }
+
+    #[inline]
+    fn q_matmul_conj_left_trans_right_seq(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+        matmul_f64_seq(a, b.transpose())
     }
 
     #[inline]
@@ -109,13 +132,23 @@ impl QuditScalar for C64 {
     }
 
     #[inline]
-    fn q_matmul_trans_right(a: MatRef<'_, C64>, b: MatRef<'_, C64>) -> Mat<C64> {
-        matmul(a, b.transpose())
+    fn q_matmul_adj_left_seq(a: MatRef<'_, C64>, b: MatRef<'_, C64>) -> Mat<C64> {
+        matmul_seq(a.adjoint(), b)
+    }
+
+    #[inline]
+    fn q_matmul_trans_right_seq(a: MatRef<'_, C64>, b: MatRef<'_, C64>) -> Mat<C64> {
+        matmul_seq(a, b.transpose())
     }
 
     #[inline]
     fn q_matmul_conj_left_trans_right(a: MatRef<'_, C64>, b: MatRef<'_, C64>) -> Mat<C64> {
         matmul(a.conjugate(), b.transpose())
+    }
+
+    #[inline]
+    fn q_matmul_conj_left_trans_right_seq(a: MatRef<'_, C64>, b: MatRef<'_, C64>) -> Mat<C64> {
+        matmul_seq(a.conjugate(), b.transpose())
     }
 
     #[inline]

@@ -11,7 +11,8 @@
 use crate::circuit::{Binding, Circuit, Operation, decompose_pauli_rotation, decompose_unitary2};
 use crate::classical::{BinaryOp, Expr, Instruction};
 use crate::error::Error;
-use crate::gate::{Gate, Matrix2};
+use crate::gate::Gate;
+use crate::optimize::zyz_decompose;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -180,7 +181,7 @@ impl Writer {
                     _ => None,
                 };
                 let call = named.unwrap_or_else(|| {
-                    let (theta, phi, lambda, gamma) = zyz(&gate.matrix());
+                    let (theta, phi, lambda, gamma) = zyz_decompose(&gate.matrix(), 1e-12);
                     format!(
                         "cu({}, {}, {}, {})",
                         num(theta),
@@ -367,33 +368,12 @@ fn gate_call(gate: &Gate, angle: &dyn Fn(f64) -> String) -> (String, Option<f64>
             );
         }
         Gate::Unitary(m) => {
-            let (theta, phi, lambda, gamma) = zyz(m);
+            let (theta, phi, lambda, gamma) = zyz_decompose(m, 1e-12);
             let call = format!("U({}, {}, {})", num(theta), num(phi), num(lambda));
             return (call, (gamma != 0.0).then_some(gamma));
         }
     };
     (name.into(), None)
-}
-
-/// `(θ, φ, λ, γ)` with `m = e^{iγ} U(θ, φ, λ)`.
-fn zyz(m: &Matrix2) -> (f64, f64, f64, f64) {
-    let (c, s) = (m[0][0].norm(), m[1][0].norm());
-    let theta = 2.0 * s.atan2(c);
-    const EPS: f64 = 1e-12;
-    // m₀₀ = e^{iγ} cos, m₁₀ = e^{i(γ+φ)} sin, m₀₁ = -e^{i(γ+λ)} sin,
-    // m₁₁ = e^{i(γ+φ+λ)} cos; with cos = 0, take φ = 0.
-    let gamma = if c > EPS {
-        m[0][0].arg()
-    } else {
-        m[1][0].arg()
-    };
-    let (phi, lambda) = if s > EPS {
-        let phi = m[1][0].arg() - gamma;
-        (phi, (-m[0][1]).arg() - gamma)
-    } else {
-        (0.0, m[1][1].arg() - gamma)
-    };
-    (theta, phi, lambda, gamma)
 }
 
 /// A number that reads back exactly.

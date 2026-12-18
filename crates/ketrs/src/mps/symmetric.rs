@@ -382,8 +382,11 @@ impl Mps {
         while mps.center > 0 {
             mps.shift_left(Keep::Truncate { floor });
         }
-        let scale = (total / mps.norm_sqr()).sqrt();
-        mps.tensors[0].data.iter_mut().for_each(|a| *a *= scale);
+        let new_norm_sqr = mps.norm_sqr();
+        if new_norm_sqr > 0.0 {
+            let scale = (total / new_norm_sqr).sqrt();
+            mps.tensors[0].data.iter_mut().for_each(|a| *a *= scale);
+        }
         Ok(mps)
     }
 
@@ -727,7 +730,7 @@ impl Mps {
                     let want = sym.charges.add(&label(left, l), sym.charges.site(i, p));
                     for r in 0..t.right {
                         if label(right, r) != want {
-                            worst = worst.max(t.data[(l * 2 + p) * t.right + r].norm());
+                            worst = worst.max(t.entry(l, p, r).norm());
                         }
                     }
                 }

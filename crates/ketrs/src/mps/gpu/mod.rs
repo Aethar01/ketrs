@@ -25,7 +25,7 @@ use super::Tensor;
 use super::dmrg::Env;
 use super::mpo::{Mpo, Rows, left_keyed, pair_keyed, right_keyed};
 use crate::error::Error;
-use crate::gpu::{Buffer, GpuContext, MPS_PUSH_BYTES, Memory, MpsKernel};
+use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel, PushBuf, slice_as_bytes};
 use crate::statevector::eigen::{EigenOptions, Ritz, RitzTracker, lanczos_lowest_from};
 use crate::statevector::evolve::{
     KRYLOV_CHECK, KRYLOV_MAX, STEP_TOLERANCE, krylov_covers, krylov_partial_step,
@@ -76,14 +76,15 @@ pub(super) struct BufferPool {
 impl BufferPool {
     /// Return a released buffer to the pool, evicting oldest entries if over cap.
     pub(super) fn put(&mut self, buf: Buffer) {
-        if buf.size == 0 || buf.size > MAX_POOL_BYTES {
+        let size = buf.size();
+        if size == 0 || size > MAX_POOL_BYTES {
             return;
         }
-        self.total_bytes += buf.size;
+        self.total_bytes += size;
         self.free.push(buf);
         while self.free.len() > MAX_POOL_BUFFERS || self.total_bytes > MAX_POOL_BYTES {
             let evicted = self.free.remove(0);
-            self.total_bytes -= evicted.size;
+            self.total_bytes -= evicted.size();
         }
     }
 
@@ -98,7 +99,7 @@ impl BufferPool {
     ) -> Result<Buffer, Error> {
         let bytes = bytes.max(COMPLEX);
         if let Some(b) = old {
-            if b.size >= bytes {
+            if b.size() >= bytes {
                 return Ok(b);
             }
             self.put(b);
@@ -108,12 +109,12 @@ impl BufferPool {
             .free
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.size >= bytes && b.size <= max_acceptable)
-            .min_by_key(|(_, b)| b.size)
+            .filter(|(_, b)| b.size() >= bytes && b.size() <= max_acceptable)
+            .min_by_key(|(_, b)| b.size())
             .map(|(idx, _)| idx);
         if let Some(idx) = best {
             let buf = self.free.swap_remove(idx);
-            self.total_bytes -= buf.size;
+            self.total_bytes -= buf.size();
             return Ok(buf);
         }
         let alloc_bytes = (bytes + bytes / 8).max(4096);
@@ -121,34 +122,25 @@ impl BufferPool {
     }
 }
 
-pub(in crate::mps) fn usage() -> vk::BufferUsageFlags {
-    vk::BufferUsageFlags::STORAGE_BUFFER
-        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-        | vk::BufferUsageFlags::TRANSFER_SRC
-        | vk::BufferUsageFlags::TRANSFER_DST
+pub(in crate::mps) const fn usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::from_raw(
+        vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+    )
 }
 
-pub(in crate::mps) fn bytes_of(values: &[C64]) -> &[u8] {
-    // SAFETY: Complex64 is two f64s with no padding, so any value is bytes.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
-}
-
-/// Little-endian push constants.
-#[derive(Default)]
-pub(in crate::mps) struct PushBytes(pub(in crate::mps) Vec<u8>);
-
-impl PushBytes {
-    pub(in crate::mps) fn addr(mut self, a: u64) -> Self {
-        self.0.extend_from_slice(&a.to_le_bytes());
-        self
-    }
-    pub(in crate::mps) fn u32s(mut self, values: &[usize]) -> Self {
-        for &v in values {
-            let v = u32::try_from(v).expect("MPS dimensions fit in 32 bits");
-            self.0.extend_from_slice(&v.to_le_bytes());
-        }
-        self
-    }
+/// Append one 32-byte `mps_mix.comp` / `mps_bmix.comp` `Entry`
+/// (`dvec2 factor, uint a, uint b, uint pad[2]`) to `out`.
+pub(in crate::mps) fn push_mix_entry(out: &mut Vec<u8>, f: C64, a: usize, b: usize) {
+    let a = u32::try_from(a).expect("MPS dimensions fit in 32 bits");
+    let b = u32::try_from(b).expect("MPS dimensions fit in 32 bits");
+    out.extend_from_slice(&f.re.to_le_bytes());
+    out.extend_from_slice(&f.im.to_le_bytes());
+    out.extend_from_slice(&a.to_le_bytes());
+    out.extend_from_slice(&b.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
 }
 
 /// One operand of a product: a device address and element strides
@@ -247,7 +239,7 @@ pub(in crate::mps) fn ensure<'a>(
     bytes: u64,
     memory: Memory,
 ) -> Result<&'a mut Buffer, Error> {
-    if slot.as_ref().is_none_or(|b| b.size < bytes) {
+    if slot.as_ref().is_none_or(|b| b.size() < bytes) {
         // Some headroom, as bonds grow during a sweep.
         let size = (bytes + bytes / 4).max(4096);
         *slot = None;
@@ -298,11 +290,7 @@ impl GpuSweep {
             starts.extend_from_slice(&at.to_le_bytes());
             for row in &rows {
                 for &(block, phys, f) in row {
-                    entries.extend_from_slice(&f.re.to_le_bytes());
-                    entries.extend_from_slice(&f.im.to_le_bytes());
-                    entries.extend_from_slice(&(block as u32).to_le_bytes());
-                    entries.extend_from_slice(&(phys as u32).to_le_bytes());
-                    entries.extend_from_slice(&[0; 8]);
+                    push_mix_entry(&mut entries, f, block, phys);
                     at += 1;
                 }
                 starts.extend_from_slice(&at.to_le_bytes());
@@ -350,12 +338,12 @@ impl GpuSweep {
         };
         let one = [C64::new(1.0, 0.0)];
         sweep.left[0] = Some(DeviceEnv {
-            buffer: upload(ctx, bytes_of(&one))?,
+            buffer: upload(ctx, slice_as_bytes(&one))?,
             blocks: 1,
             dim: 1,
         });
         sweep.right[n - 1] = Some(DeviceEnv {
-            buffer: upload(ctx, bytes_of(&one))?,
+            buffer: upload(ctx, slice_as_bytes(&one))?,
             blocks: 1,
             dim: 1,
         });
@@ -432,13 +420,13 @@ impl GpuSweep {
             (l * 2 * r) as u64 * COMPLEX,
             Memory::Upload,
         )?;
-        up.write(bytes_of(&a.data));
-        let (up, xb) = (up.buffer, s.x.as_ref().expect("x").buffer);
+        up.write(slice_as_bytes(&a.data));
+        let (up, xb) = (up.buffer(), s.x.as_ref().expect("x").buffer());
         let env_addr = self.left_env(i).addr();
         let out = target.device_address();
         let table = self.by_right[i];
         ctx.submit(|cmd| {
-            copy(&ctx, cmd, up, xb, (l * 2 * r) as u64 * COMPLEX);
+            ctx.cmd_copy_buffer(cmd, up, xb, (l * 2 * r) as u64 * COMPLEX);
             compute_barrier(&ctx, cmd);
             // y_a = L_a · A, A as l × 2r.
             gemm(
@@ -541,13 +529,13 @@ impl GpuSweep {
             (l * 2 * r) as u64 * COMPLEX,
             Memory::Upload,
         )?;
-        up.write(bytes_of(&a.data));
-        let (up, xb) = (up.buffer, s.x.as_ref().expect("x").buffer);
+        up.write(slice_as_bytes(&a.data));
+        let (up, xb) = (up.buffer(), s.x.as_ref().expect("x").buffer());
         let env_addr = self.right_env(i + 1).addr();
         let out = target.device_address();
         let table = self.by_left[i + 1];
         ctx.submit(|cmd| {
-            copy(&ctx, cmd, up, xb, (l * 2 * r) as u64 * COMPLEX);
+            ctx.cmd_copy_buffer(cmd, up, xb, (l * 2 * r) as u64 * COMPLEX);
             compute_barrier(&ctx, cmd);
             // y_c = A R_cᵀ, A as 2l × r.
             gemm(
@@ -673,9 +661,9 @@ impl GpuSweep {
         let bytes = len as u64 * COMPLEX;
         let mut guard = self.scratch.lock().expect("GPU scratch lock");
         let down = ensure(&self.ctx, &mut guard.down, bytes, Memory::Download)?;
-        let dst = down.buffer;
+        let dst = down.buffer();
         self.ctx
-            .submit(|cmd| copy(&self.ctx, cmd, buffer.buffer, dst, bytes))?;
+            .submit(|cmd| self.ctx.cmd_copy_buffer(cmd, buffer.buffer(), dst, bytes))?;
         Ok(read_complex(down.mapped(bytes as usize)?, len))
     }
 }
@@ -701,21 +689,8 @@ pub(in crate::mps) fn upload(ctx: &Arc<GpuContext>, bytes: &[u8]) -> Result<Buff
     let buffer = Buffer::new(ctx, size, usage(), Memory::Device)?;
     let mut staging = Buffer::new(ctx, size, usage(), Memory::Upload)?;
     staging.write(bytes);
-    ctx.submit(|cmd| copy(ctx, cmd, staging.buffer, buffer.buffer, size))?;
+    ctx.submit(|cmd| ctx.cmd_copy_buffer(cmd, staging.buffer(), buffer.buffer(), size))?;
     Ok(buffer)
-}
-
-pub(in crate::mps) fn copy(
-    ctx: &GpuContext,
-    cmd: vk::CommandBuffer,
-    src: vk::Buffer,
-    dst: vk::Buffer,
-    bytes: u64,
-) {
-    let region = [vk::BufferCopy::default().size(bytes)];
-    // SAFETY: recording into a command buffer in the recording state; both
-    // buffers hold at least `bytes`.
-    unsafe { ctx.device.cmd_copy_buffer(cmd, src, dst, &region) };
 }
 
 pub(in crate::mps) fn compute_barrier(ctx: &GpuContext, cmd: vk::CommandBuffer) {
@@ -745,19 +720,18 @@ pub(in crate::mps) fn gemm(
         _ => (g.c, 0),
     };
     let flags = g.a.conj as usize | (g.b.conj as usize) << 1 | (g.add as usize) << 2;
-    let push = PushBytes::default()
-        .addr(g.a.addr)
-        .addr(g.b.addr)
-        .addr(c)
+    let push = PushBuf::new()
+        .u64(g.a.addr)
+        .u64(g.b.addr)
+        .u64(c)
         .u32s(&[g.m, g.n, g.k, splits])
         .u32s(&[g.a.batch, g.a.row, g.a.col])
         .u32s(&[g.b.batch, g.b.row, g.b.col])
         .u32s(&[g.c_batch, g.c_row, c_split, flags]);
-    debug_assert!(push.0.len() as u32 <= MPS_PUSH_BYTES);
     ctx.mps_dispatch(
         cmd,
         MpsKernel::Gemm,
-        &push.0,
+        push.bytes(),
         [
             (g.n as u32).div_ceil(TILE),
             (g.m as u32).div_ceil(TILE),
@@ -767,11 +741,8 @@ pub(in crate::mps) fn gemm(
     if splits > 1 {
         compute_barrier(ctx, cmd);
         let count = g.m * g.n;
-        let push = PushBytes::default()
-            .addr(c)
-            .addr(g.c)
-            .u32s(&[count, splits, count]);
-        ctx.mps_dispatch(cmd, MpsKernel::Sum, &push.0, [groups(count), 1, 1]);
+        let push = PushBuf::new().u64(c).u64(g.c).u32s(&[count, splits, count]);
+        ctx.mps_dispatch(cmd, MpsKernel::Sum, push.bytes(), [groups(count), 1, 1]);
     }
 }
 
@@ -795,16 +766,16 @@ pub(in crate::mps) struct Mix {
 }
 
 pub(in crate::mps) fn mix(ctx: &GpuContext, cmd: vk::CommandBuffer, m: Mix) {
-    let push = PushBytes::default()
-        .addr(m.input)
-        .addr(m.output)
-        .addr(m.table.starts)
-        .addr(m.table.entries)
+    let push = PushBuf::new()
+        .u64(m.input)
+        .u64(m.output)
+        .u64(m.table.starts)
+        .u64(m.table.entries)
         .u32s(&[m.blocks, m.phys, m.rows, m.cols])
         .u32s(&m.in_strides)
         .u32s(&m.out_strides);
     let total = m.blocks * m.phys * m.rows * m.cols;
-    ctx.mps_dispatch(cmd, MpsKernel::Mix, &push.0, [groups(total), 1, 1]);
+    ctx.mps_dispatch(cmd, MpsKernel::Mix, push.bytes(), [groups(total), 1, 1]);
 }
 
 /// An operator the GPU recurrences ([`evolve`], [`lowest_within`]) can
@@ -843,18 +814,18 @@ pub(in crate::mps) fn apply_on_device<O: DeviceOp>(op: &O, x: &[C64], out: &mut 
         let outa = ensure(ctx, &mut s.out, bytes, Memory::Device)?.device_address();
         ensure(ctx, &mut s.down, bytes, Memory::Download)?;
         let up = ensure(ctx, &mut s.up, bytes, Memory::Upload)?;
-        up.write(bytes_of(x));
-        let buffer = |b: &Option<Buffer>| b.as_ref().expect("allocated").buffer;
+        up.write(slice_as_bytes(x));
+        let buffer = |b: &Option<Buffer>| b.as_ref().expect("allocated").buffer();
         let (up, xb, outb, down) = (buffer(&s.up), buffer(&s.x), buffer(&s.out), buffer(&s.down));
         ctx.submit(|cmd| {
             if let Some((src, dst, tbytes)) = scratch.preamble {
-                copy(ctx, cmd, src, dst, tbytes);
+                ctx.cmd_copy_buffer(cmd, src, dst, tbytes);
             }
-            copy(ctx, cmd, up, xb, bytes);
+            ctx.cmd_copy_buffer(cmd, up, xb, bytes);
             compute_barrier(ctx, cmd);
             op.record_apply(cmd, xa, outa, scratch);
             compute_barrier(ctx, cmd);
-            copy(ctx, cmd, outb, down, bytes);
+            ctx.cmd_copy_buffer(cmd, outb, down, bytes);
         })?;
         let result = s.down.as_ref().expect("allocated").mapped(bytes as usize)?;
         out.copy_from_slice(&read_complex(result, len));
@@ -920,27 +891,30 @@ struct Vectors {
     scalars: u64,
 }
 
+/// Dispatch parameters for `mps_krylov.comp`.
+#[derive(Clone, Copy)]
+struct KrylovDispatch {
+    buffers: (u64, u64, u64),
+    mode: usize,
+    slots: (usize, usize, usize),
+    params: (usize, usize, usize),
+    workgroups: u32,
+}
+
 impl Vectors {
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch(
-        &self,
-        ctx: &GpuContext,
-        cmd: vk::CommandBuffer,
-        (a, b, c): (u64, u64, u64),
-        mode: usize,
-        (slot0, slot1, slot2): (usize, usize, usize),
-        (m, stride, op): (usize, usize, usize),
-        workgroups: u32,
-    ) {
-        let push = PushBytes::default()
-            .addr(a)
-            .addr(b)
-            .addr(c)
-            .addr(self.scalars)
-            .addr(self.partials)
+    fn dispatch(&self, ctx: &GpuContext, cmd: vk::CommandBuffer, spec: KrylovDispatch) {
+        let (a, b, c) = spec.buffers;
+        let (slot0, slot1, slot2) = spec.slots;
+        let (m, stride, op) = spec.params;
+        let push = PushBuf::new()
+            .u64(a)
+            .u64(b)
+            .u64(c)
+            .u64(self.scalars)
+            .u64(self.partials)
             .u32s(&[
                 self.n,
-                mode,
+                spec.mode,
                 slot0,
                 slot1,
                 self.groups,
@@ -949,7 +923,12 @@ impl Vectors {
                 op,
                 slot2,
             ]);
-        ctx.mps_dispatch(cmd, MpsKernel::Krylov, &push.0, [workgroups, 1, 1]);
+        ctx.mps_dispatch(
+            cmd,
+            MpsKernel::Krylov,
+            push.bytes(),
+            [spec.workgroups, 1, 1],
+        );
     }
 
     /// `s[slot] = re⟨a, b⟩`, or `‖a‖` with `sqrt` (and `a = b`), followed
@@ -966,22 +945,26 @@ impl Vectors {
         self.dispatch(
             ctx,
             cmd,
-            (a, b, 0),
-            0,
-            (slot, 0, 0),
-            (0, 0, sqrt as usize),
-            self.groups as u32,
+            KrylovDispatch {
+                buffers: (a, b, 0),
+                mode: 0,
+                slots: (slot, 0, 0),
+                params: (0, 0, sqrt as usize),
+                workgroups: self.groups as u32,
+            },
         );
         compute_barrier(ctx, cmd);
         if self.groups > 1 {
             self.dispatch(
                 ctx,
                 cmd,
-                (0, 0, 0),
-                1,
-                (slot, 0, 0),
-                (0, 0, sqrt as usize),
-                1,
+                KrylovDispatch {
+                    buffers: (0, 0, 0),
+                    mode: 1,
+                    slots: (slot, 0, 0),
+                    params: (0, 0, sqrt as usize),
+                    workgroups: 1,
+                },
             );
             compute_barrier(ctx, cmd);
         }
@@ -989,30 +972,37 @@ impl Vectors {
 
     /// Fused `c −= s[x] a + s[y] b` and `s[norm_slot] = ‖c‖`, followed by a
     /// barrier.
-    #[allow(clippy::too_many_arguments)]
     fn update_and_norm(
         &self,
         ctx: &GpuContext,
         cmd: vk::CommandBuffer,
-        c: u64,
-        a: u64,
-        b: u64,
-        x: usize,
-        y: usize,
-        norm_slot: usize,
+        (c, a, b): (u64, u64, u64),
+        (x, y, norm_slot): (usize, usize, usize),
     ) {
         self.dispatch(
             ctx,
             cmd,
-            (a, b, c),
-            2,
-            (x, y, norm_slot),
-            (0, 0, 0),
-            self.groups as u32,
+            KrylovDispatch {
+                buffers: (a, b, c),
+                mode: 2,
+                slots: (x, y, norm_slot),
+                params: (0, 0, 0),
+                workgroups: self.groups as u32,
+            },
         );
         compute_barrier(ctx, cmd);
         if self.groups > 1 {
-            self.dispatch(ctx, cmd, (0, 0, 0), 1, (norm_slot, 0, 0), (0, 0, 1), 1);
+            self.dispatch(
+                ctx,
+                cmd,
+                KrylovDispatch {
+                    buffers: (0, 0, 0),
+                    mode: 1,
+                    slots: (norm_slot, 0, 0),
+                    params: (0, 0, 1),
+                    workgroups: 1,
+                },
+            );
             compute_barrier(ctx, cmd);
         }
     }
@@ -1022,11 +1012,13 @@ impl Vectors {
         self.dispatch(
             ctx,
             cmd,
-            (a, a, c),
-            3,
-            (slot, 0, 0),
-            (0, 0, 0),
-            groups(self.n),
+            KrylovDispatch {
+                buffers: (a, a, c),
+                mode: 3,
+                slots: (slot, 0, 0),
+                params: (0, 0, 0),
+                workgroups: groups(self.n),
+            },
         );
     }
 
@@ -1044,11 +1036,13 @@ impl Vectors {
         self.dispatch(
             ctx,
             cmd,
-            (basis, coeffs, c),
-            4,
-            (0, 0, 0),
-            (m, self.n, 0),
-            groups(self.n),
+            KrylovDispatch {
+                buffers: (basis, coeffs, c),
+                mode: 4,
+                slots: (0, 0, 0),
+                params: (m, self.n, 0),
+                workgroups: groups(self.n),
+            },
         );
     }
 }
@@ -1069,7 +1063,7 @@ impl GpuOperator<'_> {
         let y = (dl * l * phys * r) as u64 * COMPLEX;
         let y_addr = ensure(ctx, &mut s.y, y, Memory::Device)?.device_address();
         let z_buffer = ensure(ctx, &mut s.z, bytes * dr as u64, Memory::Device)?;
-        let (z_addr, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
+        let (z_addr, z_buf) = (z_buffer.device_address(), z_buffer.buffer());
         Ok(ApplyScratch {
             y: y_addr,
             z: z_addr,
@@ -1207,7 +1201,7 @@ fn recurrence<'s, O: DeviceOp>(
         ensure(ctx, &mut s.basis, bytes * capacity as u64, Memory::Device)?.device_address();
     let partials = ensure(ctx, &mut s.partials, 256 * 8, Memory::Device)?.device_address();
     let scalars = ensure(ctx, &mut s.scalars, SCALAR_BYTES, Memory::Device)?;
-    let (scalars, scalars_buffer) = (scalars.device_address(), scalars.buffer);
+    let (scalars, scalars_buffer) = (scalars.device_address(), scalars.buffer());
     ensure(ctx, &mut s.scalars_down, SCALAR_BYTES, Memory::Download)?;
     let coeffs = ensure(
         ctx,
@@ -1453,13 +1447,13 @@ impl<O: DeviceOp> Recurrence<'_, O> {
     /// Record `v_0 = ψ / ‖ψ‖` (‖ψ‖ in its slot) and the scalars' download.
     fn record_normalise(&self, cmd: vk::CommandBuffer, s: &Scratch) {
         let ctx = self.ctx();
-        let down = s.scalars_down.as_ref().expect("allocated").buffer;
+        let down = s.scalars_down.as_ref().expect("allocated").buffer();
         self.vectors
             .dot(ctx, cmd, self.psi, self.psi, Slots::NORM, true);
         self.vectors
             .scale(ctx, cmd, self.psi, self.v(0), Slots::NORM);
         compute_barrier(ctx, cmd);
-        copy(ctx, cmd, self.scalars, down, SCALAR_BYTES);
+        ctx.cmd_copy_buffer(cmd, self.scalars, down, SCALAR_BYTES);
     }
 
     fn read_scalars(s: &Scratch) -> Result<Vec<f64>, Error> {
@@ -1492,12 +1486,8 @@ impl<O: DeviceOp> Recurrence<'_, O> {
             vectors.update_and_norm(
                 ctx,
                 cmd,
-                w,
-                self.v(j),
-                v_prev,
-                Slots::alpha(j),
-                previous,
-                Slots::beta(j),
+                (w, self.v(j), v_prev),
+                (Slots::alpha(j), previous, Slots::beta(j)),
             );
             vectors.scale(ctx, cmd, w, self.v(j + 1), Slots::beta(j));
             compute_barrier(ctx, cmd);
@@ -1515,23 +1505,23 @@ impl<O: DeviceOp> Recurrence<'_, O> {
     ) -> Result<Vec<(f64, f64)>, Error> {
         let ctx = self.ctx();
         let bytes = self.bytes();
-        s.up.as_mut().expect("allocated").write(bytes_of(v0));
-        let up = s.up.as_ref().expect("allocated").buffer;
-        let basis = s.basis.as_ref().expect("allocated").buffer;
-        let down = s.scalars_down.as_ref().expect("allocated").buffer;
+        s.up.as_mut().expect("allocated").write(slice_as_bytes(v0));
+        let up = s.up.as_ref().expect("allocated").buffer();
+        let basis = s.basis.as_ref().expect("allocated").buffer();
+        let down = s.scalars_down.as_ref().expect("allocated").buffer();
         ctx.submit(|cmd| {
             if let Some((src, dst, tbytes)) = self.apply.preamble {
-                copy(ctx, cmd, src, dst, tbytes);
+                ctx.cmd_copy_buffer(cmd, src, dst, tbytes);
             }
             // SAFETY: recording; the buffer holds `SCALAR_BYTES`.
             unsafe {
                 ctx.device
                     .cmd_fill_buffer(cmd, self.scalars, 0, SCALAR_BYTES, 0)
             };
-            copy(ctx, cmd, up, basis, bytes);
+            ctx.cmd_copy_buffer(cmd, up, basis, bytes);
             compute_barrier(ctx, cmd);
             self.record_steps(cmd, steps.clone());
-            copy(ctx, cmd, self.scalars, down, SCALAR_BYTES);
+            ctx.cmd_copy_buffer(cmd, self.scalars, down, SCALAR_BYTES);
         })?;
         let values = Self::read_scalars(s)?;
         Ok(steps
@@ -1544,10 +1534,10 @@ impl<O: DeviceOp> Recurrence<'_, O> {
     /// `v_{j+1} = w / β_j`. Returns each step's `(α_j, β_j)`.
     fn steps(&self, s: &Scratch, steps: Range<usize>) -> Result<Vec<(f64, f64)>, Error> {
         let ctx = self.ctx();
-        let down = s.scalars_down.as_ref().expect("allocated").buffer;
+        let down = s.scalars_down.as_ref().expect("allocated").buffer();
         ctx.submit(|cmd| {
             self.record_steps(cmd, steps.clone());
-            copy(ctx, cmd, self.scalars, down, SCALAR_BYTES);
+            ctx.cmd_copy_buffer(cmd, self.scalars, down, SCALAR_BYTES);
         })?;
         let values = Self::read_scalars(s)?;
         Ok(steps
@@ -1558,7 +1548,10 @@ impl<O: DeviceOp> Recurrence<'_, O> {
     /// `ψ = Σₖ c[k] vₖ`, then `v_0 = ψ / ‖ψ‖`. Returns ‖ψ‖.
     fn combine(&self, s: &mut Scratch, c: &[C64]) -> Result<f64, Error> {
         assert!(c.len() <= self.capacity);
-        s.coeffs.as_mut().expect("allocated").write(bytes_of(c));
+        s.coeffs
+            .as_mut()
+            .expect("allocated")
+            .write(slice_as_bytes(c));
         let ctx = self.ctx();
         ctx.submit(|cmd| {
             self.vectors
@@ -1578,16 +1571,19 @@ impl<O: DeviceOp> Recurrence<'_, O> {
         out: &mut [C64],
     ) -> Result<(), Error> {
         assert!(c.len() <= self.capacity);
-        s.coeffs.as_mut().expect("allocated").write(bytes_of(c));
+        s.coeffs
+            .as_mut()
+            .expect("allocated")
+            .write(slice_as_bytes(c));
         let ctx = self.ctx();
         let bytes = self.bytes();
-        let psi_buf = s.x.as_ref().expect("allocated").buffer;
-        let down_buf = s.down.as_ref().expect("allocated").buffer;
+        let psi_buf = s.x.as_ref().expect("allocated").buffer();
+        let down_buf = s.down.as_ref().expect("allocated").buffer();
         ctx.submit(|cmd| {
             self.vectors
                 .combine(ctx, cmd, self.basis, self.coeffs, c.len(), self.psi);
             compute_barrier(ctx, cmd);
-            copy(ctx, cmd, psi_buf, down_buf, bytes);
+            ctx.cmd_copy_buffer(cmd, psi_buf, down_buf, bytes);
         })?;
         let down = s.down.as_ref().expect("allocated");
         out.copy_from_slice(&read_complex(down.mapped(bytes as usize)?, self.len));

@@ -37,6 +37,7 @@ impl Condition {
 /// 64-bit integer; as a condition, any nonzero value holds. Booleans are 0
 /// or 1. Covers Qiskit's classical expressions on bits and registers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Expr {
     /// A classical bit: 0 or 1.
     Bit(usize),
@@ -102,26 +103,30 @@ impl Expr {
         }
     }
 
-    /// The expression's value for the classical bits `bits`.
-    pub fn eval(&self, bits: &[bool]) -> u64 {
+    fn eval_with(&self, read: &impl Fn(usize) -> u64) -> u64 {
         match self {
-            Expr::Bit(c) => bits[*c] as u64,
-            Expr::Register(cs) => cs
-                .iter()
-                .enumerate()
-                .fold(0, |acc, (k, &c)| acc | (bits[c] as u64) << k),
+            Expr::Bit(c) => read(*c),
+            Expr::Register(cs) => {
+                if cs.len() == 1 {
+                    read(cs[0])
+                } else {
+                    cs.iter()
+                        .enumerate()
+                        .fold(0, |acc, (k, &c)| acc | ((read(c) & 1) << k))
+                }
+            }
             Expr::Value(v) => *v,
-            Expr::Not(e) => (e.eval(bits) == 0) as u64,
+            Expr::Not(e) => (e.eval_with(read) == 0) as u64,
             Expr::BitNot { value, width } => {
                 let mask = if *width >= 64 {
                     u64::MAX
                 } else {
                     (1 << width) - 1
                 };
-                !value.eval(bits) & mask
+                !value.eval_with(read) & mask
             }
             Expr::Binary { op, left, right } => {
-                let (a, b) = (left.eval(bits), right.eval(bits));
+                let (a, b) = (left.eval_with(read), right.eval_with(read));
                 match op {
                     BinaryOp::And => (a != 0 && b != 0) as u64,
                     BinaryOp::Or => (a != 0 || b != 0) as u64,
@@ -137,6 +142,11 @@ impl Expr {
                 }
             }
         }
+    }
+
+    /// The expression's value for the classical bits `bits`.
+    pub fn eval(&self, bits: &[bool]) -> u64 {
+        self.eval_with(&|c| bits[c] as u64)
     }
 
     /// Whether the expression is nonzero for `bits`.
@@ -148,44 +158,7 @@ impl Expr {
     /// (for mixed-dimension qudit measurement outcomes `0..d-1`). Reduces
     /// identically to [`eval`](Self::eval) when every slot holds `0` or `1`.
     pub fn eval_values(&self, values: &[u64]) -> u64 {
-        match self {
-            Expr::Bit(c) => values[*c],
-            Expr::Register(cs) => {
-                if cs.len() == 1 {
-                    values[cs[0]]
-                } else {
-                    cs.iter()
-                        .enumerate()
-                        .fold(0, |acc, (k, &c)| acc | ((values[c] & 1) << k))
-                }
-            }
-            Expr::Value(v) => *v,
-            Expr::Not(e) => (e.eval_values(values) == 0) as u64,
-            Expr::BitNot { value, width } => {
-                let mask = if *width >= 64 {
-                    u64::MAX
-                } else {
-                    (1 << width) - 1
-                };
-                !value.eval_values(values) & mask
-            }
-            Expr::Binary { op, left, right } => {
-                let (a, b) = (left.eval_values(values), right.eval_values(values));
-                match op {
-                    BinaryOp::And => (a != 0 && b != 0) as u64,
-                    BinaryOp::Or => (a != 0 || b != 0) as u64,
-                    BinaryOp::BitAnd => a & b,
-                    BinaryOp::BitOr => a | b,
-                    BinaryOp::BitXor => a ^ b,
-                    BinaryOp::Equal => (a == b) as u64,
-                    BinaryOp::NotEqual => (a != b) as u64,
-                    BinaryOp::Less => (a < b) as u64,
-                    BinaryOp::LessEqual => (a <= b) as u64,
-                    BinaryOp::Greater => (a > b) as u64,
-                    BinaryOp::GreaterEqual => (a >= b) as u64,
-                }
-            }
-        }
+        self.eval_with(&|c| values[c])
     }
 
     /// Whether the expression is nonzero for integer-valued classical slots.
@@ -239,6 +212,7 @@ impl From<Condition> for Expr {
 
 /// A non-unitary step of a circuit.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Instruction {
     /// Measure `qubit` in the computational basis into `clbit`.
     Measure {

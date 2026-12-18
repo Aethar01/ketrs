@@ -10,15 +10,15 @@ use super::effective::{
 };
 use super::mpo::QuditMpo;
 use super::{
-    Absorb, QuditMps, QuditStorage, SiteTensor, canonicalize_right_sites, compress_sites,
-    enrich_krylov_sites, keep_count, norm_sqr_sites, scale_site, split_two_site, two_site_vector,
+    Absorb, QuditMps, QuditStorage, SiteTensor, SplitOptions, canonicalize_right_sites,
+    compress_sites, enrich_krylov_sites, norm_sqr_sites, scale_site, split_two_site,
+    two_site_vector,
 };
 use crate::error::Error;
-use crate::mps::linalg::symmetric_evd_f64;
-use crate::statevector::krylov::{LinearOperator, axpy, breakdown, dot, norm, scale};
-use faer::Mat;
+use crate::statevector::krylov::lanczos_lowest_stored;
 
-/// Default Krylov perturbation weight used for GSE enrichment inside DMRG.
+/// Default relative singular-value cutoff for orthogonal Krylov directions kept
+/// during GSE enrichment inside DMRG.
 const DMRG_GSE_EPS: f64 = 1e-5;
 
 /// Settings for [`QuditMps::dmrg`].
@@ -159,10 +159,10 @@ fn dmrg_impl<T: HasScratch>(
         let mut converged = false;
         let mut v = sites[0].data.clone();
         for _ in 0..options.n_sweeps {
-            let (e_new, x_new) = lanczos_ground(&op, &v, options.krylov_dim, local_tol);
-            let change = (energy - e_new).abs();
-            energy = e_new;
-            v = x_new;
+            let res = lanczos_lowest_stored(&op, &v, options.krylov_dim, local_tol);
+            let change = (energy - res.energy).abs();
+            energy = res.energy;
+            v = res.vector;
             sweep_energies.push(energy);
             if change < options.tol {
                 converged = true;
@@ -225,10 +225,9 @@ fn dmrg_impl<T: HasScratch>(
                 let l_env = left_envs[i].as_ref().expect("left env");
                 let r_env = right_envs[i].as_ref().expect("right env");
                 let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i], is_real, l, r);
-                let (e_site, x) =
-                    lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
-                energy = e_site;
-                sites[i].data = x;
+                let res = lanczos_lowest_stored(&op, &sites[i].data, options.krylov_dim, local_tol);
+                energy = res.energy;
+                sites[i].data = res.vector;
 
                 if i + 1 < n {
                     // Thin QR: A[i] = Q * R, move center right.
@@ -281,10 +280,9 @@ fn dmrg_impl<T: HasScratch>(
                 let l_env = left_envs[i].as_ref().expect("left env");
                 let r_env = right_envs[i].as_ref().expect("right env");
                 let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i], is_real, l, r);
-                let (e_site, x) =
-                    lanczos_ground(&op, &sites[i].data, options.krylov_dim, local_tol);
-                energy = e_site;
-                sites[i].data = x;
+                let res = lanczos_lowest_stored(&op, &sites[i].data, options.krylov_dim, local_tol);
+                energy = res.energy;
+                sites[i].data = res.vector;
 
                 if i > 0 {
                     let (l_mat, q_r) = T::q_thin_lq(sites[i].as_right_matrix());
@@ -330,17 +328,16 @@ fn dmrg_impl<T: HasScratch>(
                     l,
                     r,
                 );
-                let (e_pair, x) = lanczos_ground(&op, &theta, options.krylov_dim, local_tol);
-                energy = e_pair;
+                let res = lanczos_lowest_stored(&op, &theta, options.krylov_dim, local_tol);
+                energy = res.energy;
                 let (left_t, right_t) = split_two_site(
-                    &x,
-                    l,
-                    d1,
-                    d2,
-                    r,
-                    options.max_bond,
-                    options.cutoff,
-                    Absorb::Right,
+                    &res.vector,
+                    (l, d1, d2, r),
+                    SplitOptions {
+                        max_bond: options.max_bond,
+                        cutoff: options.cutoff,
+                        absorb: Absorb::Right,
+                    },
                 );
                 sites[i] = left_t;
                 sites[i + 1] = right_t;
@@ -372,17 +369,16 @@ fn dmrg_impl<T: HasScratch>(
                     l,
                     r,
                 );
-                let (e_pair, x) = lanczos_ground(&op, &theta, options.krylov_dim, local_tol);
-                energy = e_pair;
+                let res = lanczos_lowest_stored(&op, &theta, options.krylov_dim, local_tol);
+                energy = res.energy;
                 let (left_t, right_t) = split_two_site(
-                    &x,
-                    l,
-                    d1,
-                    d2,
-                    r,
-                    options.max_bond,
-                    options.cutoff,
-                    Absorb::Left,
+                    &res.vector,
+                    (l, d1, d2, r),
+                    SplitOptions {
+                        max_bond: options.max_bond,
+                        cutoff: options.cutoff,
+                        absorb: Absorb::Left,
+                    },
                 );
                 sites[i] = left_t;
                 sites[i + 1] = right_t;
@@ -408,111 +404,9 @@ fn dmrg_impl<T: HasScratch>(
         }
     }
 
-    // Keep unused helper warning away if keep_count is used via split_two_site.
-    let _ = keep_count;
-
     Ok(QuditDmrgResult {
         energy,
         sweep_energies,
         converged,
     })
-}
-
-/// Stored-basis, fully reorthogonalised Lanczos eigensolver returning the lowest
-/// Ritz pair `(energy, normalised_vector)` within at most `krylov_dim` matvecs.
-pub(crate) fn lanczos_ground<T: HasScratch>(
-    op: &impl LinearOperator<T>,
-    v0: &[T],
-    krylov_dim: usize,
-    tol: f64,
-) -> (f64, Vec<T>) {
-    let dim = v0.len();
-    debug_assert!(dim > 0);
-    let mut v = v0.to_vec();
-    let n0 = norm(&v);
-    if n0 > 0.0 {
-        scale(&mut v, T::from_real(1.0 / n0));
-    } else {
-        v[0] = T::ONE;
-    }
-    let mut w = vec![T::ZERO; dim];
-    if dim == 1 || krylov_dim <= 1 {
-        op.apply(&v, &mut w);
-        let e = dot(&v, &w).to_complex().re;
-        return (e, v);
-    }
-
-    let max_m = krylov_dim.min(dim);
-    let mut basis: Vec<Vec<T>> = Vec::with_capacity(max_m);
-    basis.push(v);
-    let mut alphas: Vec<f64> = Vec::with_capacity(max_m);
-    let mut betas: Vec<f64> = Vec::with_capacity(max_m);
-
-    let mut best_eval = f64::INFINITY;
-    let mut best_evec: Vec<f64> = vec![1.0];
-
-    for k in 0..max_m {
-        op.apply(&basis[k], &mut w);
-        let alpha = dot(&basis[k], &w).to_complex().re;
-        alphas.push(alpha);
-
-        // Three-term Lanczos subtraction.
-        let a_s = T::from_real(-alpha);
-        axpy(&mut w, a_s, &basis[k]);
-        if k > 0 {
-            let b_s = T::from_real(-betas[k - 1]);
-            axpy(&mut w, b_s, &basis[k - 1]);
-        }
-        // Full modified Gram-Schmidt reorthogonalisation (two passes for machine precision).
-        for _ in 0..2 {
-            for q in &basis {
-                let c = dot(q, &w);
-                axpy(&mut w, -c, q);
-            }
-        }
-        let beta = norm(&w);
-
-        let (eval, evec) = tridiag_ground(&alphas, &betas);
-        best_eval = eval;
-        best_evec = evec;
-
-        let floor = breakdown(&alphas);
-        let residual = beta * best_evec[k].abs();
-        if residual <= tol.max(floor) || beta <= floor || k + 1 == max_m {
-            break;
-        }
-
-        betas.push(beta);
-        scale(&mut w, T::from_real(1.0 / beta));
-        basis.push(w);
-        w = vec![T::ZERO; dim];
-    }
-
-    let mut out = vec![T::ZERO; dim];
-    for (q, &c) in basis.iter().zip(&best_evec) {
-        axpy(&mut out, T::from_real(c), q);
-    }
-    let nrm = norm(&out);
-    if nrm > 0.0 {
-        scale(&mut out, T::from_real(1.0 / nrm));
-    }
-    (best_eval, out)
-}
-
-fn tridiag_ground(alphas: &[f64], betas: &[f64]) -> (f64, Vec<f64>) {
-    let m = alphas.len();
-    if m == 1 {
-        return (alphas[0], vec![1.0]);
-    }
-    let mut t = Mat::<f64>::zeros(m, m);
-    for i in 0..m {
-        t[(i, i)] = alphas[i];
-        if i + 1 < m {
-            t[(i, i + 1)] = betas[i];
-            t[(i + 1, i)] = betas[i];
-        }
-    }
-    let (vals, vecs) = symmetric_evd_f64(t.as_ref());
-    let evec = (0..m).map(|i| vecs[(i, 0)]).collect();
-    (vals[0], evec)
 }

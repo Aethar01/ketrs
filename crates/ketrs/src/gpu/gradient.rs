@@ -10,14 +10,14 @@
 
 use super::context::{GpuContext, Kernel, Push};
 use super::{
-    BATCH_UNITS, GpuOp, GpuPrecision, GpuStatevector, ParamBuf, Plan, buffer_info, fuse,
-    relabel_swaps, write_set,
+    GpuOp, GpuPrecision, GpuStatevector, ParamBuf, Plan, buffer_info, checked_u32, for_each_batch,
+    fuse, pauli_groups, relabel_swaps, write_set,
 };
 use crate::circuit::{Circuit, Operation};
 use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::statevector::gradient::Generator;
-use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary};
+use crate::statevector::hamiltonian::Imaginary;
 use ash::vk;
 use num_complex::Complex64 as C64;
 use std::sync::Arc;
@@ -26,18 +26,7 @@ impl GpuStatevector {
     /// A copy of this state on the same GPU.
     pub fn try_clone(&self) -> Result<Self, Error> {
         let copy = Self::allocate(&self.ctx, self.n_qubits, self.chunk_bits, self.precision)?;
-        let size = self.amplitude_bytes() << self.chunk_bits;
-        self.ctx.submit(|cmd| {
-            for (from, to) in self.chunks.iter().zip(&copy.chunks) {
-                let region = [vk::BufferCopy::default().size(size)];
-                // SAFETY: both chunks hold `size` bytes.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, from.buffer, to.buffer, &region)
-                };
-            }
-        })?;
+        self.copy_chunks_to(&copy)?;
         Ok(copy)
     }
 
@@ -225,55 +214,24 @@ pub(super) fn hamil_params(
     n_qubits: usize,
     precision: GpuPrecision,
 ) -> Result<(ParamBuf, u32), Error> {
+    let groups = pauli_groups(hamiltonian, n_qubits, precision, Imaginary::Reject)?;
     let mut params = ParamBuf::new(precision);
-    let mut n_groups = 0;
-    if precision.is_real() {
-        let grouped = GroupedPauliSum::<f64>::new(hamiltonian, n_qubits, Imaginary::Reject)?;
-        if !grouped.diagonal.is_empty() {
-            params.push_u64(0);
-            params.push_u32(grouped.diagonal.len() as u32);
-            for &(z, c) in &grouped.diagonal {
-                params.push_u64(z as u64);
-                params.push_real(c);
-            }
-            n_groups += 1;
-        }
-        for g in &grouped.groups {
-            params.push_u64(g.x as u64);
-            params.push_u32(g.terms.len() as u32);
-            for &(z, c) in &g.terms {
-                params.push_u64(z as u64);
-                params.push_real(c);
-            }
-            n_groups += 1;
-        }
-    } else {
-        let grouped = GroupedPauliSum::<C64>::new(hamiltonian, n_qubits, Imaginary::Reject)?;
-        if !grouped.diagonal.is_empty() {
-            params.push_u64(0);
-            params.push_u32(grouped.diagonal.len() as u32);
-            for &(z, c) in &grouped.diagonal {
-                params.push_u64(z as u64);
-                params.push_cplx(C64::new(c, 0.0));
-            }
-            n_groups += 1;
-        }
-        for g in &grouped.groups {
-            params.push_u64(g.x as u64);
-            params.push_u32(g.terms.len() as u32);
-            for &(z, c) in &g.terms {
-                params.push_u64(z as u64);
-                params.push_cplx(c);
-            }
-            n_groups += 1;
+    for (x, terms) in &groups {
+        params.push_u64(*x);
+        params.push_u32(checked_u32(terms.len(), "Hamiltonian group term count")?);
+        for &(z, c) in terms {
+            params.push_u64(z);
+            params.push_amp(c);
         }
     }
-    if n_groups == 0 {
+    let n_groups = if groups.is_empty() {
         // H = 0: one empty group writes zeros.
         params.push_u64(0);
         params.push_u32(0);
-        n_groups = 1;
-    }
+        1
+    } else {
+        checked_u32(groups.len(), "Hamiltonian group count")?
+    };
     Ok((params, n_groups))
 }
 
@@ -326,10 +284,10 @@ fn push_overlap(
     output: u32,
     (x, controls, z): (u64, u64, u64),
     c: C64,
-) -> usize {
+) -> Result<usize, Error> {
     let units = amps >> controls.count_ones();
     let n_groups = Kernel::Overlap.groups(units) as usize;
-    let offset = params.len() as u32;
+    let offset = checked_u32(params.len(), "parameter buffer offset")?;
     params.push_u64(controls);
     params.push_u64(z);
     params.push_amp(c);
@@ -342,7 +300,7 @@ fn push_overlap(
         ..Push::default()
     };
     out.push((On::Psi, Kernel::Overlap, push, units));
-    n_groups
+    Ok(n_groups)
 }
 
 /// Append `ops` (swap-relabelled, fused and planned as for `run`) on both states.
@@ -352,24 +310,26 @@ fn push_segment(
     ops: &Circuit,
     tile_bits: u32,
     precision: GpuPrecision,
-) {
+) -> Result<(), Error> {
     if ops.ops().is_empty() {
-        return;
+        return Ok(());
     }
     let relabeled = relabel_swaps(ops);
     let gpu_ops: Vec<GpuOp> = GpuOp::plan(&fuse(&relabeled, precision));
-    let plan = Plan::new(&gpu_ops, ops.n_qubits(), tile_bits, precision);
-    let base = params.len() as u32;
+    let plan = Plan::new(&gpu_ops, ops.n_qubits(), tile_bits, precision)?;
+    let base = checked_u32(params.len(), "parameter buffer offset")?;
     params.extend_from(&plan.params);
     for on in [On::Psi, On::Lambda] {
         for (&(kernel, push), &cost) in plan.dispatches.iter().zip(&plan.costs) {
-            let push = Push {
-                offset: push.offset + base,
-                ..push
-            };
+            let offset = push
+                .offset
+                .checked_add(base)
+                .ok_or_else(|| Error::Gpu("parameter buffer offset exceeds u32::MAX".into()))?;
+            let push = Push { offset, ..push };
             out.push((on, kernel, push, cost));
         }
     }
+    Ok(())
 }
 
 /// A deferred overlap waiting to be flushed before `pending_gates`.
@@ -429,7 +389,8 @@ fn sweep(
                           params: &mut ParamBuf,
                           dispatches: &mut Vec<SweepDispatch>,
                           overlap_records: &mut Vec<OverlapRecord>,
-                          total_partials: &mut usize| {
+                          total_partials: &mut usize|
+     -> Result<(), Error> {
         for ov in pending_overlaps.drain(..) {
             let coeff = if is_real && !ov.terms.is_empty() {
                 // On real states, Im⟨λ | c·P_{x,z} | ψ⟩ = c.im · ⟨λ | P_{x,z} | ψ⟩.
@@ -438,7 +399,8 @@ fn sweep(
                 ov.coeff
             };
             let offset = *total_partials;
-            let n_groups = push_overlap(params, dispatches, amps, offset as u32, ov.masks, coeff);
+            let offset_u32 = checked_u32(offset, "overlap output offset")?;
+            let n_groups = push_overlap(params, dispatches, amps, offset_u32, ov.masks, coeff)?;
             overlap_records.push(OverlapRecord {
                 offset,
                 n_groups,
@@ -446,6 +408,7 @@ fn sweep(
             });
             *total_partials += n_groups;
         }
+        Ok(())
     };
 
     debug_assert!(
@@ -473,14 +436,14 @@ fn sweep(
                     &mut dispatches,
                     &mut overlap_records,
                     &mut total_partials,
-                );
+                )?;
                 push_segment(
                     &mut params,
                     &mut dispatches,
                     &pending_gates,
                     tile_bits,
                     psi.precision,
-                );
+                )?;
                 pending_gates = Circuit::new(n);
                 pending_active = 0;
                 pending_touched = 0;
@@ -508,7 +471,7 @@ fn sweep(
         &mut dispatches,
         &mut overlap_records,
         &mut total_partials,
-    );
+    )?;
 
     psi.ensure_buffers(&params, total_partials * psi.amplitude_bytes() as usize)?;
     let mut sets = Sets::new(&psi.ctx);
@@ -516,27 +479,23 @@ fn sweep(
         sets.pair(&psi, &lambda, &psi)?,
         sets.pair(&lambda, &psi, &psi)?,
     );
-    let mut start = 0;
-    while start < dispatches.len() {
-        let mut work = 0u64;
-        let mut end = start;
-        while end < dispatches.len() && (end == start || work < BATCH_UNITS) {
-            work += dispatches[end].3;
-            end += 1;
-        }
-        let batch: Vec<_> = dispatches[start..end]
-            .iter()
-            .map(|&(on, kernel, push, _)| {
-                let set = match on {
-                    On::Psi => on_psi,
-                    On::Lambda => on_lambda,
-                };
-                (set, kernel, push)
-            })
-            .collect();
-        psi.submit_with_sets(&batch)?;
-        start = end;
-    }
+    for_each_batch(
+        dispatches.len(),
+        |i| dispatches[i].3,
+        |range| {
+            let batch: Vec<_> = dispatches[range]
+                .iter()
+                .map(|&(on, kernel, push, _)| {
+                    let set = match on {
+                        On::Psi => on_psi,
+                        On::Lambda => on_lambda,
+                    };
+                    (set, kernel, push)
+                })
+                .collect();
+            psi.submit_with_sets(&batch)
+        },
+    )?;
     drop(sets);
 
     let mut gradient = vec![0.0; parameters.len()];
@@ -636,7 +595,7 @@ impl Drop for Sets {
         if self.sets.is_empty() {
             return;
         }
-        let _guard = self.ctx.lock.lock().expect("GPU lock poisoned");
+        let _guard = self.ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: every submission using the sets has been waited on.
         unsafe {
             let _ = self

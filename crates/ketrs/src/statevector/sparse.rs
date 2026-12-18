@@ -29,7 +29,7 @@ impl<T: Scalar> DenseState<T> {
     /// unnormalised, state. A real state needs a real operator.
     pub fn apply_sparse(&self, op: &SparseOperator) -> Result<Self, Error> {
         self.check_width(op)?;
-        if T::from_complex(num_complex::Complex64::new(0.0, 1.0)).is_none() && !op.is_real() {
+        if !T::IS_COMPLEX && !op.is_real() {
             return Err(Error::NotReal(
                 "a complex operator applied to a real statevector".into(),
             ));
@@ -49,7 +49,7 @@ impl<T: Scalar> DenseState<T> {
         k: usize,
         options: &EigenOptions,
     ) -> Result<Vec<Eigenstate<Self>>, Error> {
-        if T::from_complex(num_complex::Complex64::new(0.0, 1.0)).is_none() && !op.is_real() {
+        if !T::IS_COMPLEX && !op.is_real() {
             return Err(Error::NotReal(
                 "a complex sparse operator needs a complex dtype".into(),
             ));

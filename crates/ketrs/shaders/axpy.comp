@@ -14,11 +14,7 @@
 
 layout(std430, set = 0, binding = 2) writeonly buffer Out { amp_t partial[]; };
 
-#if SUBGROUP
-shared real sums[64];
-#else
-shared real sums[256];
-#endif
+REDUCE_WORKGROUP(reduce_real, sums, real, real(0.0))
 
 void main() {
     amp_t a = aparam(0u);
@@ -36,42 +32,12 @@ void main() {
         store_partner(j, v);
         acc += amp_norm_sqr(v);
     }
-#if SUBGROUP
-    acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0u) {
-        sums[gl_SubgroupID] = acc;
-    }
-    barrier();
-    if (gl_SubgroupID == 0u) {
-        real v = real(0.0);
-        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
-            v += sums[i];
-        }
-        v = subgroupAdd(v);
-        if (gl_SubgroupInvocationID == 0u) {
+    real total = reduce_real(acc);
+    if (is_workgroup_leader()) {
 #if REAL
-            partial[out_base + gl_WorkGroupID.x] = v;
+        partial[out_base + gl_WorkGroupID.x] = total;
 #else
-            partial[out_base + gl_WorkGroupID.x] = cplx(v, real(0.0));
-#endif
-        }
-    }
-#else
-    uint lane = gl_LocalInvocationID.x;
-    sums[lane] = acc;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            sums[lane] += sums[lane + s];
-        }
-        barrier();
-    }
-    if (lane == 0u) {
-#if REAL
-        partial[out_base + gl_WorkGroupID.x] = sums[0];
-#else
-        partial[out_base + gl_WorkGroupID.x] = cplx(sums[0], real(0.0));
+        partial[out_base + gl_WorkGroupID.x] = cplx(total, real(0.0));
 #endif
     }
-#endif
 }

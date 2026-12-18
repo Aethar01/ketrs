@@ -144,14 +144,14 @@ impl PauliString {
 /// See [`PauliString::masks`]. `Y = iXZ`, so a Y sets both masks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PauliMasks {
-    pub x: usize,
-    pub z: usize,
-    pub n_y: usize,
+    pub(crate) x: usize,
+    pub(crate) z: usize,
+    pub(crate) n_y: usize,
 }
 
 impl PauliMasks {
     /// `iⁿʸ`.
-    pub fn y_phase(&self) -> num_complex::Complex64 {
+    pub(crate) fn y_phase(&self) -> num_complex::Complex64 {
         use num_complex::Complex64 as C64;
         [
             C64::new(1.0, 0.0),
@@ -163,7 +163,7 @@ impl PauliMasks {
 
     /// `(-1)^|i ∧ z|`, as a boolean: true when negative.
     #[inline]
-    pub fn z_sign(&self, i: usize) -> bool {
+    pub(crate) fn z_sign(&self, i: usize) -> bool {
         (i & self.z).count_ones() % 2 == 1
     }
 }
@@ -208,6 +208,7 @@ impl PauliSum {
 
     /// Merge terms with the same Pauli string, keeping first-seen order, and
     /// drop terms whose coefficient magnitude is at most `tolerance`.
+    #[must_use]
     pub fn simplify(&self, tolerance: f64) -> PauliSum {
         let mut index: std::collections::HashMap<&PauliString, usize> =
             std::collections::HashMap::new();

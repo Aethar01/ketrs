@@ -156,7 +156,8 @@ uint parity(uint x) {
 }
 
 uint insert_zero_bit_u32(uint k, uint bit) {
-    return ((k >> bit) << (bit + 1u)) | (k & ((1u << bit) - 1u));
+    uint hi = (bit < 31u) ? ((k >> bit) << (bit + 1u)) : 0u;
+    return hi | (k & ((1u << bit) - 1u));
 }
 
 uint insert_zero_bits_u32(uint k, uint mask) {
@@ -395,4 +396,50 @@ void store_partner(uint i, amp_t v) {
 
 #define FOR_EACH_UNIT(k) \
     for (uint k = gl_GlobalInvocationID.x; k < pc.units.x; k += gl_NumWorkGroups.x * 256u)
+#endif
+
+// Workgroup-wide sum reduction over 256 threads, using subgroup arithmetic
+// when SUBGROUP=1 and a shared-memory tree otherwise. Declares shared scratch
+// `BUF_NAME`, `TYPE FN_NAME(TYPE acc)`, and `bool is_workgroup_leader()` (only
+// the thread where `is_workgroup_leader()` is true receives the final sum).
+#if SUBGROUP
+#define REDUCE_WORKGROUP(FN_NAME, BUF_NAME, TYPE, ZERO) \
+    shared TYPE BUF_NAME[64]; \
+    TYPE FN_NAME(TYPE acc) { \
+        acc = subgroupAdd(acc); \
+        if (gl_SubgroupInvocationID == 0u) { \
+            BUF_NAME[gl_SubgroupID] = acc; \
+        } \
+        barrier(); \
+        TYPE res = ZERO; \
+        if (gl_SubgroupID == 0u) { \
+            TYPE v = ZERO; \
+            for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) { \
+                v += BUF_NAME[i]; \
+            } \
+            res = subgroupAdd(v); \
+        } \
+        return res; \
+    } \
+    bool is_workgroup_leader() { \
+        return gl_SubgroupID == 0u && gl_SubgroupInvocationID == 0u; \
+    }
+#else
+#define REDUCE_WORKGROUP(FN_NAME, BUF_NAME, TYPE, ZERO) \
+    shared TYPE BUF_NAME[256]; \
+    TYPE FN_NAME(TYPE acc) { \
+        uint lane = gl_LocalInvocationID.x; \
+        BUF_NAME[lane] = acc; \
+        barrier(); \
+        for (uint s = 128u; s > 0u; s >>= 1u) { \
+            if (lane < s) { \
+                BUF_NAME[lane] += BUF_NAME[lane + s]; \
+            } \
+            barrier(); \
+        } \
+        return BUF_NAME[0]; \
+    } \
+    bool is_workgroup_leader() { \
+        return gl_LocalInvocationID.x == 0u; \
+    }
 #endif

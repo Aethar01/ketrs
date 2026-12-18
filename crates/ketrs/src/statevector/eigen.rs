@@ -10,14 +10,16 @@
 
 use super::DenseState;
 use super::evolve::BASIS_MEMORY;
-use super::hamiltonian::{CompiledPauliSum, Imaginary, chunked_sum};
+use super::hamiltonian::{CompiledPauliSum, DiagonalStorage, Imaginary, chunked_sum};
 use super::krylov::{
     LinearOperator, axpy, combine_basis, dot, norm, normalise, orthogonalise, recurrence,
 };
 use crate::error::Error;
 use crate::observable::PauliSum;
 use crate::scalar::Scalar;
+use crate::util::SplitMixRng;
 use num_complex::Complex64 as C64;
+use rand::RngCore;
 use std::ops::ControlFlow;
 
 /// Settings for [`DenseState::lowest_eigenstates`].
@@ -66,7 +68,12 @@ impl<T: Scalar> DenseState<T> {
         options: &EigenOptions,
     ) -> Result<Vec<Eigenstate<Self>>, Error> {
         let dim = 1usize << n_qubits;
-        let op = CompiledPauliSum::<T>::new(hamiltonian, n_qubits, Imaginary::Reject, true)?;
+        let op = CompiledPauliSum::<T>::new(
+            hamiltonian,
+            n_qubits,
+            Imaginary::Reject,
+            DiagonalStorage::Tabulated,
+        )?;
         Ok(lowest_eigenvectors(&op, dim, k, options)?
             .into_iter()
             .map(|(energy, amps, residual)| Eigenstate {
@@ -294,14 +301,9 @@ pub(crate) fn lanczos_lowest_from<T: Scalar>(
 
 /// A random unit vector orthogonal to `locked`.
 fn start_vector<T: Scalar>(dim: usize, locked: &[&[T]], seed: u64) -> Result<Vec<T>, Error> {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut rng = SplitMixRng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut uniform = move || {
-        // splitmix64, mapped to [-1, 1).
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
+        let z = rng.next_u64();
         (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
     };
     let mut v: Vec<T> = (0..dim)
@@ -323,8 +325,8 @@ fn start_vector<T: Scalar>(dim: usize, locked: &[&[T]], seed: u64) -> Result<Vec
 /// The lowest eigenvalue and unit eigenvector of the symmetric tridiagonal
 /// matrix with diagonal `a` and off-diagonal `b`: bisection on the Sturm
 /// sequence, then inverse iteration.
-#[allow(dead_code)]
-pub(crate) fn tridiagonal_lowest(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
+#[cfg(test)]
+fn tridiagonal_lowest(a: &[f64], b: &[f64]) -> (f64, Vec<f64>) {
     let mut scratch = TridiagScratch::default();
     tridiagonal_lowest_with_scratch(a, b, &mut scratch)
 }

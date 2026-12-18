@@ -2,6 +2,7 @@ use std::fmt;
 
 /// Errors from building circuits and constructing or evolving states.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// A qubit index is not less than the register size.
     QubitOutOfRange {

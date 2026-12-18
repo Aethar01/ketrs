@@ -317,8 +317,6 @@ fn key(seq: &[Pauli]) -> Vec<u8> {
 
 /// `Σ O[p][p'] conj(A_p) R A_p'ᵀ`: the right-to-left mirror of
 /// [`transfer`], `A_p` the `l × r` slice of `t` at physical index `p`.
-// `p` and `p2` index both the Pauli matrix and the tensor's slices.
-#[allow(clippy::needless_range_loop)]
 fn transfer_left(env: &Mat<C64>, t: &Tensor, op: Pauli) -> Mat<C64> {
     let o = pauli_matrix(op);
     let (l, r) = (t.left, t.right);
@@ -326,8 +324,8 @@ fn transfer_left(env: &Mat<C64>, t: &Tensor, op: Pauli) -> Mat<C64> {
     let mut out = Mat::<C64>::zeros(l, l);
     for p2 in 0..2 {
         let x = matmul(env.as_ref(), slice(p2).transpose()); // r × l
-        for p in 0..2 {
-            let f = o[p][p2];
+        for (p, row) in o.iter().enumerate() {
+            let f = row[p2];
             if f != ZERO {
                 out += faer::Scale(f) * matmul(slice(p).conjugate(), x.as_ref());
             }
@@ -338,8 +336,6 @@ fn transfer_left(env: &Mat<C64>, t: &Tensor, op: Pauli) -> Mat<C64> {
 
 /// [`Mps::step`] for a block-diagonal window and an operator that keeps
 /// the charges at site `i`: every block maps a sector to one sector.
-// `p` and `p2` index both the Pauli matrix and the site's blocks.
-#[allow(clippy::needless_range_loop)]
 fn block_step(
     blocks: &[Mat<C64>],
     t: &Tensor,
@@ -369,8 +365,8 @@ fn block_step(
                 Direction::Right => matmul(blocks[s].as_ref(), b), // d_s × d_t
                 Direction::Left => matmul(blocks[tt].as_ref(), b.transpose()), // d_t × d_s
             };
-            for p in 0..2 {
-                let f = o[p][p2];
+            for (p, row) in o.iter().enumerate() {
+                let f = row[p2];
                 if f == ZERO {
                     continue;
                 }

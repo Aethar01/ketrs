@@ -32,6 +32,25 @@ pub enum TbiMeasure {
 impl TbiMeasure {
     /// Parse a measurement mode name (`"photons"`, `"pnr"`, `"threshold"`, `"none"`).
     pub fn parse(name: &str) -> Result<Self, Error> {
+        name.parse()
+    }
+}
+
+impl std::fmt::Display for TbiMeasure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            TbiMeasure::None => "none",
+            TbiMeasure::Photons => "photons",
+            TbiMeasure::Threshold => "threshold",
+        };
+        f.write_str(s)
+    }
+}
+
+impl std::str::FromStr for TbiMeasure {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name.to_ascii_lowercase().as_str() {
             "none" => Ok(TbiMeasure::None),
             "photons" | "pnr" => Ok(TbiMeasure::Photons),

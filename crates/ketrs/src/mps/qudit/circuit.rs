@@ -412,7 +412,7 @@ impl Circuit {
         }
         if da == 2 && db == 2 {
             self.push(Operation::Unitary2 {
-                matrix: vec_to_matrix4(&matrix),
+                matrix: Box::new(vec_to_matrix4(&matrix)),
                 qubits: [b, a],
             })
         } else {
@@ -690,7 +690,7 @@ fn lower_subspace_unitary(
             }
         }
         out.push(Operation::Unitary2 {
-            matrix: mat,
+            matrix: Box::new(mat),
             qubits: [qs[0], qs[1]],
         })?;
         return Ok(0.0);

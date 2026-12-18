@@ -111,11 +111,9 @@ pub(crate) fn ops_commute(
     b_param: bool,
     tol: f64,
 ) -> bool {
-    let qa = a.qubits();
-    let qb = b.qubits();
-
     // Disjoint qubits always commute.
-    if !qa.iter().any(|q| qb.contains(q)) {
+    let qb = b.qubits_iter();
+    if !a.qubits_iter().any(|q| qb.contains(q)) {
         return true;
     }
 
@@ -166,48 +164,34 @@ pub(crate) fn ops_commute(
     }
 
     // ControlledSwap vs diagonal gate on its controls.
-    if let (
-        Operation::ControlledSwap {
-            controls,
-            a: sa,
-            b: sb,
-        },
-        other,
-    )
-    | (
-        other,
-        Operation::ControlledSwap {
-            controls,
-            a: sa,
-            b: sb,
-        },
-    ) = (a, b)
+    if let ((Operation::ControlledSwap { a: sa, b: sb, .. }, _), (other, other_param))
+    | ((other, other_param), (Operation::ControlledSwap { a: sa, b: sb, .. }, _)) =
+        ((a, a_param), (b, b_param))
     {
-        let other_param = if std::ptr::eq(other, a) {
-            a_param
-        } else {
-            b_param
-        };
-        let oq = other.qubits();
-        if !oq.contains(sa) && !oq.contains(sb) && op_is_diagonal(other, other_param, tol) {
-            // Only touches control qubits diagonally.
-            let _ = controls;
+        let oq = other.qubits_iter();
+        if !oq.contains(*sa) && !oq.contains(*sb) && op_is_diagonal(other, other_param, tol) {
             return true;
         }
     }
 
     // Exact 4×4 matrix check when both ops are fixed and their union has ≤ 2 qubits.
     if !a_param && !b_param && !a.is_multi_controlled() && !b.is_multi_controlled() {
-        let mut union = qa.clone();
-        for &q in &qb {
-            if !union.contains(&q) {
-                union.push(q);
+        let mut union = [0usize; 2];
+        let mut len = 0usize;
+        let mut too_many = false;
+        for q in a.qubits_iter().chain(b.qubits_iter()) {
+            if !union[..len].contains(&q) {
+                if len == 2 {
+                    too_many = true;
+                    break;
+                }
+                union[len] = q;
+                len += 1;
             }
         }
-        if union.len() == 2 {
-            let pair = [union[0], union[1]];
-            let ma = op_matrix4_on(a, pair);
-            let mb = op_matrix4_on(b, pair);
+        if !too_many && len == 2 {
+            let ma = op_matrix4_on(a, union);
+            let mb = op_matrix4_on(b, union);
             return mat4_commutes(&ma, &mb, tol);
         }
     }

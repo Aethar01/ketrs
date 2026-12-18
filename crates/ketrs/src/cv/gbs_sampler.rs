@@ -18,9 +18,11 @@
 
 use super::gaussian::GaussianState;
 use super::hafnian::{
-    extend_cholesky_real_displaced, hermite_1mode_normalized,
-    loop_hafnian_batch_normalized_unchecked, threshold_from_partial_cholesky,
+    ThreshAccum, ThreshContext, ThreshStateMut, extend_cholesky_real_displaced,
+    hermite_1mode_normalized, loop_hafnian_batch_normalized_unchecked,
+    threshold_from_partial_cholesky,
 };
+use super::linalg::cholesky_real_psd;
 use crate::error::Error;
 use faer::linalg::solvers::Solve;
 use faer::{Mat, Side};
@@ -125,47 +127,39 @@ pub fn sample_gbs_threshold<R: Rng + ?Sized>(
         }
     }
 
+    let ctx = ThreshContext {
+        m_mat: &m_mat,
+        mu: &mu_inter,
+        dim,
+        n_modes: m,
+    };
+
     let draw_one = |local_rng: &mut StdRng, sc: &mut ThresholdShotScratch| -> Vec<bool> {
         sc.zeros.clear();
         sc.clicks.clear();
-        let mut inv_det_z = 1.0f64;
-        let mut quad_z = 0.0f64;
+        let mut acc_z = ThreshAccum {
+            inv_det: 1.0,
+            quad: 0.0,
+        };
         let mut p_prev = 1.0f64;
 
         for (k, slot) in sc.res_sorted.iter_mut().enumerate() {
             // Tentatively extend the non-clicking Cholesky factor with mode `k`.
-            let (id_try, q_try) = extend_cholesky_real_displaced(
-                &m_mat,
-                &mu_inter,
-                dim,
-                &mut sc.l,
-                &mut sc.inv_diag,
-                &mut sc.w,
-                &sc.zeros,
-                k,
-                inv_det_z,
-                quad_z,
-            );
-            sc.zeros.push(k);
-            let p0 = threshold_from_partial_cholesky(
-                &m_mat,
-                &mu_inter,
-                dim,
-                &mut sc.l,
-                &mut sc.inv_diag,
-                &mut sc.w,
-                &mut sc.zeros,
-                &sc.clicks,
-                id_try,
-                q_try,
-            )
-            .clamp(0.0, p_prev);
+            let mut state = ThreshStateMut {
+                l: &mut sc.l,
+                inv_diag: &mut sc.inv_diag,
+                w: &mut sc.w,
+                active: &mut sc.zeros,
+            };
+            let acc_try = extend_cholesky_real_displaced(&ctx, &mut state, k, acc_z);
+            state.active.push(k);
+            let p0 = threshold_from_partial_cholesky(&ctx, &mut state, &sc.clicks, acc_try)
+                .clamp(0.0, p_prev);
 
             let u = local_rng.random::<f64>() * p_prev;
             if u < p0 {
                 // Mode k did NOT click: keep the extended Cholesky factor!
-                inv_det_z = id_try;
-                quad_z = q_try;
+                acc_z = acc_try;
                 p_prev = p0.max(1e-300);
                 *slot = false;
             } else {
@@ -967,31 +961,6 @@ fn williamson_pure_decomposition(cov: &[f64], m: usize) -> Result<(Vec<f64>, Vec
         }
     }
     Ok((t_vec, w_vec))
-}
-
-fn cholesky_real_psd(a: &[f64], dim: usize) -> Vec<f64> {
-    let mut l = vec![0.0; dim * dim];
-    for i in 0..dim {
-        for j in 0..i {
-            let dj = l[j * dim + j];
-            if dj <= 1e-14 {
-                l[i * dim + j] = 0.0;
-                continue;
-            }
-            let mut s = a[i * dim + j];
-            for k in 0..j {
-                s -= l[i * dim + k] * l[j * dim + k];
-            }
-            l[i * dim + j] = s / dj;
-        }
-        let mut diag = a[i * dim + i];
-        for k in 0..i {
-            let v = l[i * dim + k];
-            diag -= v * v;
-        }
-        l[i * dim + i] = diag.max(0.0).sqrt();
-    }
-    l
 }
 
 #[cfg(test)]

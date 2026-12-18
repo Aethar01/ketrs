@@ -54,13 +54,27 @@ pub(crate) trait HasScratch: QuditScalar {
 
 impl HasScratch for f64 {
     fn with_scratch<R>(f: impl FnOnce(&mut Scratch<Self>) -> R) -> R {
-        SCRATCH_F64.with_borrow_mut(f)
+        SCRATCH_F64.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut tmp = Scratch::default();
+                f(&mut tmp)
+            }
+        })
     }
 }
 
 impl HasScratch for C64 {
     fn with_scratch<R>(f: impl FnOnce(&mut Scratch<Self>) -> R) -> R {
-        SCRATCH_C64.with_borrow_mut(f)
+        SCRATCH_C64.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                f(&mut guard)
+            } else {
+                let mut tmp = Scratch::default();
+                f(&mut tmp)
+            }
+        })
     }
 }
 
@@ -117,7 +131,7 @@ pub(crate) fn update_left<T: QuditScalar>(
                 }
             }
             let y_mat = MatRef::from_row_major_slice(&y, l * d, r);
-            T::q_matmul_adj_left(a_left, y_mat)
+            T::q_matmul_adj_left_seq(a_left, y_mat)
         })
         .collect();
     Env { blocks }
@@ -137,7 +151,7 @@ pub(crate) fn update_right<T: QuditScalar>(
         .blocks
         .par_iter()
         .map(|e| {
-            let prod = T::q_matmul_trans_right(a_left, e.as_ref());
+            let prod = T::q_matmul_trans_right_seq(a_left, e.as_ref());
             T::mat_to_row_major(prod.as_ref())
         })
         .collect();
@@ -169,7 +183,7 @@ pub(crate) fn update_right<T: QuditScalar>(
                 }
             }
             let y_mat = MatRef::from_row_major_slice(&y, l, d * r);
-            T::q_matmul_conj_left_trans_right(a_right, y_mat)
+            T::q_matmul_conj_left_trans_right_seq(a_right, y_mat)
         })
         .collect();
     Env { blocks }

@@ -14,7 +14,7 @@
 use super::linalg::{matmul, matmul_seq, right_svd, right_svd_seq};
 use super::{Mps, Tensor, ZERO, swap_matrix};
 use crate::circuit::{Operation, decompose_pauli_rotation};
-use crate::fusion::local_matrix;
+use crate::fusion::{LocalMatrix, local_matrix_stack};
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, Par};
 use num_complex::Complex64 as C64;
@@ -41,16 +41,11 @@ impl Step {
 /// are routed with swaps, and Pauli rotations on more than two qubits and
 /// multi-controlled operations are decomposed exactly.
 pub(super) fn steps(op: &Operation, out: &mut Vec<Step>) {
-    match local_matrix(op) {
-        Some((qubits, m)) if qubits.len() == 1 => {
-            out.push(Step::Site(
-                qubits[0],
-                [[m[0][0], m[0][1]], [m[1][0], m[1][1]]],
-            ));
+    match local_matrix_stack(op) {
+        Some(LocalMatrix::One(q, m)) => {
+            out.push(Step::Site(q, m));
         }
-        Some((qubits, m)) => {
-            let m: [[C64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c]));
-            let (a, b) = (qubits[0], qubits[1]);
+        Some(LocalMatrix::Two([a, b], m)) => {
             // Put the lower qubit on bit 0.
             let (lo, hi, m) = if a < b {
                 (a, b, m)

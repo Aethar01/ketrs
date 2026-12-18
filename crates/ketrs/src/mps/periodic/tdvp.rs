@@ -87,17 +87,18 @@ impl PeriodicMps {
                 )
             });
             for _ in 0..steps {
-                #[allow(unused_mut)]
-                let mut envs = WindowEnvs::new(
+                let envs = WindowEnvs::new(
                     &self.tensors,
                     &wh,
                     self.transfer_compression(),
                     self.symmetry.as_ref(),
                 );
                 #[cfg(feature = "gpu")]
-                if let Some((ctx, scratch)) = &gpu_scratch {
-                    envs = envs.with_gpu(ctx, scratch);
-                }
+                let envs = if let Some((ctx, scratch)) = &gpu_scratch {
+                    envs.with_gpu(ctx, scratch)
+                } else {
+                    envs
+                };
                 let safe_tol = envs.safe_null_tol(null_tol);
                 self.tdvp_evolve_pair(0, &envs, dt, Absorb::Right, safe_tol)?;
             }
@@ -285,19 +286,10 @@ impl PeriodicMps {
             MatRef::from_row_major_slice(&theta_tilde_vec, prob.l_eff * 2, 2 * prob.r_eff);
         let discarded = self.split_window_pair(q1, q2, &prob, theta_tilde, absorb);
         if discarded > 0.0 {
-            if proj.is_some() {
+            if let Some(proj) = proj.as_ref() {
                 let (mut a_pol, mut b_pol) = (self.tensors[q1].clone(), self.tensors[q2].clone());
-                if prob.n_norm_polish_pair(
-                    &x,
-                    &mut a_pol,
-                    &mut b_pol,
-                    self.symmetry.as_ref(),
-                    q1,
-                    q2,
-                    absorb,
-                    proj.as_ref(),
-                    null_tol,
-                ) {
+                let sym_sites = self.symmetry.as_ref().map(|sym| (sym, q1, q2));
+                if prob.n_norm_polish_pair(&x, (&mut a_pol, &mut b_pol), sym_sites, absorb, proj) {
                     self.tensors[q1] = a_pol;
                     self.tensors[q2] = b_pol;
                 }

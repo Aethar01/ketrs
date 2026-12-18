@@ -126,6 +126,9 @@ impl<T: Scalar> DenseState<T> {
     /// draws are sorted and each block of amplitudes is swept once, in
     /// parallel, for the draws that land in it.
     pub fn sample(&self, shots: usize, rng: &mut impl Rng) -> Vec<usize> {
+        if shots == 0 {
+            return Vec::new();
+        }
         let len = self.amps.len();
         let block = BLOCK.min(len);
         let block_weight = |b: usize| -> f64 {

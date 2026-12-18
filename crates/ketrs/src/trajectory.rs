@@ -12,7 +12,8 @@ use crate::circuit::Circuit;
 use crate::classical::{Expr, Instruction, Piece};
 use crate::error::Error;
 use crate::gate::Gate;
-use rand::{Rng, RngCore};
+use crate::util::SplitMixRng;
+use rand::Rng;
 use rand_distr::{Binomial, Distribution};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -27,67 +28,6 @@ const MAX_LOOP_PASSES: usize = 1_000_000;
 /// shots sequentially reusing one state buffer so inner Rayon kernels use all
 /// cores with 1× memory and no nested-Rayon contention.
 const PARALLEL_SHOT_MAX_STATE_BYTES: usize = 2 << 20;
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-/// Fast, deterministic per-shot PRNG (`xoshiro256++` seeded via `SplitMix64`)
-/// so parallel noisy trajectories are reproducible from the caller's RNG
-/// regardless of thread count.
-struct ShotRng {
-    s: [u64; 4],
-}
-
-impl ShotRng {
-    fn from_seed(base_seed: u64, shot: u64) -> Self {
-        let mut z = splitmix64(base_seed)
-            ^ splitmix64(shot.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let mut next = || {
-            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            splitmix64(z)
-        };
-        ShotRng {
-            s: [next(), next(), next(), next()],
-        }
-    }
-}
-
-impl RngCore for ShotRng {
-    #[inline]
-    fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        let result = self.s[0]
-            .wrapping_add(self.s[3])
-            .rotate_left(23)
-            .wrapping_add(self.s[0]);
-        let t = self.s[1] << 17;
-        self.s[2] ^= self.s[0];
-        self.s[3] ^= self.s[1];
-        self.s[1] ^= self.s[2];
-        self.s[0] ^= self.s[3];
-        self.s[2] ^= t;
-        self.s[3] = self.s[3].rotate_left(45);
-        result
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let (chunks, rem) = dest.as_chunks_mut::<8>();
-        for chunk in chunks {
-            *chunk = self.next_u64().to_le_bytes();
-        }
-        if !rem.is_empty() {
-            rem.copy_from_slice(&self.next_u64().to_le_bytes()[..rem.len()]);
-        }
-    }
-}
 
 /// What an engine needs to follow a circuit's random history.
 pub(crate) trait Trajectory: Sized + Send + Sync {
@@ -239,7 +179,7 @@ fn sample_circuit_keys<E: Trajectory, R: Rng>(
                     state.copy_from(engine)?;
                     clbits.fill(false);
                 }
-                let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
+                let mut shot_rng = SplitMixRng::from_index(base_seed, shot as u64);
                 top_level(follow(&mut state, &pieces, &mut clbits, &mut shot_rng)?)?;
                 *counts.entry(BitKey::from_clbits(&clbits)).or_insert(0) += 1;
             }
@@ -272,7 +212,7 @@ fn sample_circuit_keys<E: Trajectory, R: Rng>(
                                 (state, clbits)
                             }
                         };
-                        let mut shot_rng = ShotRng::from_seed(base_seed, shot as u64);
+                        let mut shot_rng = SplitMixRng::from_index(base_seed, shot as u64);
                         top_level(follow(state, &pieces, clbits, &mut shot_rng)?)?;
                         Ok(BitKey::from_clbits(clbits))
                     })();
@@ -536,7 +476,12 @@ fn branch<E: Trajectory, R: Rng>(
         };
         if let Some((qubit, clbit)) = measured {
             let weights = state.qubit_weights(qubit)?;
-            let ones = binomial(shots, weights.0 / weights.1, rng);
+            let p = if weights.1 > 0.0 {
+                weights.0 / weights.1
+            } else {
+                0.0
+            };
+            let ones = binomial(shots, p, rng);
             // Settle a path on `outcome`: collapse, record the bit or
             // flip a reset qubit back to |0⟩.
             let settle = |state: &mut E, clbits: &mut [bool], outcome: bool| {
@@ -641,7 +586,7 @@ fn runaway_loop() -> Error {
 /// How many of `n` shots measure 1 with probability `p`: a binomial draw,
 /// in constant time however many shots there are.
 fn binomial<R: Rng>(n: usize, p: f64, rng: &mut R) -> usize {
-    if p <= 0.0 {
+    if p.is_nan() || p <= 0.0 {
         0
     } else if p >= 1.0 {
         n
@@ -716,17 +661,13 @@ fn sample_tail<E: Trajectory, R: Rng>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::RngCore;
 
     #[test]
     fn shot_rng_does_not_collide_at_zero_seed() {
-        let mut r0 = ShotRng::from_seed(0, 0);
-        let mut r1 = ShotRng::from_seed(0, 1);
-        for w0 in r0.s {
-            assert!(
-                !r1.s.contains(&w0),
-                "shared state word between shot 0 and 1"
-            );
-        }
+        let mut r0 = SplitMixRng::from_index(0, 0);
+        let mut r1 = SplitMixRng::from_index(0, 1);
+        assert_ne!(r0.next_u64(), r1.next_u64());
         assert_ne!(r0.next_u64(), r1.next_u64());
     }
 }

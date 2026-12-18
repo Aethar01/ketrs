@@ -23,13 +23,14 @@ mod evolve;
 mod gradient;
 
 pub use context::GpuContext;
-pub(crate) use context::{Buffer, MPS_PUSH_BYTES, Memory, MpsKernel};
+pub(crate) use context::{Buffer, Memory, MpsKernel, PushBuf, slice_as_bytes};
 
 use crate::circuit::{Circuit, Operation};
 use crate::density::NoiseModel;
 use crate::error::Error;
-use crate::fusion::local_matrix;
+use crate::fusion::{LocalMatrix, local_matrix_stack};
 use crate::observable::{Pauli, PauliString, PauliSum};
+use crate::scalar::Scalar;
 use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary};
 use crate::statevector::noise::{
     Prepared, PreparedNoise, choose, choose_index, expectation as kraus_prob,
@@ -115,7 +116,7 @@ const BATCH_UNITS: u64 = 1 << 28;
 /// each block's probability, and only sampled blocks are downloaded.
 const SAMPLE_BLOCK_BITS: u32 = 10;
 
-/// A statevector held in GPU memory, with complex `f64` or `f32`
+/// A statevector held in GPU memory, with complex or real `f64`/`f32`
 /// amplitudes (see [`GpuPrecision`]).
 pub struct GpuStatevector {
     ctx: Arc<GpuContext>,
@@ -147,19 +148,13 @@ impl GpuStatevector {
         n_qubits: usize,
         precision: GpuPrecision,
     ) -> Result<Self, Error> {
-        let chunk_bits = (n_qubits as u32).min(ctx.max_chunk_bits(precision.amplitude_bytes()));
+        let n_u32 = u32::try_from(n_qubits).map_err(|_| {
+            Error::Gpu(format!(
+                "{n_qubits} qubits exceeds 63-bit statevector addressing"
+            ))
+        })?;
+        let chunk_bits = n_u32.min(ctx.max_chunk_bits(precision.amplitude_bytes()));
         Self::zero_with_layout(ctx, n_qubits, chunk_bits, precision)
-    }
-
-    /// `|0…0⟩` in double precision, split into buffers of `2^chunk_bits`
-    /// amplitudes. For testing the multi-buffer kernels on small states.
-    #[doc(hidden)]
-    pub fn zero_with_chunk_bits(
-        ctx: &Arc<GpuContext>,
-        n_qubits: usize,
-        chunk_bits: u32,
-    ) -> Result<Self, Error> {
-        Self::zero_with_layout(ctx, n_qubits, chunk_bits, GpuPrecision::Double)
     }
 
     /// `|0…0⟩` with a given buffer size and precision.
@@ -267,7 +262,8 @@ impl GpuStatevector {
             )));
         }
         let bytes = precision.amplitude_bytes();
-        let chunk_bits = chunk_bits.min(n_qubits as u32);
+        let n_u32 = checked_u32(n_qubits, "qubit count")?;
+        let chunk_bits = chunk_bits.min(n_u32);
         let chunk_shift = n_qubits - chunk_bits as usize;
         let too_big = |why: String| {
             Error::Gpu(format!(
@@ -275,7 +271,8 @@ impl GpuStatevector {
                 ((bytes as u128) << n_qubits) >> 20
             ))
         };
-        let n_chunks = 1usize.checked_shl(chunk_shift as u32).ok_or_else(|| {
+        let chunk_shift_u32 = checked_u32(chunk_shift, "chunk shift")?;
+        let n_chunks = 1usize.checked_shl(chunk_shift_u32).ok_or_else(|| {
             too_big(format!(
                 "{} holds at most {} amplitudes per buffer",
                 ctx.device_name(),
@@ -308,7 +305,7 @@ impl GpuStatevector {
                 .iter()
                 .flat_map(|c| c.device_address().to_le_bytes())
                 .collect();
-            addresses.write(&words);
+            addresses.try_write(&words)?;
         }
         let params = Buffer::new(
             ctx,
@@ -415,15 +412,8 @@ impl GpuStatevector {
         let mut out = Vec::with_capacity(n);
         let dst = &mut out.spare_capacity_mut()[..n];
         if !self.precision.is_single() {
-            // SAFETY: f64 has no padding, MaybeUninit<f64> has identical
-            // layout, and src/dst do not overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    dst.as_mut_ptr().cast::<u8>(),
-                    src.len(),
-                );
-            }
+            // SAFETY: `f64` has no padding bytes and `src.len() == n * 8`.
+            unsafe { copy_bytes_to_uninit(src, dst) };
         } else {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                 d.write(f32::from_ne_bytes(*s) as f64);
@@ -447,7 +437,7 @@ impl GpuStatevector {
         let one_f64 = 1.0f64.to_ne_bytes();
         let one_f32 = 1.0f32.to_ne_bytes();
         let one: &[u8] = match self.precision {
-            GpuPrecision::Double => bytes_of(&one_c64),
+            GpuPrecision::Double => slice_as_bytes(&one_c64),
             GpuPrecision::Single => &one_c32,
             GpuPrecision::RealDouble => &one_f64,
             GpuPrecision::RealSingle => &one_f32,
@@ -458,7 +448,7 @@ impl GpuStatevector {
             unsafe {
                 let d = &self.ctx.device;
                 for c in &self.chunks {
-                    d.cmd_fill_buffer(cmd, c.buffer, 0, vk::WHOLE_SIZE, 0);
+                    d.cmd_fill_buffer(cmd, c.buffer(), 0, vk::WHOLE_SIZE, 0);
                 }
                 self.ctx.barrier(
                     cmd,
@@ -467,7 +457,7 @@ impl GpuStatevector {
                 );
                 d.cmd_update_buffer(
                     cmd,
-                    self.chunks[chunk].buffer,
+                    self.chunks[chunk].buffer(),
                     offset as u64 * self.amplitude_bytes(),
                     one,
                 );
@@ -502,19 +492,15 @@ impl GpuStatevector {
                     let chunk_idx = global >> self.chunk_bits;
                     let in_chunk = global & chunk_mask;
                     let n = (count - copied).min(chunk_len - in_chunk);
-                    let region = [vk::BufferCopy::default()
-                        .src_offset((copied * amp_bytes) as u64)
-                        .dst_offset((in_chunk * amp_bytes) as u64)
-                        .size((n * amp_bytes) as u64)];
-                    // SAFETY: staging and destination chunk cover the copied range.
-                    unsafe {
-                        self.ctx.device.cmd_copy_buffer(
-                            cmd,
-                            staging_buf,
-                            self.chunks[chunk_idx].buffer,
-                            &region,
-                        );
-                    }
+                    self.ctx.cmd_copy_buffer_at(
+                        cmd,
+                        (staging_buf, (copied * amp_bytes) as u64),
+                        (
+                            self.chunks[chunk_idx].buffer(),
+                            (in_chunk * amp_bytes) as u64,
+                        ),
+                        (n * amp_bytes) as u64,
+                    );
                     copied += n;
                 }
             })?;
@@ -533,8 +519,8 @@ impl GpuStatevector {
         self.upload_with(amplitudes, |src, dst| encode_real_into(src, dst, precision))
     }
 
-    /// Copy `(index, count)` ranges of amplitudes back to the CPU, each
-    /// within one chunk, concatenated, using `decode`.
+    /// Copy `(index, count)` ranges of amplitudes back to the CPU, concatenated,
+    /// splitting across chunk boundaries as needed, using `decode`.
     fn download_ranges_with<T>(
         &self,
         ranges: &[(usize, usize)],
@@ -547,7 +533,8 @@ impl GpuStatevector {
         let amp_bytes = self.amplitude_bytes() as usize;
         let staging = self.ctx.download_staging((total * amp_bytes) as u64)?;
         let max_amps = (staging.capacity() as usize) / amp_bytes;
-        let chunk_mask = self.chunk_len() - 1;
+        let chunk_len = self.chunk_len();
+        let chunk_mask = chunk_len - 1;
         let staging_buf = staging.buffer();
 
         let mut out = Vec::with_capacity(total);
@@ -564,15 +551,11 @@ impl GpuStatevector {
                     range_idx += 1;
                     continue;
                 }
-                let rem = count - range_off;
-                let take = rem.min(max_amps - batch_amps);
                 let index = base + range_off;
-                copies.push((
-                    index >> self.chunk_bits,
-                    index & chunk_mask,
-                    batch_amps,
-                    take,
-                ));
+                let in_chunk = index & chunk_mask;
+                let rem = count - range_off;
+                let take = rem.min(max_amps - batch_amps).min(chunk_len - in_chunk);
+                copies.push((index >> self.chunk_bits, in_chunk, batch_amps, take));
                 batch_amps += take;
                 range_off += take;
                 if range_off == count {
@@ -585,19 +568,15 @@ impl GpuStatevector {
             }
             self.ctx.submit(|cmd| {
                 for &(chunk_idx, in_chunk, dst_amp, count) in &copies {
-                    let region = [vk::BufferCopy::default()
-                        .src_offset((in_chunk * amp_bytes) as u64)
-                        .dst_offset((dst_amp * amp_bytes) as u64)
-                        .size((count * amp_bytes) as u64)];
-                    // SAFETY: ranges lie within their chunk and the staging buffer.
-                    unsafe {
-                        self.ctx.device.cmd_copy_buffer(
-                            cmd,
-                            self.chunks[chunk_idx].buffer,
-                            staging_buf,
-                            &region,
-                        );
-                    }
+                    self.ctx.cmd_copy_buffer_at(
+                        cmd,
+                        (
+                            self.chunks[chunk_idx].buffer(),
+                            (in_chunk * amp_bytes) as u64,
+                        ),
+                        (staging_buf, (dst_amp * amp_bytes) as u64),
+                        (count * amp_bytes) as u64,
+                    );
                 }
             })?;
             let src = staging.mapped(batch_amps * amp_bytes)?;
@@ -686,48 +665,9 @@ impl GpuStatevector {
     /// `ψ` is normalised. Terms sharing an X-mask take one pass between them;
     /// only per-workgroup partial sums are downloaded.
     pub fn expectation(&mut self, observable: &PauliSum) -> Result<f64, Error> {
-        // Each group as (x mask, [(z mask, coefficient)]); Z-type terms have x = 0.
-        let mut groups: Vec<(u64, Vec<(u64, C64)>)> = Vec::new();
-        if self.precision.is_real() {
-            // Odd-Y Hermitian Pauli strings have zero expectation on real states.
-            let grouped = GroupedPauliSum::<f64>::new(observable, self.n_qubits, Imaginary::Skip)?;
-            if !grouped.diagonal.is_empty() {
-                let terms = grouped
-                    .diagonal
-                    .iter()
-                    .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
-                    .collect();
-                groups.push((0, terms));
-            }
-            for g in &grouped.groups {
-                groups.push((
-                    g.x as u64,
-                    g.terms
-                        .iter()
-                        .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
-                        .collect(),
-                ));
-            }
-        } else {
-            let grouped =
-                GroupedPauliSum::<C64>::new(observable, self.n_qubits, Imaginary::Reject)?;
-            if !grouped.diagonal.is_empty() {
-                let terms = grouped
-                    .diagonal
-                    .iter()
-                    .map(|&(z, c)| (z as u64, C64::new(c, 0.0)))
-                    .collect();
-                groups.push((0, terms));
-            }
-            for g in &grouped.groups {
-                groups.push((
-                    g.x as u64,
-                    g.terms.iter().map(|&(z, c)| (z as u64, c)).collect(),
-                ));
-            }
-        }
-        let sum = self.reduce(&groups)?;
-        Ok(sum)
+        // Odd-Y Hermitian Pauli strings have zero expectation on real states.
+        let groups = pauli_groups(observable, self.n_qubits, self.precision, Imaginary::Skip)?;
+        self.reduce(&groups)
     }
 
     /// `⟨ψ|ψ⟩`, computed on the GPU.
@@ -747,7 +687,7 @@ impl GpuStatevector {
             if terms.is_empty() {
                 continue;
             }
-            let offset = params.len() as u32;
+            let offset = checked_u32(params.len(), "parameter buffer offset")?;
             let units = if *x == 0 {
                 for &(z, c) in terms {
                     params.push_u64(z);
@@ -900,9 +840,13 @@ impl GpuStatevector {
     ) -> Result<Vec<bool>, Error> {
         circuit.check_qubit_only("GpuStatevector")?;
         noise.check()?;
+        let prepared = PreparedNoise::new(noise);
+        if self.precision.is_real() {
+            check_real_noise(&prepared)?;
+        }
         let mut noisy = NoisyGpu {
             state: self.try_clone()?,
-            noise: PreparedNoise::new(noise),
+            noise: prepared,
         };
         let res = trajectory::run_trajectory(&mut noisy, circuit, rng)?;
         self.copy_from_gpu(&noisy.state)?;
@@ -921,27 +865,31 @@ impl GpuStatevector {
     ) -> Result<BTreeMap<String, usize>, Error> {
         circuit.check_qubit_only("GpuStatevector")?;
         noise.check()?;
+        let prepared = PreparedNoise::new(noise);
+        if self.precision.is_real() {
+            check_real_noise(&prepared)?;
+        }
         let noisy = NoisyGpu {
             state: self.try_clone()?,
-            noise: PreparedNoise::new(noise),
+            noise: prepared,
         };
         trajectory::sample_circuit(&noisy, circuit, shots, rng)
     }
 
-    /// Overwrite this state's GPU buffers with `source`'s (same layout).
-    fn copy_from_gpu(&mut self, source: &Self) -> Result<(), Error> {
+    /// Copy this state's GPU amplitude chunks into `dst` (same layout).
+    pub(super) fn copy_chunks_to(&self, dst: &Self) -> Result<(), Error> {
         let size = self.amplitude_bytes() << self.chunk_bits;
         self.ctx.submit(|cmd| {
-            for (from, to) in source.chunks.iter().zip(&self.chunks) {
-                let region = [vk::BufferCopy::default().size(size)];
-                // SAFETY: both chunks hold `size` bytes.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, from.buffer, to.buffer, &region)
-                };
+            for (from, to) in self.chunks.iter().zip(&dst.chunks) {
+                self.ctx
+                    .cmd_copy_buffer(cmd, from.buffer(), to.buffer(), size);
             }
         })
+    }
+
+    /// Overwrite this state's GPU buffers with `source`'s (same layout).
+    fn copy_from_gpu(&mut self, source: &Self) -> Result<(), Error> {
+        source.copy_chunks_to(self)
     }
 
     /// Reduced density matrix of 1 or 2 qubits computed on the GPU via Pauli
@@ -1015,9 +963,8 @@ impl GpuStatevector {
     /// each block of amplitudes; only the blocks that are sampled come back.
     pub fn sample(&mut self, shots: usize, rng: &mut impl Rng) -> Result<Vec<usize>, Error> {
         // Keep block count <= 2^20 even at >30 qubits so the totals buffer stays compact.
-        let block_bits = SAMPLE_BLOCK_BITS
-            .max(self.n_qubits.saturating_sub(20) as u32)
-            .min(self.n_qubits as u32);
+        let n_u32 = checked_u32(self.n_qubits, "qubit count")?;
+        let block_bits = SAMPLE_BLOCK_BITS.max(n_u32.saturating_sub(20)).min(n_u32);
         let blocks = self.len() >> block_bits;
         self.ensure_buffer_capacities(0, blocks * self.real_bytes() as usize)?;
         self.submit_dispatches(&[(
@@ -1096,7 +1043,7 @@ impl GpuStatevector {
         output_bytes: usize,
     ) -> Result<(), Error> {
         let mut rebind = false;
-        if param_bytes as u64 > self.params.size {
+        if param_bytes as u64 > self.params.size() {
             self.params = Buffer::new(
                 &self.ctx,
                 (param_bytes as u64).next_power_of_two(),
@@ -1105,7 +1052,7 @@ impl GpuStatevector {
             )?;
             rebind = true;
         }
-        if output_bytes as u64 > self.output.size {
+        if output_bytes as u64 > self.output.size() {
             self.output = Buffer::new(
                 &self.ctx,
                 (output_bytes as u64).next_power_of_two(),
@@ -1126,14 +1073,14 @@ impl GpuStatevector {
         let bytes = params.as_bytes();
         self.ensure_buffer_capacities(bytes.len(), output_bytes)?;
         if !bytes.is_empty() {
-            self.params.write(bytes);
+            self.params.try_write(bytes)?;
         }
         Ok(())
     }
 
-    /// Apply every operation in `circuit`, which must have the same width
-    /// and no unbound parameters.
-    pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+    /// Validate `circuit` and any nested `Operation::Repeat` bodies (even when
+    /// `count == 0`).
+    fn validate_circuit(&self, circuit: &Circuit) -> Result<(), Error> {
         circuit.check_qubit_only("GpuStatevector")?;
         circuit.check_unitary()?;
         if circuit.n_qubits() != self.n_qubits {
@@ -1148,6 +1095,20 @@ impl GpuStatevector {
                 circuit.n_parameters()
             )));
         }
+        if circuit.has_repeats() {
+            for op in circuit.ops() {
+                if let Operation::Repeat { body, .. } = op {
+                    self.validate_circuit(body)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply every operation in `circuit`, which must have the same width
+    /// and no unbound parameters.
+    pub fn run(&mut self, circuit: &Circuit) -> Result<(), Error> {
+        self.validate_circuit(circuit)?;
         if circuit.has_repeats() {
             if self.precision.is_real() {
                 // Validate realness up front so a later non-real op cannot
@@ -1166,20 +1127,6 @@ impl GpuStatevector {
                             continue;
                         }
                         if !body.has_repeats() {
-                            body.check_qubit_only("GpuStatevector")?;
-                            body.check_unitary()?;
-                            if body.n_qubits() != self.n_qubits {
-                                return Err(Error::QubitCountMismatch {
-                                    expected: self.n_qubits,
-                                    found: body.n_qubits(),
-                                });
-                            }
-                            if body.n_parameters() > 0 {
-                                return Err(Error::InvalidArgument(format!(
-                                    "circuit has {} unbound parameters; call bind first",
-                                    body.n_parameters()
-                                )));
-                            }
                             let relabeled = relabel_swaps(body);
                             let mut ops: Vec<GpuOp> =
                                 GpuOp::plan(&fuse(&relabeled, self.precision));
@@ -1231,7 +1178,7 @@ impl GpuStatevector {
             self.n_qubits,
             self.ctx.tile_bits(self.precision),
             self.precision,
-        );
+        )?;
         if plan.dispatches.is_empty() {
             return Ok(());
         }
@@ -1239,18 +1186,11 @@ impl GpuStatevector {
 
         // Submit in batches of bounded work: drivers reset a GPU whose
         // submission runs for seconds (seen at 27 qubits on amdgpu).
-        let mut start = 0;
-        while start < plan.dispatches.len() {
-            let mut work = 0u64;
-            let mut end = start;
-            while end < plan.dispatches.len() && (end == start || work < BATCH_UNITS) {
-                work += plan.costs[end];
-                end += 1;
-            }
-            self.submit_dispatches(&plan.dispatches[start..end])?;
-            start = end;
-        }
-        Ok(())
+        for_each_batch(
+            plan.dispatches.len(),
+            |i| plan.costs[i],
+            |range| self.submit_dispatches(&plan.dispatches[range]),
+        )
     }
 
     /// Record and run `dispatches`, in the chunked variants if the state
@@ -1273,6 +1213,7 @@ impl GpuStatevector {
         let chunked = self.chunked();
         let single = self.precision.is_single();
         let real = self.precision.is_real();
+        let n_qubits = checked_u32(self.n_qubits, "qubit count")?;
         ctx.submit(|cmd| {
             let d = &ctx.device;
             // SAFETY: recording dispatches against live descriptor sets.
@@ -1301,7 +1242,7 @@ impl GpuStatevector {
                     }
                     let push = Push {
                         chunk_bits: self.chunk_bits,
-                        n_qubits: self.n_qubits as u32,
+                        n_qubits,
                         ..push
                     };
                     ctx.push_constants(cmd, &push);
@@ -1424,13 +1365,13 @@ impl Trajectory for NoisyGpu<'_> {
                         if let Some(u) = choose(terms, |(p, _)| *p, rng).1.as_ref() {
                             match *qubits.as_slice() {
                                 [q] => batch.push(GpuOp::Pair {
-                                    target: q as u32,
+                                    target: checked_u32(q, "qubit index")?,
                                     control: 0,
                                     m: [u[0], u[1], u[2], u[3]],
                                 }),
                                 [q0, q1] => batch.push(GpuOp::Quad {
-                                    q0: q0 as u32,
-                                    q1: q1 as u32,
+                                    q0: checked_u32(q0, "qubit index")?,
+                                    q1: checked_u32(q1, "qubit index")?,
                                     m: u.as_slice().try_into().expect("4x4 matrix"),
                                 }),
                                 _ => {
@@ -1449,17 +1390,20 @@ impl Trajectory for NoisyGpu<'_> {
                         let rho = self.state.reduced_density_matrix(&qubits)?;
                         let probs: Vec<f64> = kraus.iter().map(|k| kraus_prob(k, &rho)).collect();
                         let i = choose_index(&probs, rng);
+                        if probs[i] <= 0.0 {
+                            continue;
+                        }
                         let inv = 1.0 / probs[i].sqrt();
                         let scaled: Vec<C64> = kraus[i].iter().map(|&x| x * inv).collect();
                         match *qubits.as_slice() {
                             [q] => batch.push(GpuOp::Pair {
-                                target: q as u32,
+                                target: checked_u32(q, "qubit index")?,
                                 control: 0,
                                 m: [scaled[0], scaled[1], scaled[2], scaled[3]],
                             }),
                             [q0, q1] => batch.push(GpuOp::Quad {
-                                q0: q0 as u32,
-                                q1: q1 as u32,
+                                q0: checked_u32(q0, "qubit index")?,
+                                q1: checked_u32(q1, "qubit index")?,
                                 m: scaled.as_slice().try_into().expect("4x4 matrix"),
                             }),
                             _ => {
@@ -1529,7 +1473,7 @@ impl Trajectory for NoisyGpu<'_> {
 
 impl Drop for GpuStatevector {
     fn drop(&mut self) {
-        let _guard = self.ctx.lock.lock().expect("GPU lock poisoned");
+        let _guard = self.ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the pool allows freeing; the set isn't in use.
         unsafe {
             let _ = self
@@ -1671,6 +1615,29 @@ fn check_real_ops(ops: &[GpuOp]) -> Result<(), Error> {
     Ok(())
 }
 
+fn check_real_noise(prepared: &PreparedNoise<'_>) -> Result<(), Error> {
+    for channel in [&prepared.model.one_qubit, &prepared.model.two_qubit]
+        .into_iter()
+        .flatten()
+    {
+        let is_real = match prepared.prepared(channel) {
+            Prepared::Mixture(terms) => terms.iter().all(|(_, u)| {
+                u.as_ref()
+                    .is_none_or(|m| m.iter().all(|z| z.im.abs() <= REAL_EPS))
+            }),
+            Prepared::Kraus(kraus) => kraus
+                .iter()
+                .all(|k| k.iter().all(|z| z.im.abs() <= REAL_EPS)),
+        };
+        if !is_real {
+            return Err(Error::NotReal(
+                "noise channel has complex Kraus operators; use a complex GpuStatevector".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_real_circuit(circuit: &Circuit) -> Result<(), Error> {
     if circuit.global_phase() != 0.0 && C64::cis(circuit.global_phase()).im.abs() > REAL_EPS {
         return Err(Error::NotReal(
@@ -1679,10 +1646,8 @@ fn check_real_circuit(circuit: &Circuit) -> Result<(), Error> {
     }
     for op in circuit.ops() {
         match op {
-            Operation::Repeat { body, count } => {
-                if *count > 0 {
-                    check_real_circuit(body)?;
-                }
+            Operation::Repeat { body, .. } => {
+                check_real_circuit(body)?;
             }
             Operation::ControlledSwap { .. } | Operation::Swap(..) => {}
             _ => check_real_ops(&[GpuOp::new(op)])?,
@@ -1831,12 +1796,13 @@ impl GpuOp {
                 }
             }
             Operation::Swap(..) | Operation::Unitary2 { .. } => {
-                let (qubits, m) = local_matrix(op).expect("two-qubit operation");
-                let flat: Vec<C64> = m.into_iter().flatten().collect();
+                let Some(LocalMatrix::Two(qubits, m)) = local_matrix_stack(op) else {
+                    unreachable!("two-qubit operation");
+                };
                 GpuOp::Quad {
                     q0: qubits[0] as u32,
                     q1: qubits[1] as u32,
-                    m: flat.try_into().expect("4×4"),
+                    m: std::array::from_fn(|i| m[i / 4][i % 4]),
                 }
             }
             Operation::QuditUnitary1 { .. }
@@ -1888,8 +1854,8 @@ impl GpuOp {
     }
 
     /// Append to `params` as a standalone kernel; returns the dispatch.
-    fn standalone(&self, params: &mut ParamBuf, amps: u64) -> (Kernel, Push) {
-        let offset = params.len() as u32;
+    fn standalone(&self, params: &mut ParamBuf, amps: u64) -> Result<(Kernel, Push), Error> {
+        let offset = checked_u32(params.len(), "parameter buffer offset")?;
         let push = |kernel, a, b, c, units| {
             (
                 kernel,
@@ -1903,7 +1869,7 @@ impl GpuOp {
                 },
             )
         };
-        match self {
+        Ok(match self {
             GpuOp::Pair { target, control, m } => {
                 params.push_amp_slice(m);
                 let set_bits = *control | (1u64 << *target);
@@ -1934,7 +1900,7 @@ impl GpuOp {
                 params.push_amp_slice(&[*plus, *minus]);
                 push(Kernel::Phase, *z, 0, 0, amps)
             }
-        }
+        })
     }
 
     /// Append a non-diagonal operation to a tile kernel's gate list (see
@@ -1966,7 +1932,7 @@ impl GpuOp {
                     params.push_u32(target_in);
                     params.push_u32(ctrl_in);
                     params.push_u64(ctrl_out);
-                    params.push_u32(plain as u32);
+                    params.push_u32(u32::from(plain));
                     params.push_amp_slice(&[m01, m10]);
                 } else if params.is_real() || m.iter().all(|z| z.im == 0.0) {
                     params.push_u32(6);
@@ -2020,9 +1986,9 @@ impl GpuOp {
 /// terms with identical `(ctrl_in, ctrl_out)`, group by `ctrl_in` into opcode 4
 /// entries, and emit multi-qubit or zero-amplitude `Phase` ops as opcode 3.
 /// Returns the number of tile entries appended to `params`.
-fn flush_diagonal_run(diags: &[&GpuOp], inside: u64, params: &mut ParamBuf) -> u32 {
+fn flush_diagonal_run(diags: &[&GpuOp], inside: u64, params: &mut ParamBuf) -> Result<u32, Error> {
     if diags.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let one = C64::new(1.0, 0.0);
     let rank = |q: u32| (inside & ((1u64 << q) - 1)).count_ones();
@@ -2089,7 +2055,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u64, params: &mut ParamBuf) -> u
     for (ctrl_in, terms) in by_in {
         params.push_u32(4);
         params.push_u32(ctrl_in);
-        params.push_u32(terms.len() as u32);
+        params.push_u32(checked_u32(terms.len(), "diagonal phase term count")?);
         for (ctrl_out, factor) in terms {
             params.push_u64(ctrl_out);
             params.push_amp(factor);
@@ -2103,7 +2069,7 @@ fn flush_diagonal_run(diags: &[&GpuOp], inside: u64, params: &mut ParamBuf) -> u
         params.push_amp_slice(&[plus, minus]);
         entries += 1;
     }
-    entries
+    Ok(entries)
 }
 
 /// A swap as a [`GpuOp::Quad`] matrix, row-major.
@@ -2229,8 +2195,8 @@ impl ParamBuf {
 
     pub(super) fn as_bytes(&self) -> &[u8] {
         match &self.words {
-            ParamWords::Double(v) => bytes_of_f64(v),
-            ParamWords::Single(v) => bytes_of_u32(v),
+            ParamWords::Double(v) => slice_as_bytes(v),
+            ParamWords::Single(v) => slice_as_bytes(v),
         }
     }
 }
@@ -2248,7 +2214,13 @@ impl Plan {
     /// `tile_bits` become one tile dispatch, applied in shared memory; controls
     /// and diagonal qubits may live outside the tile. Operations may move ahead
     /// of earlier ones when every shared qubit is acted on diagonally by both.
-    fn new(ops: &[GpuOp], n_qubits: usize, tile_bits: u32, precision: GpuPrecision) -> Self {
+    fn new(
+        ops: &[GpuOp],
+        n_qubits: usize,
+        tile_bits: u32,
+        precision: GpuPrecision,
+    ) -> Result<Self, Error> {
+        let n_qubits_u32 = checked_u32(n_qubits, "qubit count")?;
         let amps = 1u64 << n_qubits;
         let all = if n_qubits >= 64 {
             u64::MAX
@@ -2260,7 +2232,7 @@ impl Plan {
             dispatches: Vec::new(),
             costs: Vec::new(),
         };
-        let tiling = n_qubits as u32 >= tile_bits;
+        let tiling = n_qubits_u32 >= tile_bits;
         let min_low = min_low_qubits(precision).min(tile_bits);
         let default_low = if tiling { (1u64 << min_low) - 1 } else { 0 };
         let mut done = vec![false; ops.len()];
@@ -2300,7 +2272,7 @@ impl Plan {
                 }
             }
             if run.len() < 2 {
-                let dispatch = ops[start].standalone(&mut plan.params, amps);
+                let dispatch = ops[start].standalone(&mut plan.params, amps)?;
                 plan.costs.push(amps);
                 plan.dispatches.push(dispatch);
                 done[start] = true;
@@ -2311,13 +2283,13 @@ impl Plan {
             }
             // Fill the tile with the lowest free qubits, which keeps memory
             // accesses largely contiguous.
-            for q in 0..n_qubits as u32 {
+            for q in 0..n_qubits_u32 {
                 if inside.count_ones() == tile_bits {
                     break;
                 }
                 inside |= 1u64 << q;
             }
-            let offset = plan.params.len() as u32;
+            let offset = checked_u32(plan.params.len(), "parameter buffer offset")?;
             let mut n_entries = 0u32;
             diag_buf.clear();
             for &i in &run {
@@ -2325,14 +2297,14 @@ impl Plan {
                 if op.is_diagonal() {
                     diag_buf.push(op);
                 } else {
-                    n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params);
+                    n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params)?;
                     diag_buf.clear();
                     op.non_diagonal_tile_entry(inside, &mut plan.params);
                     n_entries += 1;
                 }
                 done[i] = true;
             }
-            n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params);
+            n_entries += flush_diagonal_run(&diag_buf, inside, &mut plan.params)?;
             diag_buf.clear();
             if n_entries > 0 {
                 plan.dispatches.push((
@@ -2344,7 +2316,7 @@ impl Plan {
                         units: amps >> tile_bits,
                         offset,
                         chunk_bits: 0,
-                        n_qubits: n_qubits as u32,
+                        n_qubits: n_qubits_u32,
                         _pad: 0,
                     },
                 ));
@@ -2355,14 +2327,89 @@ impl Plan {
                 start += 1;
             }
         }
-        plan
+        Ok(plan)
     }
+}
+
+/// Convert `value` to `u32` for GPU shader parameters or dispatch metadata.
+pub(super) fn checked_u32(value: usize, what: &str) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| Error::Gpu(format!("{what} ({value}) exceeds u32::MAX")))
+}
+
+/// `(x_mask, [(z_mask, coeff)])` group ready for GPU Pauli dispatch.
+pub(super) type PauliGroup = (u64, Vec<(u64, C64)>);
+
+/// Group `observable` into `(x_mask, [(z_mask, coeff)])` groups (diagonal
+/// terms first with `x = 0`), applying `imaginary` when `precision` is real.
+pub(super) fn pauli_groups(
+    observable: &PauliSum,
+    n_qubits: usize,
+    precision: GpuPrecision,
+    imaginary: Imaginary,
+) -> Result<Vec<PauliGroup>, Error> {
+    fn collect<T: Scalar>(grouped: GroupedPauliSum<T>) -> Vec<PauliGroup> {
+        let mut out =
+            Vec::with_capacity(grouped.groups.len() + usize::from(!grouped.diagonal.is_empty()));
+        if !grouped.diagonal.is_empty() {
+            out.push((
+                0,
+                grouped
+                    .diagonal
+                    .into_iter()
+                    .map(|(z, c)| (z as u64, C64::new(c, 0.0)))
+                    .collect(),
+            ));
+        }
+        for g in grouped.groups {
+            out.push((
+                g.x as u64,
+                g.terms
+                    .into_iter()
+                    .map(|(z, c)| (z as u64, c.to_complex()))
+                    .collect(),
+            ));
+        }
+        out
+    }
+    if precision.is_real() {
+        Ok(collect(GroupedPauliSum::<f64>::new(
+            observable, n_qubits, imaginary,
+        )?))
+    } else {
+        Ok(collect(GroupedPauliSum::<C64>::new(
+            observable,
+            n_qubits,
+            Imaginary::Reject,
+        )?))
+    }
+}
+
+/// Split `len` dispatches into contiguous ranges whose accumulated `cost`
+/// stays within [`BATCH_UNITS`] (always taking at least one dispatch per
+/// batch), invoking `submit` on each range.
+pub(super) fn for_each_batch(
+    len: usize,
+    cost: impl Fn(usize) -> u64,
+    mut submit: impl FnMut(std::ops::Range<usize>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut start = 0;
+    while start < len {
+        let mut work = 0u64;
+        let mut end = start;
+        while end < len && (end == start || work < BATCH_UNITS) {
+            work += cost(end);
+            end += 1;
+        }
+        submit(start..end)?;
+        start = end;
+    }
+    Ok(())
 }
 
 /// The whole of `buffer`, for a descriptor write.
 fn buffer_info(buffer: &Buffer) -> [vk::DescriptorBufferInfo; 1] {
     [vk::DescriptorBufferInfo::default()
-        .buffer(buffer.buffer)
+        .buffer(buffer.buffer())
         .range(vk::WHOLE_SIZE)]
 }
 
@@ -2379,14 +2426,48 @@ fn write_set(
         .buffer_info(infos)
 }
 
+/// Process paired slices `src` (in `src_stride`-element items) and `dst` (in
+/// `dst_stride`-element items), fanning out across Rayon cores above `PIECE`
+/// items.
+fn parallel_chunks<A: Sync, B: Send>(
+    src: &[A],
+    src_stride: usize,
+    dst: &mut [B],
+    dst_stride: usize,
+    f: impl Fn(&[A], &mut [B]) + Sync,
+) {
+    const PIECE: usize = 1 << 16;
+    debug_assert_eq!(src.len() % src_stride, 0);
+    debug_assert_eq!(dst.len() % dst_stride, 0);
+    debug_assert_eq!(src.len() / src_stride, dst.len() / dst_stride);
+    if src.len() / src_stride <= PIECE {
+        f(src, dst);
+    } else {
+        src.par_chunks(PIECE * src_stride)
+            .zip(dst.par_chunks_mut(PIECE * dst_stride))
+            .for_each(|(s, d)| f(s, d));
+    }
+}
+
+/// Copy raw bytes of native-format elements directly into uninitialised `T`.
+///
+/// # Safety
+/// `T` must have no padding bytes and `src.len()` must equal `size_of_val(dst)`.
+unsafe fn copy_bytes_to_uninit<T>(src: &[u8], dst: &mut [MaybeUninit<T>]) {
+    debug_assert_eq!(src.len(), std::mem::size_of_val(dst));
+    // SAFETY: caller guarantees `T` has no padding bytes, `MaybeUninit<T>` has
+    // identical layout to `T`, and `src`/`dst` do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+    }
+}
+
 /// Encode `amplitudes` directly into a mapped staging slice. Large uploads
 /// copy or narrow on every core.
 fn encode_into(amplitudes: &[C64], dst: &mut [u8], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(dst.len(), amplitudes.len() * bytes);
-    let write = |src: &[C64], dst: &mut [u8]| match precision {
-        GpuPrecision::Double => dst.copy_from_slice(bytes_of(src)),
+    parallel_chunks(amplitudes, 1, dst, bytes, |src, dst| match precision {
+        GpuPrecision::Double => dst.copy_from_slice(slice_as_bytes(src)),
         GpuPrecision::Single => {
             for (a, d) in src.iter().zip(dst.as_chunks_mut::<8>().0) {
                 d[..4].copy_from_slice(&(a.re as f32).to_ne_bytes());
@@ -2403,24 +2484,14 @@ fn encode_into(amplitudes: &[C64], dst: &mut [u8], precision: GpuPrecision) {
                 d.copy_from_slice(&(a.re as f32).to_ne_bytes());
             }
         }
-    };
-    if amplitudes.len() <= PIECE {
-        write(amplitudes, dst);
-    } else {
-        amplitudes
-            .par_chunks(PIECE)
-            .zip(dst.par_chunks_mut(PIECE * bytes))
-            .for_each(|(src, dst)| write(src, dst));
-    }
+    });
 }
 
 /// Encode real `amplitudes` directly into a mapped staging slice.
 fn encode_real_into(amplitudes: &[f64], dst: &mut [u8], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(dst.len(), amplitudes.len() * bytes);
-    let write = |src: &[f64], dst: &mut [u8]| match precision {
-        GpuPrecision::RealDouble => dst.copy_from_slice(bytes_of_f64(src)),
+    parallel_chunks(amplitudes, 1, dst, bytes, |src, dst| match precision {
+        GpuPrecision::RealDouble => dst.copy_from_slice(slice_as_bytes(src)),
         GpuPrecision::RealSingle => {
             for (&a, d) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
                 d.copy_from_slice(&(a as f32).to_ne_bytes());
@@ -2438,34 +2509,17 @@ fn encode_real_into(amplitudes: &[f64], dst: &mut [u8], precision: GpuPrecision)
                 d[4..].copy_from_slice(&0.0f32.to_ne_bytes());
             }
         }
-    };
-    if amplitudes.len() <= PIECE {
-        write(amplitudes, dst);
-    } else {
-        amplitudes
-            .par_chunks(PIECE)
-            .zip(dst.par_chunks_mut(PIECE * bytes))
-            .for_each(|(src, dst)| write(src, dst));
-    }
+    });
 }
 
 /// Decode amplitudes from a mapped buffer directly into uninitialised `C64`
 /// memory (`RealDouble`/`RealSingle` get zero imaginary parts).
 fn decode_values(src: &[u8], dst: &mut [MaybeUninit<C64>], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(src.len(), dst.len() * bytes);
-    let copy = |dst: &mut [MaybeUninit<C64>], src: &[u8]| match precision {
+    parallel_chunks(src, bytes, dst, 1, |src, dst| match precision {
         GpuPrecision::Double => {
-            // SAFETY: Complex<f64> is repr(C) as two f64s with no padding,
-            // MaybeUninit<C64> has identical layout, and src/dst do not overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    dst.as_mut_ptr().cast::<u8>(),
-                    src.len(),
-                );
-            }
+            // SAFETY: `Complex<f64>` is `repr(C)` as two `f64`s with no padding.
+            unsafe { copy_bytes_to_uninit(src, dst) };
         }
         GpuPrecision::Single => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
@@ -2484,24 +2538,16 @@ fn decode_values(src: &[u8], dst: &mut [MaybeUninit<C64>], precision: GpuPrecisi
                 d.write(C64::new(f32::from_ne_bytes(*s) as f64, 0.0));
             }
         }
-    };
-    if dst.len() <= PIECE {
-        copy(dst, src);
-    } else {
-        dst.par_chunks_mut(PIECE)
-            .zip(src.par_chunks(PIECE * bytes))
-            .for_each(|(dst, src)| copy(dst, src));
-    }
+    });
 }
 
 fn decode_c32(src: &[u8], dst: &mut [MaybeUninit<C32>], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(src.len(), dst.len() * bytes);
-    let copy = |dst: &mut [MaybeUninit<C32>], src: &[u8]| match precision {
-        GpuPrecision::Single => unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
-        },
+    parallel_chunks(src, bytes, dst, 1, |src, dst| match precision {
+        GpuPrecision::Single => {
+            // SAFETY: `Complex<f32>` is `repr(C)` as two `f32`s with no padding.
+            unsafe { copy_bytes_to_uninit(src, dst) };
+        }
         GpuPrecision::Double => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<16>().0) {
                 let re = f64::from_ne_bytes(s[..8].try_into().unwrap()) as f32;
@@ -2519,77 +2565,39 @@ fn decode_c32(src: &[u8], dst: &mut [MaybeUninit<C32>], precision: GpuPrecision)
                 d.write(C32::new(f32::from_ne_bytes(*s), 0.0));
             }
         }
-    };
-    if dst.len() <= PIECE {
-        copy(dst, src);
-    } else {
-        dst.par_chunks_mut(PIECE)
-            .zip(src.par_chunks(PIECE * bytes))
-            .for_each(|(dst, src)| copy(dst, src));
-    }
+    });
 }
 
 fn decode_real_f64(src: &[u8], dst: &mut [MaybeUninit<f64>], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(src.len(), dst.len() * bytes);
-    let copy = |dst: &mut [MaybeUninit<f64>], src: &[u8]| match precision {
-        GpuPrecision::RealDouble => unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
-        },
+    parallel_chunks(src, bytes, dst, 1, |src, dst| match precision {
+        GpuPrecision::RealDouble => {
+            // SAFETY: `f64` has no padding bytes.
+            unsafe { copy_bytes_to_uninit(src, dst) };
+        }
         GpuPrecision::RealSingle => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                 d.write(f32::from_ne_bytes(*s) as f64);
             }
         }
         _ => unreachable!("decode_real_f64 requires real precision"),
-    };
-    if dst.len() <= PIECE {
-        copy(dst, src);
-    } else {
-        dst.par_chunks_mut(PIECE)
-            .zip(src.par_chunks(PIECE * bytes))
-            .for_each(|(dst, src)| copy(dst, src));
-    }
+    });
 }
 
 fn decode_real_f32(src: &[u8], dst: &mut [MaybeUninit<f32>], precision: GpuPrecision) {
-    const PIECE: usize = 1 << 16;
     let bytes = precision.amplitude_bytes() as usize;
-    debug_assert_eq!(src.len(), dst.len() * bytes);
-    let copy = |dst: &mut [MaybeUninit<f32>], src: &[u8]| match precision {
-        GpuPrecision::RealSingle => unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
-        },
+    parallel_chunks(src, bytes, dst, 1, |src, dst| match precision {
+        GpuPrecision::RealSingle => {
+            // SAFETY: `f32` has no padding bytes.
+            unsafe { copy_bytes_to_uninit(src, dst) };
+        }
         GpuPrecision::RealDouble => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
                 d.write(f64::from_ne_bytes(*s) as f32);
             }
         }
         _ => unreachable!("decode_real_f32 requires real precision"),
-    };
-    if dst.len() <= PIECE {
-        copy(dst, src);
-    } else {
-        dst.par_chunks_mut(PIECE)
-            .zip(src.par_chunks(PIECE * bytes))
-            .for_each(|(dst, src)| copy(dst, src));
-    }
-}
-
-fn bytes_of(values: &[C64]) -> &[u8] {
-    // SAFETY: Complex<f64> is repr(C) as two f64s, with no padding.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
-}
-
-fn bytes_of_f64(values: &[f64]) -> &[u8] {
-    // SAFETY: f64 has no padding.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
-}
-
-fn bytes_of_u32(values: &[u32]) -> &[u8] {
-    // SAFETY: u32 has no padding.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+    });
 }
 
 #[cfg(test)]
@@ -2602,7 +2610,7 @@ mod tests {
         let qft = crate::library::qft(n);
         let qft_relabeled = relabel_swaps(&qft);
         let qft_ops_f64 = GpuOp::plan(&fuse(&qft_relabeled, GpuPrecision::Double));
-        let qft_plan_f64 = Plan::new(&qft_ops_f64, n, 10, GpuPrecision::Double);
+        let qft_plan_f64 = Plan::new(&qft_ops_f64, n, 10, GpuPrecision::Double).unwrap();
         // With active_mask + diagonal commutation + relabel_swaps, 20-qubit QFT
         // needs only 3 tile passes (10 + 7 + 3 qubits) instead of ~15+.
         assert!(
@@ -2612,7 +2620,7 @@ mod tests {
         );
 
         let qft_ops_f32 = GpuOp::plan(&fuse(&qft_relabeled, GpuPrecision::Single));
-        let qft_plan_f32 = Plan::new(&qft_ops_f32, n, 11, GpuPrecision::Single);
+        let qft_plan_f32 = Plan::new(&qft_ops_f32, n, 11, GpuPrecision::Single).unwrap();
         assert!(
             qft_plan_f32.dispatches.len() <= 5,
             "QFT(20) FP32 (tile=11) passes: {}",
@@ -2630,9 +2638,9 @@ mod tests {
             }
         }
         let ans_ops_f64 = GpuOp::plan(&fuse(&ansatz, GpuPrecision::Double));
-        let ans_plan_f64 = Plan::new(&ans_ops_f64, n, 10, GpuPrecision::Double);
+        let ans_plan_f64 = Plan::new(&ans_ops_f64, n, 10, GpuPrecision::Double).unwrap();
         let ans_ops_f32 = GpuOp::plan(&fuse(&ansatz, GpuPrecision::Single));
-        let ans_plan_f32 = Plan::new(&ans_ops_f32, n, 11, GpuPrecision::Single);
+        let ans_plan_f32 = Plan::new(&ans_ops_f32, n, 11, GpuPrecision::Single).unwrap();
         assert!(
             ans_plan_f64.dispatches.len() <= 16,
             "Ansatz(20, 4) FP64 passes: {}",

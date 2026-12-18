@@ -184,14 +184,23 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
+fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut tmp = Scratch::default();
+            f(&mut tmp)
+        }
+    })
+}
+
 impl LinearOperator<C64> for Effective {
     fn apply(&self, x: &[C64], out: &mut [C64]) {
         let x = MatRef::from_row_major_slice(x, self.l, self.phys * self.r);
         out.par_chunks_mut(ROWS * self.phys * self.r)
             .enumerate()
-            .for_each(|(k, out)| {
-                SCRATCH.with_borrow_mut(|scratch| self.chunk(k * ROWS, x, out, scratch))
-            });
+            .for_each(|(k, out)| with_scratch(|scratch| self.chunk(k * ROWS, x, out, scratch)));
     }
 }
 

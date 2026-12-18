@@ -15,15 +15,13 @@ use super::effective::{
 use super::mpo::QuditMpo;
 use super::scalar::QuditScalar;
 use super::{
-    Absorb, QuditMps, QuditStorage, SiteTensor, canonicalize_right_sites, compress_sites,
+    Absorb, QuditMps, SiteTensor, SplitOptions, canonicalize_right_sites, compress_sites,
     enrich_krylov_sites, split_two_site, two_site_vector,
 };
 use crate::error::Error;
-use crate::statevector::evolve::{STEP_TOLERANCE, krylov_covers, krylov_partial_step};
-use crate::statevector::krylov::{LinearOperator, axpy, breakdown, dot, norm, scale};
+use crate::statevector::evolve::STEP_TOLERANCE;
+use crate::statevector::krylov::krylov_expm_stored;
 use num_complex::Complex64 as C64;
-
-const ZERO: C64 = C64::new(0.0, 0.0);
 
 /// Settings for [`QuditMps::tdvp_step`].
 #[derive(Clone, Debug)]
@@ -67,7 +65,8 @@ pub struct QuditTdvpOptions {
     /// (`None` enriches automatically while bonds are still growing, up to 4
     /// steps, stopping early once a GSE step adds no new directions).
     pub gse_steps: Option<usize>,
-    /// Krylov perturbation weight for GSE enrichment (default `1e-5`).
+    /// Relative singular-value cutoff for orthogonal Krylov directions kept
+    /// during GSE enrichment (default `1e-5`; `0.0` uses `1e-12`).
     pub gse_eps: f64,
     /// Maximum Krylov subspace dimension per local exponential (default `14`).
     pub krylov_dim: usize,
@@ -105,10 +104,7 @@ impl QuditMps {
         self.check_mpo(mpo)?;
         validate_step_options(dt, options.max_bond, options.cutoff, options.krylov_dim)?;
 
-        self.promote_to_complex();
-        let QuditStorage::Complex(sites) = &mut self.storage else {
-            unreachable!("promoted to complex");
-        };
+        let sites = self.storage.promote_to_complex();
         let n = sites.len();
         let max_d = sites.iter().map(|s| s.phys).max().unwrap_or(1);
         let one_site = options.one_site.unwrap_or(max_d > 4);
@@ -183,10 +179,7 @@ impl QuditMps {
         let dt = t_max / n_steps as f64;
         validate_step_options(dt, options.max_bond, options.cutoff, options.krylov_dim)?;
 
-        self.promote_to_complex();
-        let QuditStorage::Complex(sites) = &mut self.storage else {
-            unreachable!("promoted to complex");
-        };
+        let sites = self.storage.promote_to_complex();
         let n = sites.len();
         let max_d = sites.iter().map(|s| s.phys).max().unwrap_or(1);
         let one_site = options.one_site.unwrap_or(max_d > 4);
@@ -326,7 +319,13 @@ fn tdvp_sweep_c64(
         let l_env = left_envs[0].as_ref().expect("left boundary");
         let r_env = right_envs[0].as_ref().expect("right boundary");
         let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[0], is_real, 1, 1);
-        krylov_expm(&op, &mut sites[0].data, dt, options.krylov_dim)?;
+        krylov_expm_stored(
+            &op,
+            &mut sites[0].data,
+            dt,
+            options.krylov_dim,
+            STEP_TOLERANCE,
+        )?;
         *center = Some(0);
         return Ok(());
     }
@@ -341,7 +340,13 @@ fn tdvp_sweep_c64(
             let op = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i], is_real, l, r);
             // At the rightmost site, combine the right and left half-steps into a full `dt`.
             let step_t = if i + 1 == n { dt } else { half };
-            krylov_expm(&op, &mut sites[i].data, step_t, options.krylov_dim)?;
+            krylov_expm_stored(
+                &op,
+                &mut sites[i].data,
+                step_t,
+                options.krylov_dim,
+                STEP_TOLERANCE,
+            )?;
 
             if i + 1 < n {
                 // QR: A[i] = Q * C.
@@ -359,7 +364,7 @@ fn tdvp_sweep_c64(
                 let r_env_bond = right_envs[i].as_ref().expect("right env");
                 let op0 = EffectiveZeroSite::new(&l_next, r_env_bond);
                 let mut c_vec = C64::mat_to_row_major(c_mat.as_ref());
-                krylov_expm(&op0, &mut c_vec, -half, options.krylov_dim)?;
+                krylov_expm_stored(&op0, &mut c_vec, -half, options.krylov_dim, STEP_TOLERANCE)?;
                 let c_ref = faer::MatRef::from_row_major_slice(&c_vec, k, r);
                 let next_prod = C64::q_matmul(c_ref, sites[i + 1].as_right_matrix());
                 sites[i + 1] = SiteTensor {
@@ -392,7 +397,7 @@ fn tdvp_sweep_c64(
             let l_env_bond = left_envs[i].as_ref().expect("left env");
             let op0 = EffectiveZeroSite::new(l_env_bond, &r_next);
             let mut c_vec = C64::mat_to_row_major(c_mat.as_ref());
-            krylov_expm(&op0, &mut c_vec, -half, options.krylov_dim)?;
+            krylov_expm_stored(&op0, &mut c_vec, -half, options.krylov_dim, STEP_TOLERANCE)?;
             let c_ref = faer::MatRef::from_row_major_slice(&c_vec, l, k);
             let prev_prod = C64::q_matmul(sites[i - 1].as_left_matrix(), c_ref);
             sites[i - 1] = SiteTensor {
@@ -409,7 +414,13 @@ fn tdvp_sweep_c64(
             let l_env = left_envs[i - 1].as_ref().expect("left env");
             let r_env = right_envs[i - 1].as_ref().expect("right env");
             let op1 = EffectiveOneSite::new(l_env, r_env, &mpo.sites[i - 1], is_real, l_p, r_p);
-            krylov_expm(&op1, &mut sites[i - 1].data, half, options.krylov_dim)?;
+            krylov_expm_stored(
+                &op1,
+                &mut sites[i - 1].data,
+                half,
+                options.krylov_dim,
+                STEP_TOLERANCE,
+            )?;
         }
         *center = Some(0);
     } else {
@@ -433,16 +444,15 @@ fn tdvp_sweep_c64(
                 l,
                 r,
             );
-            krylov_expm(&op2, &mut theta, half, options.krylov_dim)?;
+            krylov_expm_stored(&op2, &mut theta, half, options.krylov_dim, STEP_TOLERANCE)?;
             let (left_t, right_t) = split_two_site(
                 &theta,
-                l,
-                d1,
-                d2,
-                r,
-                options.max_bond,
-                options.cutoff,
-                Absorb::Right,
+                (l, d1, d2, r),
+                SplitOptions {
+                    max_bond: options.max_bond,
+                    cutoff: options.cutoff,
+                    absorb: Absorb::Right,
+                },
             );
             sites[i] = left_t;
             sites[i + 1] = right_t;
@@ -455,7 +465,13 @@ fn tdvp_sweep_c64(
                 let l_env1 = left_envs[i + 1].as_ref().expect("left env");
                 let r_env1 = right_envs[i + 1].as_ref().expect("right env");
                 let op1 = EffectiveOneSite::new(l_env1, r_env1, &mpo.sites[i + 1], is_real, l1, r1);
-                krylov_expm(&op1, &mut sites[i + 1].data, -half, options.krylov_dim)?;
+                krylov_expm_stored(
+                    &op1,
+                    &mut sites[i + 1].data,
+                    -half,
+                    options.krylov_dim,
+                    STEP_TOLERANCE,
+                )?;
                 right_envs[i + 1] = None;
             }
         }
@@ -481,16 +497,15 @@ fn tdvp_sweep_c64(
                 l,
                 r,
             );
-            krylov_expm(&op2, &mut theta, half, options.krylov_dim)?;
+            krylov_expm_stored(&op2, &mut theta, half, options.krylov_dim, STEP_TOLERANCE)?;
             let (left_t, right_t) = split_two_site(
                 &theta,
-                l,
-                d1,
-                d2,
-                r,
-                options.max_bond,
-                options.cutoff,
-                Absorb::Left,
+                (l, d1, d2, r),
+                SplitOptions {
+                    max_bond: options.max_bond,
+                    cutoff: options.cutoff,
+                    absorb: Absorb::Left,
+                },
             );
             sites[i] = left_t;
             sites[i + 1] = right_t;
@@ -508,112 +523,18 @@ fn tdvp_sweep_c64(
                 let l_env1 = left_envs[i].as_ref().expect("left env");
                 let r_env1 = right_envs[i].as_ref().expect("right env");
                 let op1 = EffectiveOneSite::new(l_env1, r_env1, &mpo.sites[i], is_real, l1, r1);
-                krylov_expm(&op1, &mut sites[i].data, -half, options.krylov_dim)?;
+                krylov_expm_stored(
+                    &op1,
+                    &mut sites[i].data,
+                    -half,
+                    options.krylov_dim,
+                    STEP_TOLERANCE,
+                )?;
                 left_envs[i] = None;
             }
         }
         *center = Some(0);
     }
 
-    Ok(())
-}
-
-/// Apply `vec ← exp(-i op dt) vec` using a stored, fully reorthogonalised
-/// Lanczos basis of size up to `krylov_dim` with automatic adaptive substepping.
-pub(crate) fn krylov_expm(
-    op: &impl LinearOperator<C64>,
-    vec: &mut [C64],
-    dt: f64,
-    krylov_dim: usize,
-) -> Result<(), Error> {
-    let dim = vec.len();
-    if dt == 0.0 || dim == 0 {
-        return Ok(());
-    }
-    let tolerance = STEP_TOLERANCE;
-    let mut remaining = dt;
-    let max_m = krylov_dim.max(2).min(dim);
-    let mut w = vec![ZERO; dim];
-
-    while remaining != 0.0 {
-        let beta0 = norm(vec);
-        if beta0 == 0.0 {
-            break;
-        }
-        let mut v0 = vec.to_vec();
-        scale(&mut v0, C64::new(1.0 / beta0, 0.0));
-
-        if dim == 1 {
-            op.apply(&v0, &mut w);
-            let e = dot(&v0, &w).re;
-            let phase = C64::cis(-e * remaining);
-            vec[0] *= phase;
-            break;
-        }
-
-        let mut basis: Vec<Vec<C64>> = Vec::with_capacity(max_m);
-        basis.push(v0);
-        let mut alphas: Vec<f64> = Vec::with_capacity(max_m);
-        let mut betas: Vec<f64> = Vec::with_capacity(max_m);
-        let mut covered: Option<Vec<C64>> = None;
-
-        for k in 0..max_m {
-            op.apply(&basis[k], &mut w);
-            let alpha = dot(&basis[k], &w).re;
-            alphas.push(alpha);
-
-            axpy(&mut w, C64::new(-alpha, 0.0), &basis[k]);
-            if k > 0 {
-                axpy(&mut w, C64::new(-betas[k - 1], 0.0), &basis[k - 1]);
-            }
-            // Full modified Gram-Schmidt reorthogonalisation (two passes).
-            for _ in 0..2 {
-                for q in &basis {
-                    let c = dot(q, &w);
-                    axpy(&mut w, -c, q);
-                }
-            }
-            let beta = norm(&w);
-            let m = k + 1;
-            let closed = beta <= breakdown(&alphas) || m == dim;
-            if closed || m >= 3 || m == max_m {
-                let residual = if closed { 0.0 } else { beta };
-                covered = krylov_covers(&alphas, &betas, residual, remaining, tolerance);
-                if covered.is_some() || closed || m == max_m {
-                    if covered.is_none() {
-                        betas.push(beta);
-                    }
-                    break;
-                }
-            }
-            betas.push(beta);
-            scale(&mut w, C64::new(1.0 / beta, 0.0));
-            basis.push(w);
-            w = vec![ZERO; dim];
-        }
-
-        let m = alphas.len();
-        let (step_dt, y) = match covered {
-            Some(y) => (remaining, y),
-            None => krylov_partial_step(
-                &alphas,
-                &betas[..m - 1],
-                betas[m - 1],
-                remaining,
-                dt,
-                tolerance,
-            )?,
-        };
-
-        scale(vec, ZERO);
-        for (k, q) in basis.iter().enumerate() {
-            axpy(vec, y[k] * beta0, q);
-        }
-        remaining = if step_dt == remaining {
-            0.0
-        } else {
-            remaining - step_dt
-        };
-    }
     Ok(())
 }

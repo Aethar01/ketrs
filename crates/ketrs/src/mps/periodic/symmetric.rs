@@ -323,26 +323,41 @@ impl PeriodicLayout {
     }
 }
 
+/// Inputs to [`split_metric_symmetric`].
+#[derive(Clone, Copy)]
+pub(super) struct MetricSplit<'a> {
+    pub(super) theta_tilde: MatRef<'a, C64>,
+    pub(super) g_left: MatRef<'a, C64>,
+    pub(super) g_right: MatRef<'a, C64>,
+    pub(super) left_eff: &'a Sectors,
+    pub(super) right_eff: &'a Sectors,
+    pub(super) q1: usize,
+    pub(super) q2: usize,
+    pub(super) absorb: Absorb,
+}
+
 /// Split a gauge-weighted two-site tensor `theta_tilde` (between `left_eff`
 /// and `right_eff`, after metric preconditioning `G_L`, `G_R` which are
 /// block-diagonal in charge sectors!) block by block, returning the new
 /// `(A_i, A_j, new_mid_sectors, discarded_weight)` with strict orthonormality
 /// on the side moved away from.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn split_metric_symmetric(
-    theta_tilde: MatRef<'_, C64>,
-    g_left: MatRef<'_, C64>,
-    g_right: MatRef<'_, C64>,
-    left_full: &Sectors,
-    left_eff: &Sectors,
-    right_eff: &Sectors,
-    right_full: &Sectors,
     sym: &PeriodicSymmetry,
-    q1: usize,
-    q2: usize,
+    split: &MetricSplit<'_>,
     options: &MpsOptions,
-    absorb: Absorb,
 ) -> (Tensor, Tensor, Sectors, f64) {
+    let MetricSplit {
+        theta_tilde,
+        g_left,
+        g_right,
+        left_eff,
+        right_eff,
+        q1,
+        q2,
+        absorb,
+    } = *split;
+    let left_full = sym.left_bond(q1);
+    let right_full = sym.right_bond(q2);
     let rows = sym.group_rows(left_eff, q1);
     let cols = sym.group_cols(right_eff, q2);
     let svd = BlockSvd::new(theta_tilde, rows, cols);
@@ -551,8 +566,7 @@ impl PeriodicMps {
                 for alpha in 0..chi0 {
                     for p in 0..2 {
                         for beta in 0..t.right {
-                            data[p * right + alpha * t.right + beta] =
-                                t.data[(alpha * 2 + p) * t.right + beta];
+                            data[p * right + alpha * t.right + beta] = t.entry(alpha, p, beta);
                         }
                     }
                 }
@@ -568,8 +582,7 @@ impl PeriodicMps {
                 for alpha in 0..chi0 {
                     for gamma in 0..t.left {
                         for p in 0..2 {
-                            data[(alpha * t.left + gamma) * 2 + p] =
-                                t.data[(gamma * 2 + p) * t.right + alpha];
+                            data[(alpha * t.left + gamma) * 2 + p] = t.entry(gamma, p, alpha);
                         }
                     }
                 }
@@ -589,7 +602,7 @@ impl PeriodicMps {
                             for r in 0..t.right {
                                 let row = (alpha * t.left + l) * 2 + p;
                                 let col = alpha * t.right + r;
-                                data[row * right + col] = t.data[(l * 2 + p) * t.right + r];
+                                data[row * right + col] = t.entry(l, p, r);
                             }
                         }
                     }
@@ -611,7 +624,7 @@ impl PeriodicMps {
             },
         );
         // Move center to 0 so `with_charges` sees canonical form.
-        mps.normalise_center_zero();
+        mps.move_center(0);
         mps
     }
 
@@ -678,7 +691,7 @@ impl PeriodicMps {
                     let want = sym.charges.add(&ql, &sym.site_shift(i, p));
                     for r in 0..t.right {
                         if label_of(right, r) != want {
-                            worst = worst.max(t.data[(l * 2 + p) * t.right + r].norm());
+                            worst = worst.max(t.entry(l, p, r).norm());
                         }
                     }
                 }

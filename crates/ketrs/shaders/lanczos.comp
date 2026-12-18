@@ -1,5 +1,4 @@
 #version 450
-// ketrs-variants: CHUNKED = 0 1
 // ketrs-variants: SINGLE = 0 1
 // ketrs-variants: SUBGROUP = 0 1
 //
@@ -12,7 +11,7 @@
 //   a.x = 1: β = √re(sum); params[offset..+4] = 1/β twice (a phase scaling the
 //            next vector), params[offset+4..+6] = −β (the next step's axpy);
 //            partial[b.x].y = β.
-// The state bindings are unused; CHUNKED only keeps the variant layout.
+// The state bindings are unused.
 #if SUBGROUP
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -56,8 +55,46 @@ layout(push_constant) uniform Push {
 
 #if SUBGROUP
 shared real sums[64];
+
+real reduce_real(real acc) {
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        sums[gl_SubgroupID] = acc;
+    }
+    barrier();
+    real res = real(0.0);
+    if (gl_SubgroupID == 0u) {
+        real v = real(0.0);
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            v += sums[i];
+        }
+        res = subgroupAdd(v);
+    }
+    return res;
+}
+
+bool is_workgroup_leader() {
+    return gl_SubgroupID == 0u && gl_SubgroupInvocationID == 0u;
+}
 #else
 shared real sums[256];
+
+real reduce_real(real acc) {
+    uint lane = gl_LocalInvocationID.x;
+    sums[lane] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            sums[lane] += sums[lane + s];
+        }
+        barrier();
+    }
+    return sums[0];
+}
+
+bool is_workgroup_leader() {
+    return gl_LocalInvocationID.x == 0u;
+}
 #endif
 
 void main() {
@@ -69,47 +106,8 @@ void main() {
     for (uint i = lane; i < count; i += 256u) {
         acc += partial[in_base + i].x;
     }
-#if SUBGROUP
-    acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0u) {
-        sums[gl_SubgroupID] = acc;
-    }
-    barrier();
-    if (gl_SubgroupID == 0u) {
-        real v = real(0.0);
-        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
-            v += sums[i];
-        }
-        real sum = subgroupAdd(v);
-        if (gl_SubgroupInvocationID == 0u) {
-            if (pc.a.x == 0u) {
-                set_param(pc.offset, -sum);
-                set_param(pc.offset + 1u, real(0.0));
-                partial[rec].x = sum;
-            } else {
-                real beta = sqrt(max(sum, real(0.0)));
-                real inv = real(1.0) / beta;
-                set_param(pc.offset, inv);
-                set_param(pc.offset + 1u, real(0.0));
-                set_param(pc.offset + 2u, inv);
-                set_param(pc.offset + 3u, real(0.0));
-                set_param(pc.offset + 4u, -beta);
-                set_param(pc.offset + 5u, real(0.0));
-                partial[rec].y = beta;
-            }
-        }
-    }
-#else
-    sums[lane] = acc;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            sums[lane] += sums[lane + s];
-        }
-        barrier();
-    }
-    if (lane == 0u) {
-        real sum = sums[0];
+    real sum = reduce_real(acc);
+    if (is_workgroup_leader()) {
         if (pc.a.x == 0u) {
             set_param(pc.offset, -sum);
             set_param(pc.offset + 1u, real(0.0));
@@ -126,5 +124,4 @@ void main() {
             partial[rec].y = beta;
         }
     }
-#endif
 }

@@ -116,27 +116,59 @@ macro_rules! subgroup_variants {
     };
 }
 
-/// `[no-subgroup, subgroup][double, single][single-buffer, chunked]` variants
-/// for complex-only Lanczos scalar reduction (`CHUNKED`, `SINGLE`, `SUBGROUP`).
-macro_rules! lanczos_variants {
-    ($name:literal) => {
-        [
-            [
-                [spirv!($name, "_0_0_0"), spirv!($name, "_1_0_0")],
-                [spirv!($name, "_0_1_0"), spirv!($name, "_1_1_0")],
-            ],
-            [
-                [spirv!($name, "_0_0_1"), spirv!($name, "_1_0_1")],
-                [spirv!($name, "_0_1_1"), spirv!($name, "_1_1_1")],
-            ],
-        ]
-    };
+/// Amplitude-typed kernels (`Pair..=Tile`), in pipeline table order.
+const AMPLITUDE_KERNELS: [Kernel; 10] = [
+    Kernel::Pair,
+    Kernel::Quad,
+    Kernel::Pauli,
+    Kernel::Phase,
+    Kernel::Expect,
+    Kernel::Probs,
+    Kernel::Overlap,
+    Kernel::Hamil,
+    Kernel::Axpy,
+    Kernel::Tile,
+];
+
+/// Variants per amplitude-typed kernel:
+/// `[complex, real] × [double, single] × [single-buffer, chunked]`.
+const VARIANTS_PER_KERNEL: usize = 8;
+
+/// Starting index of `Kernel::Lanczos` variants (`[double, single]`).
+const LANCZOS_PIPELINE_BASE: usize = AMPLITUDE_KERNELS.len() * VARIANTS_PER_KERNEL;
+
+/// Total slots in `GpuContext::pipelines`.
+const TOTAL_PIPELINES: usize = LANCZOS_PIPELINE_BASE + 2;
+
+/// Flat index into `GpuContext::pipelines` for `(kernel, chunked, single, real)`.
+fn pipeline_index(kernel: Kernel, chunked: bool, single: bool, real: bool) -> usize {
+    if kernel == Kernel::Lanczos {
+        debug_assert!(!real, "Lanczos is complex-only");
+        LANCZOS_PIPELINE_BASE + usize::from(single)
+    } else {
+        let k = kernel as usize;
+        debug_assert!(k < AMPLITUDE_KERNELS.len());
+        k * VARIANTS_PER_KERNEL
+            + usize::from(real) * 4
+            + usize::from(single) * 2
+            + usize::from(chunked)
+    }
 }
+
+/// Raw SPIR-V bytecode compiled into the binary by `build.rs`.
+type SpirvBytes = &'static [u8];
+/// `[single-buffer, chunked]` SPIR-V variants.
+type LayoutVariants = [SpirvBytes; 2];
+/// `[double, single][single-buffer, chunked]` SPIR-V variants.
+type PrecisionVariants = [LayoutVariants; 2];
+/// `[complex, real][double, single][single-buffer, chunked]` SPIR-V variants.
+type AmplitudeVariants = [PrecisionVariants; 2];
+/// `[no-subgroup, subgroup][complex, real][double, single][single-buffer, chunked]` SPIR-V variants.
+type SubgroupVariants = [AmplitudeVariants; 2];
 
 /// Non-reduction kernels (`Pair`, `Quad`, `Pauli`, `Phase`), as
 /// `[complex, real][double, single][single-buffer, chunked]`.
-#[allow(clippy::type_complexity)]
-const PLAIN_SHADERS: [[[[&[u8]; 2]; 2]; 2]; 4] = [
+const PLAIN_SHADERS: [AmplitudeVariants; 4] = [
     plain_variants!("pair"),
     plain_variants!("quad"),
     plain_variants!("pauli"),
@@ -145,8 +177,7 @@ const PLAIN_SHADERS: [[[[&[u8]; 2]; 2]; 2]; 4] = [
 
 /// Reduction-capable kernels (`Expect`, `Probs`, `Overlap`, `Hamil`, `Axpy`),
 /// as `[no-subgroup, subgroup][complex, real][double, single][single-buffer, chunked]`.
-#[allow(clippy::type_complexity)]
-const REDUCTION_SHADERS: [[[[[&[u8]; 2]; 2]; 2]; 2]; 5] = [
+const REDUCTION_SHADERS: [SubgroupVariants; 5] = [
     subgroup_variants!("expect"),
     subgroup_variants!("probs"),
     subgroup_variants!("overlap"),
@@ -155,13 +186,15 @@ const REDUCTION_SHADERS: [[[[[&[u8]; 2]; 2]; 2]; 2]; 5] = [
 ];
 
 /// The Lanczos kernel, after the tile kernel, as
-/// `[no-subgroup, subgroup][double, single][single-buffer, chunked]`.
-const LANCZOS_SHADERS: [[[&[u8]; 2]; 2]; 2] = lanczos_variants!("lanczos");
+/// `[no-subgroup, subgroup][double, single]` (`SINGLE`, `SUBGROUP`).
+const LANCZOS_SHADERS: [[SpirvBytes; 2]; 2] = [
+    [spirv!("lanczos_0_0"), spirv!("lanczos_1_0")],
+    [spirv!("lanczos_0_1"), spirv!("lanczos_1_1")],
+];
 
 /// The tile kernel for 2^bits-amplitude tiles, by bits, as
 /// `[complex, real][double, single][single-buffer, chunked]` variants.
-#[allow(clippy::type_complexity)]
-const TILE_SHADERS: [(u32, [[[&[u8]; 2]; 2]; 2]); 3] = [
+const TILE_SHADERS: [(u32, AmplitudeVariants); 3] = [
     (
         10,
         [
@@ -227,7 +260,7 @@ pub(crate) enum MpsKernel {
     BlockMix = 8,
 }
 
-const MPS_SHADERS: [&[u8]; 9] = [
+const MPS_SHADERS: [SpirvBytes; 9] = [
     spirv!("mps_gemm"),
     spirv!("mps_mix"),
     spirv!("mps_sum"),
@@ -243,26 +276,23 @@ const MPS_SHADERS: [&[u8]; 9] = [
 /// same push-constant buffer-device-address layout as [`MpsKernel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CvKernel {
-    /// Exact double-precision Glynn Gray-code permanent, `n <= 16` (`cv_perm_16`).
-    Permanent16 = 0,
     /// Exact double-precision Glynn Gray-code permanent, `n <= 20` (`cv_perm_20`).
-    Permanent20 = 1,
+    Permanent20 = 0,
     /// Exact double-precision Glynn Gray-code permanent, `n <= 24` (`cv_perm_24`).
-    Permanent24 = 2,
+    Permanent24 = 1,
     /// Exact double-precision Glynn Gray-code permanent, `n <= 28` (`cv_perm_28`).
-    Permanent28 = 3,
+    Permanent28 = 2,
     /// In-place 1-mode / 2-mode diagonal phase gate (`cv_fock_diag.comp`).
-    FockDiag = 4,
+    FockDiag = 3,
     /// Dense 1-mode Fock gate (`cv_fock_1mode.comp`).
-    Fock1Mode = 5,
+    Fock1Mode = 4,
     /// Block-sparse or dense 2-mode Fock gate (`cv_fock_2mode.comp`).
-    Fock2Mode = 6,
+    Fock2Mode = 5,
     /// Parallel norm / photon-number reduction (`cv_fock_reduce.comp`).
-    FockReduce = 7,
+    FockReduce = 6,
 }
 
-const CV_SHADERS: [&[u8]; 8] = [
-    spirv!("cv_perm_16"),
+const CV_SHADERS: [SpirvBytes; 7] = [
     spirv!("cv_perm_20"),
     spirv!("cv_perm_24"),
     spirv!("cv_perm_28"),
@@ -319,26 +349,116 @@ pub(crate) struct Push {
 }
 
 impl Push {
-    fn bytes(&self) -> [u8; 48] {
-        let words = [
-            self.a as u32,
-            (self.a >> 32) as u32,
-            self.b as u32,
-            (self.b >> 32) as u32,
-            self.c as u32,
-            (self.c >> 32) as u32,
-            self.units as u32,
-            (self.units >> 32) as u32,
-            self.offset,
-            self.chunk_bits,
-            self.n_qubits,
-            self._pad,
-        ];
-        let mut out = [0u8; 48];
-        for (chunk, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-            *chunk = w.to_ne_bytes();
+    fn bytes(&self) -> PushBuf<48> {
+        PushBuf::<48>::default()
+            .u64(self.a)
+            .u64(self.b)
+            .u64(self.c)
+            .u64(self.units)
+            .u32(self.offset)
+            .u32(self.chunk_bits)
+            .u32(self.n_qubits)
+            .u32(self._pad)
+    }
+}
+
+/// Stack-allocated Vulkan push-constant builder (zero heap allocation, zero
+/// `unsafe`).
+pub(crate) struct PushBuf<const N: usize = 128> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl PushBuf {
+    /// An empty push-constant buffer of Vulkan's guaranteed 128-byte size.
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0; 128],
+            len: 0,
         }
-        out
+    }
+}
+
+impl<const N: usize> Default for PushBuf<N> {
+    fn default() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> PushBuf<N> {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        assert!(end <= N, "push constants exceed {N} bytes");
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
+    /// Append a 32-bit unsigned integer.
+    pub(crate) fn u32(mut self, v: u32) -> Self {
+        self.push_bytes(&v.to_ne_bytes());
+        self
+    }
+
+    /// Append a 64-bit unsigned integer (or device address) as `(lo, hi)` `u32` words.
+    pub(crate) fn u64(mut self, v: u64) -> Self {
+        self.push_bytes(&(v as u32).to_ne_bytes());
+        self.push_bytes(&((v >> 32) as u32).to_ne_bytes());
+        self
+    }
+
+    /// Append a 64-bit float.
+    #[allow(dead_code)]
+    pub(crate) fn f64(mut self, v: f64) -> Self {
+        self.push_bytes(&v.to_ne_bytes());
+        self
+    }
+
+    /// Append a 32-bit float.
+    #[allow(dead_code)]
+    pub(crate) fn f32(mut self, v: f32) -> Self {
+        self.push_bytes(&v.to_ne_bytes());
+        self
+    }
+
+    /// Append each `usize` as a 32-bit unsigned integer.
+    pub(crate) fn u32s(mut self, values: &[usize]) -> Self {
+        for &v in values {
+            let v = u32::try_from(v).expect("shader dimension fits in 32 bits");
+            self.push_bytes(&v.to_ne_bytes());
+        }
+        self
+    }
+
+    /// The written push-constant bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+mod pod_sealed {
+    pub(crate) trait Sealed {}
+    impl Sealed for num_complex::Complex64 {}
+    impl Sealed for f64 {}
+    impl Sealed for u32 {}
+}
+
+/// Marker trait for padding-free types safely viewable as raw bytes.
+pub(crate) trait PodBytes: Copy + pod_sealed::Sealed {}
+impl PodBytes for num_complex::Complex64 {}
+impl PodBytes for f64 {}
+impl PodBytes for u32 {}
+
+/// Reinterpret a slice of padding-free values (`Complex64`, `f64`, `u32`) as
+/// raw bytes.
+pub(crate) fn slice_as_bytes<T: PodBytes>(values: &[T]) -> &[u8] {
+    // SAFETY: `PodBytes` is sealed and implemented only for types with no
+    // uninitialised padding bytes (`Complex64` is `#[repr(C)]` two `f64`s,
+    // `f64`, and `u32`); the returned slice shares `values`'s lifetime.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     }
 }
 
@@ -363,6 +483,24 @@ impl Drop for InstanceGuard {
     }
 }
 
+/// Destroys all created shader modules when dropped, including on early errors.
+struct ShaderModuleGuard<'a> {
+    device: &'a ash::Device,
+    modules: Vec<vk::ShaderModule>,
+}
+
+impl Drop for ShaderModuleGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: every module in `self.modules` was created on `self.device`
+        // and is no longer referenced once pipeline creation finishes or fails.
+        unsafe {
+            for m in self.modules.drain(..) {
+                self.device.destroy_shader_module(m, None);
+            }
+        }
+    }
+}
+
 /// Maximum size of a cached host-visible staging buffer (64 MiB). Larger
 /// transfers stream in chunks of this size rather than pinning multi-GiB
 /// staging allocations on the context.
@@ -378,21 +516,48 @@ struct RawBuffer {
     coherent: bool,
 }
 
-// SAFETY: accessed only under a `Mutex` while no GPU work using it is in flight.
+// SAFETY: the mapping is only written through `&mut self` or read through
+// `&self` while no GPU work is in flight (submissions are waited on).
 unsafe impl Send for RawBuffer {}
+// SAFETY: read access through `&self` happens only while no GPU work writes to it.
+unsafe impl Sync for RawBuffer {}
 
 impl RawBuffer {
-    fn write(&mut self, bytes: &[u8]) {
-        let ptr = self.mapped.expect("host-visible buffer");
-        assert!(bytes.len() as u64 <= self.size);
-        // SAFETY: exclusive access via `&mut self`, mapped for `self.size`
-        // bytes, and no GPU work is running.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.write_at(0, bytes)
+    }
+
+    fn write_at(&mut self, byte_offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        let ptr = self
+            .mapped
+            .ok_or_else(|| Error::Gpu("attempted to write unmapped device-only buffer".into()))?;
+        let fits = byte_offset
+            .checked_add(bytes.len())
+            .is_some_and(|end| end as u64 <= self.size);
+        if !fits {
+            return Err(Error::Gpu(format!(
+                "GPU buffer write out of bounds: offset {byte_offset} + {} bytes exceeds {}-byte buffer",
+                bytes.len(),
+                self.size
+            )));
+        }
+        // SAFETY: `byte_offset + bytes.len() <= self.size`, the mapping covers
+        // `self.size` bytes, `&mut self` grants exclusive access, and no GPU
+        // work is running.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(byte_offset), bytes.len()) };
+        Ok(())
     }
 
     fn mapped(&self, device: &ash::Device, len: usize) -> Result<&[u8], Error> {
-        let ptr = self.mapped.expect("host-visible buffer");
-        assert!(len as u64 <= self.size);
+        let ptr = self
+            .mapped
+            .ok_or_else(|| Error::Gpu("attempted to read unmapped device-only buffer".into()))?;
+        if len as u64 > self.size {
+            return Err(Error::Gpu(format!(
+                "GPU buffer read out of bounds: requested {len} bytes from {}-byte buffer",
+                self.size
+            )));
+        }
         if !self.coherent {
             let range = [vk::MappedMemoryRange::default()
                 .memory(self.memory)
@@ -401,7 +566,8 @@ impl RawBuffer {
             unsafe { device.invalidate_mapped_memory_ranges(&range) }
                 .map_err(gpu_err("reading GPU memory"))?;
         }
-        // SAFETY: the mapping covers `self.size` bytes and no GPU work is running.
+        // SAFETY: `len <= self.size`, the mapping covers `self.size` bytes,
+        // and no GPU work is running.
         Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
     }
 
@@ -419,6 +585,7 @@ impl RawBuffer {
     /// # Safety
     /// No GPU work may still reference this buffer.
     unsafe fn destroy(&mut self, device: &ash::Device) {
+        // SAFETY: caller guarantees no GPU work still references this buffer.
         unsafe {
             if self.mapped.take().is_some() {
                 device.unmap_memory(self.memory);
@@ -444,11 +611,13 @@ pub(crate) struct PermScratchLock<'a> {
 
 impl PermScratchLock<'_> {
     pub(crate) fn write_matrix(&mut self, bytes: &[u8]) {
-        self.guard
+        let res = self
+            .guard
             .as_mut()
             .expect("permanent scratch allocated")
             .mat_buf
             .write(bytes);
+        debug_assert!(res.is_ok(), "PermScratchLock::write_matrix failed: {res:?}");
     }
 
     pub(crate) fn mat_address(&self) -> u64 {
@@ -494,9 +663,13 @@ impl StagingLock<'_> {
     pub(crate) fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
         let raw = self.guard.as_mut().expect("staging allocated");
         let ptr = raw.mapped.expect("host-visible staging buffer");
-        assert!(len as u64 <= raw.size);
-        // SAFETY: exclusive access via `&mut self`, mapped for `raw.size`
-        // bytes, and no GPU work is running.
+        assert!(
+            len as u64 <= raw.size,
+            "staging slice length {len} exceeds capacity {}",
+            raw.size
+        );
+        // SAFETY: `len <= raw.size`, exclusive access via `&mut self`,
+        // mapped for `raw.size` bytes, and no GPU work is running.
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
@@ -553,9 +726,10 @@ pub struct GpuContext {
     /// The MPS kernels in [`MpsKernel`] order; empty without 64-bit floats
     /// or buffer device addresses.
     mps_pipelines: Vec<vk::Pipeline>,
-    /// The CV kernels in [`CvKernel`] order; empty without 64-bit floats or
-    /// buffer device addresses.
-    cv_pipelines: Vec<vk::Pipeline>,
+    /// The CV kernels in [`CvKernel`] order, or the reason they are
+    /// unavailable (missing 64-bit float / buffer device address support or
+    /// pipeline compilation failure).
+    cv_pipelines: Result<Vec<vk::Pipeline>, String>,
     pub(crate) descriptor_pool: vk::DescriptorPool,
     /// Cached staging buffers for host <-> device transfers, capped at
     /// [`STAGING_CAP`]. Always locked *before* `lock`.
@@ -572,6 +746,7 @@ pub struct GpuContext {
 // SAFETY: Vulkan handles are plain identifiers; every use that Vulkan
 // requires to be externally synchronised happens under `lock`.
 unsafe impl Send for GpuContext {}
+// SAFETY: all Vulkan operations requiring external synchronisation happen under `lock`.
 unsafe impl Sync for GpuContext {}
 
 impl GpuContext {
@@ -707,7 +882,9 @@ impl GpuContext {
             pipelines: Vec::new(),
             mps_layout: vk::PipelineLayout::null(),
             mps_pipelines: Vec::new(),
-            cv_pipelines: Vec::new(),
+            cv_pipelines: Err(
+                "GPU lacks 64-bit float or buffer-device-address support for CV kernels".into(),
+            ),
             descriptor_pool: vk::DescriptorPool::null(),
             upload_staging: Mutex::new(None),
             download_staging: Mutex::new(None),
@@ -788,13 +965,15 @@ impl GpuContext {
         Ok((entry, instance, physical, family))
     }
 
-    /// The best GPU with 64-bit floats and a compute queue: discrete first.
+    /// The best Vulkan 1.2 compute device: discrete first, preferring 64-bit
+    /// floats among equal device types.
     fn pick_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), Error> {
         // SAFETY: plain queries on a valid instance.
         let physicals =
             unsafe { instance.enumerate_physical_devices() }.map_err(gpu_err("listing GPUs"))?;
         let mut best: Option<(vk::PhysicalDevice, u32, u32)> = None;
         for p in physicals {
+            // SAFETY: plain queries on a valid physical device enumerated from `instance`.
             let (features, props, families) = unsafe {
                 (
                     instance.get_physical_device_features(p),
@@ -819,9 +998,12 @@ impl GpuContext {
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
                 vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                 _ => 0,
-            } + (features.shader_float64 == vk::TRUE) as u32;
+            } + u32::from(features.shader_float64 == vk::TRUE);
+            let Ok(family) = u32::try_from(family) else {
+                continue;
+            };
             if best.is_none_or(|(_, _, r)| rank > r) {
-                best = Some((p, family as u32, rank));
+                best = Some((p, family, rank));
             }
         }
         best.map(|(p, f, _)| (p, f))
@@ -830,8 +1012,8 @@ impl GpuContext {
 
     fn create_objects(&mut self, family: u32) -> Result<(), Error> {
         let d = &self.device;
-        // SAFETY (whole function): valid create infos on a live device; every
-        // object is stored on `self` immediately so Drop can destroy it.
+        // SAFETY: valid create infos on a live device; every object is stored
+        // on `self` immediately so Drop can destroy it.
         unsafe {
             self.command_pool = d
                 .create_command_pool(
@@ -905,32 +1087,52 @@ impl GpuContext {
                 let tile_8b = find_tile(self.tile_bits_8b);
                 let tile_4b = find_tile(self.tile_bits_4b);
                 // `[complex, real][double, single][single-buffer, chunked]`
-                let tile = [
+                let tile: AmplitudeVariants = [
                     [tile_16b[0][0], tile_8b[0][1]],
                     [tile_8b[1][0], tile_4b[1][1]],
                 ];
-                // Pipelines in kernel order:
-                // - 10 amplitude kernels (Pair..Tile), each `[complex, real] × [double, single] × [single-buffer, chunked]` (80 slots)
-                // - Lanczos (complex only), `[double, single] × [single-buffer, chunked]` (4 slots)
-                let mut all_spvs: Vec<&[u8]> = PLAIN_SHADERS
-                    .into_iter()
-                    .chain(REDUCTION_SHADERS.into_iter().map(|s| s[sg]))
-                    .chain([tile])
-                    .flat_map(|variants| variants.into_iter().flatten().flatten())
-                    .collect();
-                all_spvs.extend(LANCZOS_SHADERS[sg].into_iter().flatten());
-
-                let mut active_indices = Vec::with_capacity(all_spvs.len());
-                let mut active_spvs = Vec::with_capacity(all_spvs.len());
-                for (index, &spv) in all_spvs.iter().enumerate() {
-                    let (single, chunked) = (index / 2 % 2 == 1, index % 2 == 1);
-                    if (chunked && !self.chunks_supported) || (!single && !self.f64_supported) {
+                let amplitude_shaders: [AmplitudeVariants; AMPLITUDE_KERNELS.len()] = [
+                    PLAIN_SHADERS[0],
+                    PLAIN_SHADERS[1],
+                    PLAIN_SHADERS[2],
+                    PLAIN_SHADERS[3],
+                    REDUCTION_SHADERS[0][sg],
+                    REDUCTION_SHADERS[1][sg],
+                    REDUCTION_SHADERS[2][sg],
+                    REDUCTION_SHADERS[3][sg],
+                    REDUCTION_SHADERS[4][sg],
+                    tile,
+                ];
+                let mut active_indices = Vec::with_capacity(TOTAL_PIPELINES);
+                let mut active_spvs: Vec<SpirvBytes> = Vec::with_capacity(TOTAL_PIPELINES);
+                for (kernel, variants) in AMPLITUDE_KERNELS.into_iter().zip(amplitude_shaders) {
+                    for (r, prec_pair) in variants.into_iter().enumerate() {
+                        let real = r == 1;
+                        for (s, layout_pair) in prec_pair.into_iter().enumerate() {
+                            let single = s == 1;
+                            if !single && !self.f64_supported {
+                                continue;
+                            }
+                            for (c, spv) in layout_pair.into_iter().enumerate() {
+                                let chunked = c == 1;
+                                if chunked && !self.chunks_supported {
+                                    continue;
+                                }
+                                active_indices.push(pipeline_index(kernel, chunked, single, real));
+                                active_spvs.push(spv);
+                            }
+                        }
+                    }
+                }
+                for (s, spv) in LANCZOS_SHADERS[sg].into_iter().enumerate() {
+                    let single = s == 1;
+                    if !single && !self.f64_supported {
                         continue;
                     }
-                    active_indices.push(index);
+                    active_indices.push(pipeline_index(Kernel::Lanczos, false, single, false));
                     active_spvs.push(spv);
                 }
-                self.pipelines = vec![vk::Pipeline::null(); all_spvs.len()];
+                self.pipelines = vec![vk::Pipeline::null(); TOTAL_PIPELINES];
                 let created = self.compute_pipelines(cache, &active_spvs, self.pipeline_layout)?;
                 for (index, pipeline) in active_indices.into_iter().zip(created) {
                     self.pipelines[index] = pipeline;
@@ -951,10 +1153,11 @@ impl GpuContext {
                     self.mps_pipelines =
                         self.compute_pipelines(cache, &MPS_SHADERS, self.mps_layout)?;
                     // CV pipelines are optional: a compilation failure on an exotic
-                    // driver disables CV GPU kernels without impacting qubit GPU use.
-                    if let Ok(pipes) = self.compute_pipelines(cache, &CV_SHADERS, self.mps_layout) {
-                        self.cv_pipelines = pipes;
-                    }
+                    // driver disables CV GPU kernels without impacting qubit GPU use,
+                    // while retaining the error for callers that request CV kernels.
+                    self.cv_pipelines = self
+                        .compute_pipelines(cache, &CV_SHADERS, self.mps_layout)
+                        .map_err(|e| format!("compiling CV GPU pipelines failed: {e}"));
                 }
                 Ok(())
             })();
@@ -984,63 +1187,53 @@ impl GpuContext {
     fn compute_pipelines(
         &self,
         cache: vk::PipelineCache,
-        spvs: &[&[u8]],
+        spvs: &[SpirvBytes],
         layout: vk::PipelineLayout,
     ) -> Result<Vec<vk::Pipeline>, Error> {
         if spvs.is_empty() {
             return Ok(Vec::new());
         }
         let d = &self.device;
-        let mut modules = Vec::with_capacity(spvs.len());
-        // SAFETY: valid create infos on a live device; every module is
-        // destroyed before returning, even on error.
-        unsafe {
-            for &spv in spvs {
-                let code = match ash::util::read_spv(&mut std::io::Cursor::new(spv)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        for m in modules {
-                            d.destroy_shader_module(m, None);
-                        }
-                        return Err(Error::Gpu(format!("reading SPIR-V: {e}")));
-                    }
-                };
-                match d
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                {
-                    Ok(m) => modules.push(m),
-                    Err(e) => {
-                        for m in modules {
-                            d.destroy_shader_module(m, None);
-                        }
-                        return Err(gpu_err("creating shader module")(e));
-                    }
-                }
+        let mut guard = ShaderModuleGuard {
+            device: d,
+            modules: Vec::with_capacity(spvs.len()),
+        };
+        for &spv in spvs {
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))
+                .map_err(|e| Error::Gpu(format!("reading SPIR-V: {e}")))?;
+            // SAFETY: valid SPIR-V code on a live device; `guard` destroys every module on exit.
+            let module = unsafe {
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
             }
-            let infos: Vec<_> = modules
-                .iter()
-                .map(|&module| {
-                    let stage = vk::PipelineShaderStageCreateInfo::default()
-                        .stage(vk::ShaderStageFlags::COMPUTE)
-                        .module(module)
-                        .name(c"main");
-                    vk::ComputePipelineCreateInfo::default()
-                        .stage(stage)
-                        .layout(layout)
-                })
-                .collect();
-            let result = d.create_compute_pipelines(cache, &infos, None);
-            for m in modules {
-                d.destroy_shader_module(m, None);
-            }
-            match result {
-                Ok(pipes) => Ok(pipes),
-                Err((partial, e)) => {
+            .map_err(gpu_err("creating shader module"))?;
+            guard.modules.push(module);
+        }
+        let infos: Vec<_> = guard
+            .modules
+            .iter()
+            .map(|&module| {
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main");
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)
+            })
+            .collect();
+        // SAFETY: valid pipeline create infos referencing live shader modules and layout.
+        let result = unsafe { d.create_compute_pipelines(cache, &infos, None) };
+        drop(guard);
+        match result {
+            Ok(pipes) => Ok(pipes),
+            Err((partial, e)) => {
+                // SAFETY: destroying pipelines from a failed batch creation.
+                unsafe {
                     for p in partial {
                         d.destroy_pipeline(p, None);
                     }
-                    Err(gpu_err("creating compute pipeline")(e))
                 }
+                Err(gpu_err("creating compute pipeline")(e))
             }
         }
     }
@@ -1060,7 +1253,7 @@ impl GpuContext {
         push: &[u8],
         groups: [u32; 3],
     ) {
-        debug_assert!(push.len() as u32 <= MPS_PUSH_BYTES);
+        debug_assert!(push.len() <= MPS_PUSH_BYTES as usize);
         // SAFETY: recording into a command buffer in the recording state,
         // with a pipeline and layout of this context.
         unsafe {
@@ -1082,9 +1275,21 @@ impl GpuContext {
     }
 
     /// Whether the CV GPU kernels (Fock statevector and permanent) are
-    /// available: they require 64-bit floats and buffer device addresses.
+    /// available: they require 64-bit floats, buffer device addresses, and
+    /// successful CV pipeline compilation.
     pub fn supports_cv(&self) -> bool {
-        !self.cv_pipelines.is_empty()
+        self.cv_pipelines.as_ref().is_ok_and(|p| !p.is_empty())
+    }
+
+    /// Return `Ok(())` if CV GPU kernels are available, or an [`Error::Gpu`]
+    /// explaining why they are not (missing device features or pipeline
+    /// compilation error).
+    pub(crate) fn require_cv(&self) -> Result<(), Error> {
+        match &self.cv_pipelines {
+            Ok(p) if !p.is_empty() => Ok(()),
+            Ok(_) => Err(Error::Gpu("CV GPU pipelines were not initialized".into())),
+            Err(msg) => Err(Error::Gpu(msg.clone())),
+        }
     }
 
     /// Record one dispatch of a CV compute kernel with push constants
@@ -1096,14 +1301,18 @@ impl GpuContext {
         push: &[u8],
         groups: [u32; 3],
     ) {
-        debug_assert!(push.len() as u32 <= MPS_PUSH_BYTES);
+        debug_assert!(push.len() <= MPS_PUSH_BYTES as usize);
+        let pipelines = self
+            .cv_pipelines
+            .as_ref()
+            .expect("CV pipelines checked before dispatch");
         // SAFETY: recording into a command buffer in the recording state,
         // with a pipeline and layout of this context.
         unsafe {
             self.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.cv_pipelines[kernel as usize],
+                pipelines[kernel as usize],
             );
             self.device.cmd_push_constants(
                 cmd,
@@ -1132,8 +1341,6 @@ impl GpuContext {
         }
     }
 
-    /// The pipeline for `kernel`, in its chunked variant if `chunked` and
-    /// its single-precision one if `single`.
     /// An error if `bytes` more of memory type `kind` would exceed this
     /// process's budget, as the driver reports it, while other processes
     /// hold a noticeable share (over 1/16) of the heap. Overcommitting the
@@ -1171,6 +1378,9 @@ impl GpuContext {
         Ok(())
     }
 
+    /// The pipeline for `kernel`, in its chunked variant if `chunked`,
+    /// single-precision variant if `single`, and real-amplitude variant if
+    /// `real`.
     pub(crate) fn pipeline(
         &self,
         kernel: Kernel,
@@ -1178,13 +1388,7 @@ impl GpuContext {
         single: bool,
         real: bool,
     ) -> vk::Pipeline {
-        if kernel == Kernel::Lanczos {
-            debug_assert!(!real, "Lanczos is complex-only");
-            self.pipelines[80 + single as usize * 2 + chunked as usize]
-        } else {
-            self.pipelines
-                [kernel as usize * 8 + real as usize * 4 + single as usize * 2 + chunked as usize]
-        }
+        self.pipelines[pipeline_index(kernel, chunked, single, real)]
     }
 
     /// Whether the device has 64-bit floats, so double-precision states.
@@ -1208,6 +1412,7 @@ impl GpuContext {
     }
 
     pub(crate) fn push_constants(&self, cmd: vk::CommandBuffer, push: &Push) {
+        let buf = push.bytes();
         // SAFETY: the layout declares exactly this range.
         unsafe {
             self.device.cmd_push_constants(
@@ -1215,9 +1420,38 @@ impl GpuContext {
                 self.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                &push.bytes(),
+                buf.bytes(),
             )
         }
+    }
+
+    /// Record a copy of `size` bytes from offset 0 of `src` to offset 0 of `dst`.
+    pub(crate) fn cmd_copy_buffer(
+        &self,
+        cmd: vk::CommandBuffer,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        size: u64,
+    ) {
+        self.cmd_copy_buffer_at(cmd, (src, 0), (dst, 0), size);
+    }
+
+    /// Record a copy of `size` bytes from `src = (buffer, byte_offset)` to
+    /// `dst = (buffer, byte_offset)`.
+    pub(crate) fn cmd_copy_buffer_at(
+        &self,
+        cmd: vk::CommandBuffer,
+        (src, src_offset): (vk::Buffer, u64),
+        (dst, dst_offset): (vk::Buffer, u64),
+        size: u64,
+    ) {
+        let region = [vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(dst_offset)
+            .size(size)];
+        // SAFETY: recording into a command buffer in the recording state; callers
+        // ensure `src` and `dst` cover the copied byte ranges.
+        unsafe { self.device.cmd_copy_buffer(cmd, src, dst, &region) };
     }
 
     /// Record commands with `record`, submit them and wait for completion.
@@ -1636,27 +1870,34 @@ impl Drop for GpuContext {
         unsafe {
             let d = &self.device;
             let _ = d.device_wait_idle();
-            if let Ok(mut slot) = self.upload_staging.lock()
-                && let Some(mut buf) = slot.take()
-            {
+            let mut slot = self
+                .upload_staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut buf) = slot.take() {
                 buf.destroy(d);
             }
-            if let Ok(mut slot) = self.download_staging.lock()
-                && let Some(mut buf) = slot.take()
-            {
+            drop(slot);
+            let mut slot = self
+                .download_staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut buf) = slot.take() {
                 buf.destroy(d);
             }
-            if let Ok(mut slot) = self.perm_scratch.lock()
-                && let Some(mut scratch) = slot.take()
-            {
+            drop(slot);
+            let mut slot = self.perm_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut scratch) = slot.take() {
                 scratch.mat_buf.destroy(d);
                 scratch.out_buf.destroy(d);
             }
+            drop(slot);
+            let cv_pipes = self.cv_pipelines.as_deref().unwrap_or_default();
             for &p in self
                 .pipelines
                 .iter()
                 .chain(&self.mps_pipelines)
-                .chain(&self.cv_pipelines)
+                .chain(cv_pipes)
             {
                 d.destroy_pipeline(p, None);
             }
@@ -1691,19 +1932,8 @@ pub(crate) enum Memory {
 /// A Vulkan buffer with its own memory.
 pub(crate) struct Buffer {
     ctx: Arc<GpuContext>,
-    pub(crate) buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    pub(crate) size: u64,
-    /// The mapping of host-visible memory.
-    mapped: Option<*mut u8>,
-    /// Whether the mapping needs no explicit invalidation before reads.
-    coherent: bool,
+    raw: RawBuffer,
 }
-
-// SAFETY: the mapping is only written through `&mut self` or read through
-// `&self` while no GPU work is in flight (submissions are waited on).
-unsafe impl Send for Buffer {}
-unsafe impl Sync for Buffer {}
 
 /// Whether `bytes` more on a heap of `size` bytes would pass this process's
 /// `limit` (having `used` of it) while other processes hold over 1/16 of
@@ -1724,73 +1954,106 @@ impl Buffer {
         let raw = ctx.allocate_raw(size, usage, memory)?;
         Ok(Buffer {
             ctx: ctx.clone(),
-            buffer: raw.buffer,
-            memory: raw.memory,
-            size: raw.size,
-            mapped: raw.mapped,
-            coherent: raw.coherent,
+            raw,
         })
+    }
+
+    /// The underlying Vulkan buffer handle.
+    pub(crate) fn buffer(&self) -> vk::Buffer {
+        self.raw.buffer
+    }
+
+    /// Requested byte size of this buffer.
+    pub(crate) fn size(&self) -> u64 {
+        self.raw.size
     }
 
     /// Copy `bytes` into a mapped buffer at offset 0.
     pub(crate) fn write(&mut self, bytes: &[u8]) {
-        self.write_at(0, bytes);
+        let res = self.raw.write(bytes);
+        debug_assert!(res.is_ok(), "Buffer::write failed: {res:?}");
     }
 
-    /// Copy `bytes` into a mapped buffer starting at `byte_offset`.
-    pub(crate) fn write_at(&mut self, byte_offset: usize, bytes: &[u8]) {
-        let ptr = self.mapped.expect("host-visible buffer");
-        assert!((byte_offset + bytes.len()) as u64 <= self.size);
-        // SAFETY: the mapping covers `size` bytes and no GPU work is running.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(byte_offset), bytes.len()) };
+    /// Copy `bytes` into a mapped buffer at offset 0, returning an error if
+    /// the buffer is unmapped or too small.
+    pub(crate) fn try_write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.raw.write(bytes)
+    }
+
+    /// Copy `bytes` into a mapped buffer starting at `byte_offset`, returning
+    /// an error if the buffer is unmapped or too small.
+    pub(crate) fn write_at(&mut self, byte_offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.raw.write_at(byte_offset, bytes)
     }
 
     /// The first `len` bytes of a mapped buffer, once the GPU has finished
     /// writing it.
     pub(crate) fn mapped(&self, len: usize) -> Result<&[u8], Error> {
-        let ptr = self.mapped.expect("host-visible buffer");
-        assert!(len as u64 <= self.size);
-        if !self.coherent {
-            let range = [vk::MappedMemoryRange::default()
-                .memory(self.memory)
-                .size(vk::WHOLE_SIZE)];
-            // SAFETY: the memory is mapped and the GPU has finished with it.
-            unsafe { self.ctx.device.invalidate_mapped_memory_ranges(&range) }
-                .map_err(gpu_err("reading GPU memory"))?;
-        }
-        // SAFETY: the mapping covers `size` bytes, no GPU work is running,
-        // and writes need `&mut self`.
-        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+        self.raw.mapped(&self.ctx.device, len)
     }
 
     /// The buffer's GPU address, for a buffer created with
     /// `SHADER_DEVICE_ADDRESS` usage.
     pub(crate) fn device_address(&self) -> u64 {
-        // SAFETY: the buffer is live and was created with that usage.
-        unsafe {
-            self.ctx.device.get_buffer_device_address(
-                &vk::BufferDeviceAddressInfo::default().buffer(self.buffer),
-            )
-        }
+        self.raw.device_address(&self.ctx.device)
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
         // SAFETY: submissions are waited on, so the GPU no longer uses it.
-        unsafe {
-            if self.mapped.is_some() {
-                self.ctx.device.unmap_memory(self.memory);
-            }
-            self.ctx.device.destroy_buffer(self.buffer, None);
-            self.ctx.device.free_memory(self.memory, None);
-        }
+        unsafe { self.raw.destroy(&self.ctx.device) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_index_bijects_all_slots() {
+        let mut seen = vec![false; TOTAL_PIPELINES];
+        for kernel in AMPLITUDE_KERNELS {
+            for real in [false, true] {
+                for single in [false, true] {
+                    for chunked in [false, true] {
+                        let idx = pipeline_index(kernel, chunked, single, real);
+                        assert!(!seen[idx], "duplicate pipeline index {idx}");
+                        seen[idx] = true;
+                    }
+                }
+            }
+        }
+        for single in [false, true] {
+            let idx = pipeline_index(Kernel::Lanczos, false, single, false);
+            assert!(!seen[idx], "duplicate pipeline index {idx}");
+            seen[idx] = true;
+        }
+        assert!(seen.into_iter().all(|s| s));
+    }
+
+    #[test]
+    fn push_buf_and_slice_as_bytes_pack_expected_bytes() {
+        let buf = PushBuf::new()
+            .u32(0x1122_3344)
+            .u64(0x0102_0304_0506_0708)
+            .f32(1.5)
+            .f64(-2.25);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&0x1122_3344u32.to_ne_bytes());
+        expected.extend_from_slice(&0x0506_0708u32.to_ne_bytes());
+        expected.extend_from_slice(&0x0102_0304u32.to_ne_bytes());
+        expected.extend_from_slice(&1.5f32.to_ne_bytes());
+        expected.extend_from_slice(&(-2.25f64).to_ne_bytes());
+        assert_eq!(buf.bytes(), expected.as_slice());
+
+        let u32s = [7u32, 42];
+        assert_eq!(slice_as_bytes(&u32s).len(), 8);
+        let f64s = [1.0f64, -3.5];
+        assert_eq!(slice_as_bytes(&f64s).len(), 16);
+        let c64s = [num_complex::Complex64::new(1.0, 2.0)];
+        assert_eq!(slice_as_bytes(&c64s).len(), 16);
+    }
 
     #[test]
     fn the_budget_binds_only_when_other_processes_share_the_gpu() {
@@ -1831,6 +2094,7 @@ mod tests {
         assert!(current_module_dir().is_some());
         // Load MoltenVK directly (without libvulkan.dylib), as a bundled
         // macOS Python wheel does on machines with no Vulkan SDK installed.
+        // SAFETY: `path` points to an existing MoltenVK dylib on this host.
         let entry = unsafe { ash::Entry::load_from(path) }.expect("load libMoltenVK.dylib");
         let instance = GpuContext::create_instance(&entry).expect("create Vulkan instance");
         let (physical, family) =

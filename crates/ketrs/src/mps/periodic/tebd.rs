@@ -14,7 +14,7 @@ use super::PeriodicMps;
 use super::transfer::batch_transfer_left_into;
 use crate::circuit::{Circuit, Operation, decompose_pauli_rotation};
 use crate::error::Error;
-use crate::fusion::local_matrix;
+use crate::fusion::{LocalMatrix, local_matrix_stack};
 use crate::mps::layers::apply_bond_matrix;
 use crate::mps::linalg::{hermitian_evd, matmul, thin_svd};
 use crate::mps::mpo::Local;
@@ -44,16 +44,11 @@ impl RingStep {
 /// Decompose `op` into 1-site and cyclic-neighbour 2-site steps, routing
 /// non-adjacent pairs along the shorter arc of the `n`-qubit ring.
 fn ring_steps(op: &Operation, n: usize, out: &mut Vec<RingStep>) {
-    match local_matrix(op) {
-        Some((qubits, m)) if qubits.len() == 1 => {
-            out.push(RingStep::Site(
-                qubits[0],
-                [[m[0][0], m[0][1]], [m[1][0], m[1][1]]],
-            ));
+    match local_matrix_stack(op) {
+        Some(LocalMatrix::One(q, m)) => {
+            out.push(RingStep::Site(q, m));
         }
-        Some((qubits, m)) => {
-            let m: [[C64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c]));
-            let (a, b) = (qubits[0], qubits[1]);
+        Some(LocalMatrix::Two([a, b], m)) => {
             // Forward cyclic distance from a to b vs b to a.
             let fwd = (b + n - a) % n;
             let bwd = (a + n - b) % n;

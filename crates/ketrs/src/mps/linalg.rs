@@ -6,6 +6,7 @@
 //! these wrappers call its lower-level routines with a per-call choice:
 //! sequential below [`PARALLEL_SIZE`], faer's global setting above.
 
+use crate::scalar::Scalar;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
@@ -18,10 +19,55 @@ use faer::linalg::qr::no_pivoting::factor::{
     qr_in_place, qr_in_place_scratch, recommended_block_size,
 };
 use faer::linalg::svd::{ComputeSvdVectors, SvdError, SvdParams, svd as faer_svd, svd_scratch};
-use faer::traits::Conjugate;
+use faer::traits::{ComplexField, Conjugate};
 use faer::{Accum, Conj, Mat, MatRef, Par, Spec};
 use num_complex::Complex64 as C64;
 use std::cell::RefCell;
+
+/// Real (`f64`) or complex (`C64`) scalar supported by the dense linear
+/// algebra wrappers.
+trait LinalgScalar: Scalar + ComplexField {
+    fn real_part(self) -> f64;
+    fn is_finite_val(self) -> bool;
+    /// Unit-magnitude phase `self / |self|` to absorb from a QR diagonal entry
+    /// into `U`, or `None` when no scaling is needed.
+    fn unit_phase(self) -> Option<Self>;
+}
+
+impl LinalgScalar for C64 {
+    #[inline]
+    fn real_part(self) -> f64 {
+        self.re
+    }
+
+    #[inline]
+    fn is_finite_val(self) -> bool {
+        self.is_finite()
+    }
+
+    #[inline]
+    fn unit_phase(self) -> Option<Self> {
+        let n = self.norm();
+        (n > 0.0).then(|| self / n)
+    }
+}
+
+impl LinalgScalar for f64 {
+    #[inline]
+    fn real_part(self) -> f64 {
+        self
+    }
+
+    #[inline]
+    fn is_finite_val(self) -> bool {
+        self.is_finite()
+    }
+
+    #[inline]
+    fn unit_phase(self) -> Option<Self> {
+        (self < 0.0).then_some(-1.0)
+    }
+}
 
 struct ScratchBuf {
     buf: MemBuffer,
@@ -94,19 +140,21 @@ fn evd_par(n: usize) -> Par {
     }
 }
 
+fn matmul_par(m: usize, k: usize, n: usize) -> Par {
+    if m * k * n >= 1 << 26 {
+        faer::get_global_parallelism()
+    } else {
+        Par::Seq
+    }
+}
+
 /// `a · b`. Either side may be a conjugated or transposed view.
 pub(crate) fn matmul<L, R>(a: MatRef<'_, L>, b: MatRef<'_, R>) -> Mat<C64>
 where
     L: Conjugate<Canonical = C64>,
     R: Conjugate<Canonical = C64>,
 {
-    let flops = a.nrows() * a.ncols() * b.ncols();
-    let par_mode = if flops >= 1 << 26 {
-        faer::get_global_parallelism()
-    } else {
-        Par::Seq
-    };
-    matmul_with_par(a, b, par_mode)
+    matmul_with_par(a, b, matmul_par(a.nrows(), a.ncols(), b.ncols()))
 }
 
 /// Sequential `a · b` for callers already running inside a Rayon parallel loop.
@@ -118,20 +166,19 @@ where
     matmul_with_par(a, b, Par::Seq)
 }
 
-fn matmul_with_par<L, R>(a: MatRef<'_, L>, b: MatRef<'_, R>, par_mode: Par) -> Mat<C64>
+/// Real `f64` matrix product `a · b`.
+pub(crate) fn matmul_f64(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    matmul_with_par(a, b, matmul_par(a.nrows(), a.ncols(), b.ncols()))
+}
+
+fn matmul_with_par<T, L, R>(a: MatRef<'_, L>, b: MatRef<'_, R>, par_mode: Par) -> Mat<T>
 where
-    L: Conjugate<Canonical = C64>,
-    R: Conjugate<Canonical = C64>,
+    T: LinalgScalar,
+    L: Conjugate<Canonical = T>,
+    R: Conjugate<Canonical = T>,
 {
-    let mut out = Mat::<C64>::zeros(a.nrows(), b.ncols());
-    faer_matmul(
-        out.as_mut(),
-        Accum::Replace,
-        a,
-        b,
-        C64::new(1.0, 0.0),
-        par_mode,
-    );
+    let mut out = Mat::<T>::zeros(a.nrows(), b.ncols());
+    faer_matmul(out.as_mut(), Accum::Replace, a, b, T::ONE, par_mode);
     out
 }
 
@@ -192,16 +239,22 @@ pub(crate) fn thin_qr_seq(a: MatRef<'_, C64>) -> (Mat<C64>, Mat<C64>) {
     thin_qr_with_par(a, Par::Seq)
 }
 
-fn thin_qr_with_par(a: MatRef<'_, C64>, par: Par) -> (Mat<C64>, Mat<C64>) {
+/// Real `f64` thin QR factorisation `a = Q R` (`Q` is `m × k`, `R` is
+/// `k × n` with `k = min(m, n)`).
+pub(crate) fn thin_qr_f64(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
+    thin_qr_with_par(a, qr_par(a.nrows(), a.ncols()))
+}
+
+fn thin_qr_with_par<T: LinalgScalar>(a: MatRef<'_, T>, par: Par) -> (Mat<T>, Mat<T>) {
     let (m, n) = (a.nrows(), a.ncols());
     let k = m.min(n);
     if k == 0 {
         return (Mat::zeros(m, 0), Mat::zeros(0, n));
     }
     let mut factors = a.to_owned();
-    let block = recommended_block_size::<C64>(m, n);
-    let mut coeffs = Mat::<C64>::zeros(block, k);
-    let req = qr_in_place_scratch::<C64>(m, n, block, par, Default::default());
+    let block = recommended_block_size::<T>(m, n);
+    let mut coeffs = Mat::<T>::zeros(block, k);
+    let req = qr_in_place_scratch::<T>(m, n, block, par, Default::default());
     with_mem_buffer(req, |stack| {
         qr_in_place(
             factors.as_mut(),
@@ -211,21 +264,9 @@ fn thin_qr_with_par(a: MatRef<'_, C64>, par: Par) -> (Mat<C64>, Mat<C64>) {
             Default::default(),
         );
     });
-    let r = Mat::from_fn(k, n, |i, j| {
-        if i <= j {
-            factors[(i, j)]
-        } else {
-            C64::new(0.0, 0.0)
-        }
-    });
-    let mut q = Mat::<C64>::from_fn(m, k, |i, j| {
-        if i == j {
-            C64::new(1.0, 0.0)
-        } else {
-            C64::new(0.0, 0.0)
-        }
-    });
-    let req_q = apply_block_householder_sequence_on_the_left_in_place_scratch::<C64>(m, block, k);
+    let r = Mat::from_fn(k, n, |i, j| if i <= j { factors[(i, j)] } else { T::ZERO });
+    let mut q = Mat::<T>::from_fn(m, k, |i, j| if i == j { T::ONE } else { T::ZERO });
+    let req_q = apply_block_householder_sequence_on_the_left_in_place_scratch::<T>(m, block, k);
     with_mem_buffer(req_q, |stack| {
         apply_block_householder_sequence_on_the_left_in_place_with_conj(
             factors.as_ref().subcols(0, k),
@@ -243,27 +284,32 @@ fn thin_qr_with_par(a: MatRef<'_, C64>, par: Par) -> (Mat<C64>, Mat<C64>) {
 /// lower triangle), running sequentially for `n < 1024` to avoid thread-pool
 /// contention on small local/subspace matrices.
 pub(crate) fn hermitian_evd(a: MatRef<'_, C64>) -> (Vec<f64>, Mat<C64>) {
-    hermitian_evd_with_par(a, evd_par(a.nrows()))
+    self_adjoint_evd_with_par(a, evd_par(a.nrows()))
 }
 
 /// Eigendecomposition of a Hermitian positive semidefinite matrix `a`,
 /// clamping tiny negative numerical eigenvalues to `0.0` and sorting
 /// eigenpairs in descending order, returning `(eigenvectors, eigenvalues)`.
 pub(crate) fn hermitian_psd_evd_desc(a: MatRef<'_, C64>) -> (Mat<C64>, Vec<f64>) {
-    hermitian_psd_evd_desc_with_par(a, evd_par(a.nrows()))
+    psd_evd_desc_with_par(a, evd_par(a.nrows()))
 }
 
 /// Sequential [`hermitian_psd_evd_desc`] for callers already inside a Rayon parallel loop.
 pub(crate) fn hermitian_psd_evd_desc_seq(a: MatRef<'_, C64>) -> (Mat<C64>, Vec<f64>) {
-    hermitian_psd_evd_desc_with_par(a, Par::Seq)
+    psd_evd_desc_with_par(a, Par::Seq)
 }
 
-fn hermitian_psd_evd_desc_with_par(a: MatRef<'_, C64>, par: Par) -> (Mat<C64>, Vec<f64>) {
+/// Real symmetric eigendecomposition `a = U diag(λ) Uᵀ` (sequential for `n < 1024`).
+pub(crate) fn symmetric_evd_f64(a: MatRef<'_, f64>) -> (Vec<f64>, Mat<f64>) {
+    self_adjoint_evd_with_par(a, evd_par(a.nrows()))
+}
+
+fn psd_evd_desc_with_par<T: LinalgScalar>(a: MatRef<'_, T>, par: Par) -> (Mat<T>, Vec<f64>) {
     let n = a.nrows();
     if n == 0 {
         return (Mat::zeros(0, 0), Vec::new());
     }
-    let (raw_vals, u) = hermitian_evd_with_par(a, par);
+    let (raw_vals, u) = self_adjoint_evd_with_par(a, par);
     let mut order: Vec<(f64, usize)> = raw_vals
         .into_iter()
         .enumerate()
@@ -271,45 +317,25 @@ fn hermitian_psd_evd_desc_with_par(a: MatRef<'_, C64>, par: Par) -> (Mat<C64>, V
         .collect();
     order.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
     let vals = order.iter().map(|&(v, _)| v).collect();
-    let vecs = Mat::<C64>::from_fn(n, n, |i, j| u[(i, order[j].1)]);
+    let vecs = Mat::<T>::from_fn(n, n, |i, j| u[(i, order[j].1)]);
     (vecs, vals)
 }
 
-fn hermitian_evd_with_par(a: MatRef<'_, C64>, par: Par) -> (Vec<f64>, Mat<C64>) {
+fn self_adjoint_evd_with_par<T: LinalgScalar>(a: MatRef<'_, T>, par: Par) -> (Vec<f64>, Mat<T>) {
     let n = a.nrows();
     debug_assert_eq!(n, a.ncols());
     if n == 0 {
         return (Vec::new(), Mat::zeros(0, 0));
     }
-    let mut s = Diag::<C64>::zeros(n);
-    let mut u = Mat::<C64>::zeros(n, n);
+    let mut s = Diag::<T>::zeros(n);
+    let mut u = Mat::<T>::zeros(n, n);
     let params = Default::default();
-    let req = self_adjoint_evd_scratch::<C64>(n, ComputeEigenvectors::Yes, par, params);
+    let req = self_adjoint_evd_scratch::<T>(n, ComputeEigenvectors::Yes, par, params);
     with_mem_buffer(req, |stack| {
         self_adjoint_evd(a, s.as_mut(), Some(u.as_mut()), par, stack, params)
-            .expect("Hermitian eigendecomposition converges");
+            .expect("self-adjoint eigendecomposition converges");
     });
-    let vals = (0..n).map(|k| s.column_vector()[k].re).collect();
-    (vals, u)
-}
-
-/// Real symmetric eigendecomposition `a = U diag(λ) Uᵀ` (sequential for `n < 1024`).
-pub(crate) fn symmetric_evd_f64(a: MatRef<'_, f64>) -> (Vec<f64>, Mat<f64>) {
-    let n = a.nrows();
-    debug_assert_eq!(n, a.ncols());
-    if n == 0 {
-        return (Vec::new(), Mat::zeros(0, 0));
-    }
-    let par = evd_par(n);
-    let mut s = Diag::<f64>::zeros(n);
-    let mut u = Mat::<f64>::zeros(n, n);
-    let params = Default::default();
-    let req = self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, params);
-    with_mem_buffer(req, |stack| {
-        self_adjoint_evd(a, s.as_mut(), Some(u.as_mut()), par, stack, params)
-            .expect("symmetric eigendecomposition converges");
-    });
-    let vals = (0..n).map(|k| s.column_vector()[k]).collect();
+    let vals = (0..n).map(|k| s.column_vector()[k].real_part()).collect();
     (vals, u)
 }
 
@@ -371,10 +397,10 @@ fn complement_rows_with_par(basis: MatRef<'_, C64>, par: Par) -> Mat<C64> {
 }
 
 /// `(U, s, V)` of a thin SVD.
-type Svd = (Mat<C64>, Vec<f64>, Mat<C64>);
+type Svd<T = C64> = (Mat<T>, Vec<f64>, Mat<T>);
 
 /// `(U, s, V)` of a thin SVD, `U` only if asked for.
-type MaybeLeftSvd = (Option<Mat<C64>>, Vec<f64>, Mat<C64>);
+type MaybeLeftSvd<T> = (Option<Mat<T>>, Vec<f64>, Mat<T>);
 
 /// The thin SVD `a = U diag(s) V†`, with singular values in decreasing
 /// order.
@@ -397,7 +423,13 @@ pub(crate) fn thin_svd_seq(a: MatRef<'_, C64>) -> Svd {
     thin_svd_with_par(a, Par::Seq)
 }
 
-fn thin_svd_with_par(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
+/// Real `f64` thin SVD `a = U diag(s) Vᵀ` with singular values in decreasing
+/// order and the same numerical fallbacks as [`thin_svd`].
+pub(crate) fn thin_svd_f64(a: MatRef<'_, f64>) -> Svd<f64> {
+    thin_svd_with_par(a, par(a.nrows() * a.ncols()))
+}
+
+fn thin_svd_with_par<T: LinalgScalar>(a: MatRef<'_, T>, par_mode: Par) -> Svd<T> {
     if let Ok((Some(u), s, v)) = try_svd(a, Default::default(), true, par_mode) {
         return (u, s, v);
     }
@@ -405,7 +437,7 @@ fn thin_svd_with_par(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
         all_finite(a),
         "MPS tensor has non-finite entries: the state has diverged"
     );
-    let mut params = <SvdParams as faer::Auto<C64>>::auto();
+    let mut params = <SvdParams as faer::Auto<T>>::auto();
     params.recursion_threshold = usize::MAX;
     if let Ok((Some(u), s, v)) = try_svd(a, params.into(), true, par_mode) {
         return (u, s, v);
@@ -436,23 +468,26 @@ fn right_svd_with_par(a: MatRef<'_, C64>, par_mode: Par) -> (Vec<f64>, Mat<C64>)
     (s, v)
 }
 
-fn try_svd(
-    a: MatRef<'_, C64>,
-    params: Spec<SvdParams, C64>,
+fn try_svd<T: LinalgScalar>(
+    a: MatRef<'_, T>,
+    params: Spec<SvdParams, T>,
     left: bool,
     par_mode: Par,
-) -> Result<MaybeLeftSvd, SvdError> {
+) -> Result<MaybeLeftSvd<T>, SvdError> {
     let (m, n) = (a.nrows(), a.ncols());
     let k = m.min(n);
-    let mut u = left.then(|| Mat::<C64>::zeros(m, k));
-    let mut v = Mat::<C64>::zeros(n, k);
-    let mut s = Diag::<C64>::zeros(k);
+    if k == 0 {
+        return Ok((left.then(|| Mat::zeros(m, 0)), Vec::new(), Mat::zeros(n, 0)));
+    }
+    let mut u = left.then(|| Mat::<T>::zeros(m, k));
+    let mut v = Mat::<T>::zeros(n, k);
+    let mut s = Diag::<T>::zeros(k);
     let left_vectors = if left {
         ComputeSvdVectors::Thin
     } else {
         ComputeSvdVectors::No
     };
-    let req = svd_scratch::<C64>(
+    let req = svd_scratch::<T>(
         m,
         n,
         left_vectors,
@@ -471,7 +506,7 @@ fn try_svd(
             params,
         )
     })?;
-    let s: Vec<f64> = (0..k).map(|i| s.column_vector()[i].re).collect();
+    let s: Vec<f64> = (0..k).map(|i| s.column_vector()[i].real_part()).collect();
     let finite_u = u.as_ref().is_none_or(|u| all_finite(u.as_ref()));
     if !(s.iter().all(|x| x.is_finite()) && finite_u && all_finite(v.as_ref())) {
         return Err(SvdError::NoConvergence);
@@ -481,7 +516,7 @@ fn try_svd(
 
 /// SVD of the square triangular factor: `a = Q R` (tall) or `a† = Q R`
 /// (wide), with the factor's singular vectors rotated back by `Q`.
-fn svd_via_qr(a: MatRef<'_, C64>, par_mode: Par) -> Option<Svd> {
+fn svd_via_qr<T: LinalgScalar>(a: MatRef<'_, T>, par_mode: Par) -> Option<Svd<T>> {
     if a.nrows() >= a.ncols() {
         let (q, r) = thin_qr_with_par(a, par_mode);
         let (ur, s, v) = try_svd(r.as_ref(), Default::default(), true, par_mode).ok()?;
@@ -497,7 +532,7 @@ fn svd_via_qr(a: MatRef<'_, C64>, par_mode: Par) -> Option<Svd> {
     }
 }
 
-fn svd_via_gram(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
+fn svd_via_gram<T: LinalgScalar>(a: MatRef<'_, T>, par_mode: Par) -> Svd<T> {
     let wide = a.nrows() < a.ncols();
     // b is the tall one of a and a†; b = U s V†.
     let b = if wide {
@@ -506,7 +541,7 @@ fn svd_via_gram(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
         a.to_owned()
     };
     let gram = matmul_with_par(b.adjoint(), b.as_ref(), par_mode);
-    let (v, eig_vals) = hermitian_psd_evd_desc_with_par(gram.as_ref(), par_mode);
+    let (v, eig_vals) = psd_evd_desc_with_par(gram.as_ref(), par_mode);
     let k = b.ncols();
     let s: Vec<f64> = eig_vals.into_iter().map(f64::sqrt).collect();
     // b V = U diag(s): orthonormalise its columns by QR rather than dividing
@@ -515,9 +550,7 @@ fn svd_via_gram(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
     let bv = matmul_with_par(b.as_ref(), v.as_ref(), par_mode);
     let (mut u, r) = thin_qr_with_par(bv.as_ref(), par_mode);
     for j in 0..k {
-        let d = r[(j, j)];
-        if d.norm() > 0.0 {
-            let phase = d / d.norm();
+        if let Some(phase) = r[(j, j)].unit_phase() {
             for i in 0..u.nrows() {
                 u[(i, j)] *= phase;
             }
@@ -526,165 +559,8 @@ fn svd_via_gram(a: MatRef<'_, C64>, par_mode: Par) -> Svd {
     if wide { (v, s, u) } else { (u, s, v) }
 }
 
-fn all_finite(a: MatRef<'_, C64>) -> bool {
-    (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| a[(i, j)].is_finite()))
-}
-
-/// Real `f64` matrix product `a · b`.
-pub(crate) fn matmul_f64(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let mut out = Mat::<f64>::zeros(a.nrows(), b.ncols());
-    let flops = a.nrows() * a.ncols() * b.ncols();
-    let par_mode = if flops >= 1 << 26 {
-        faer::get_global_parallelism()
-    } else {
-        Par::Seq
-    };
-    faer_matmul(out.as_mut(), Accum::Replace, a, b, 1.0, par_mode);
-    out
-}
-
-/// Real `f64` thin QR factorisation `a = Q R` (`Q` is `m × k`, `R` is
-/// `k × n` with `k = min(m, n)`).
-pub(crate) fn thin_qr_f64(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
-    let (m, n) = (a.nrows(), a.ncols());
-    let k = m.min(n);
-    if k == 0 {
-        return (Mat::zeros(m, 0), Mat::zeros(0, n));
-    }
-    let par = if m * n >= QR_PARALLEL_SIZE {
-        faer::get_global_parallelism()
-    } else {
-        Par::Seq
-    };
-    let mut factors = a.to_owned();
-    let block = recommended_block_size::<f64>(m, n);
-    let mut coeffs = Mat::<f64>::zeros(block, k);
-    let req = qr_in_place_scratch::<f64>(m, n, block, par, Default::default());
-    let mut buffer = MemBuffer::new(req);
-    qr_in_place(
-        factors.as_mut(),
-        coeffs.as_mut(),
-        par,
-        MemStack::new(&mut buffer),
-        Default::default(),
-    );
-    let r = Mat::from_fn(k, n, |i, j| if i <= j { factors[(i, j)] } else { 0.0 });
-    let mut q = Mat::<f64>::from_fn(m, k, |i, j| if i == j { 1.0 } else { 0.0 });
-    let req_q = apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(m, block, k);
-    let mut buf_q = MemBuffer::new(req_q);
-    apply_block_householder_sequence_on_the_left_in_place_with_conj(
-        factors.as_ref().subcols(0, k),
-        coeffs.as_ref(),
-        Conj::No,
-        q.as_mut(),
-        par,
-        MemStack::new(&mut buf_q),
-    );
-    (q, r)
-}
-
-/// `(U, s, V)` of a real thin SVD.
-type SvdF64 = (Mat<f64>, Vec<f64>, Mat<f64>);
-
-/// Real `f64` thin SVD `a = U diag(s) Vᵀ` with singular values in decreasing
-/// order and the same numerical fallbacks as [`thin_svd`].
-pub(crate) fn thin_svd_f64(a: MatRef<'_, f64>) -> SvdF64 {
-    if let Ok(out) = try_svd_f64(a, Default::default()) {
-        return out;
-    }
-    assert!(
-        all_finite_f64(a),
-        "MPS tensor has non-finite entries: the state has diverged"
-    );
-    let mut params = <SvdParams as faer::Auto<f64>>::auto();
-    params.recursion_threshold = usize::MAX;
-    if let Ok(out) = try_svd_f64(a, params.into()) {
-        return out;
-    }
-    if let Some(out) = svd_via_qr_f64(a) {
-        return out;
-    }
-    svd_via_gram_f64(a)
-}
-
-fn try_svd_f64(a: MatRef<'_, f64>, params: Spec<SvdParams, f64>) -> Result<SvdF64, SvdError> {
-    let (m, n) = (a.nrows(), a.ncols());
-    let k = m.min(n);
-    if k == 0 {
-        return Ok((Mat::zeros(m, 0), Vec::new(), Mat::zeros(n, 0)));
-    }
-    let par = par(m * n);
-    let mut u = Mat::<f64>::zeros(m, k);
-    let mut v = Mat::<f64>::zeros(n, k);
-    let mut s = Diag::<f64>::zeros(k);
-    let req = svd_scratch::<f64>(
-        m,
-        n,
-        ComputeSvdVectors::Thin,
-        ComputeSvdVectors::Thin,
-        par,
-        params,
-    );
-    let mut buffer = MemBuffer::new(req);
-    faer_svd(
-        a,
-        s.as_mut(),
-        Some(u.as_mut()),
-        Some(v.as_mut()),
-        par,
-        MemStack::new(&mut buffer),
-        params,
-    )?;
-    let s: Vec<f64> = (0..k).map(|i| s.column_vector()[i]).collect();
-    if !(s.iter().all(|x| x.is_finite())
-        && all_finite_f64(u.as_ref())
-        && all_finite_f64(v.as_ref()))
-    {
-        return Err(SvdError::NoConvergence);
-    }
-    Ok((u, s, v))
-}
-
-fn svd_via_qr_f64(a: MatRef<'_, f64>) -> Option<(Mat<f64>, Vec<f64>, Mat<f64>)> {
-    if a.nrows() >= a.ncols() {
-        let (q, r) = thin_qr_f64(a);
-        let (ur, s, v) = try_svd_f64(r.as_ref(), Default::default()).ok()?;
-        Some((matmul_f64(q.as_ref(), ur.as_ref()), s, v))
-    } else {
-        let (q, r) = thin_qr_f64(a.transpose());
-        let rt = r.transpose().to_owned();
-        let (u, s, w) = try_svd_f64(rt.as_ref(), Default::default()).ok()?;
-        Some((u, s, matmul_f64(q.as_ref(), w.as_ref())))
-    }
-}
-
-fn svd_via_gram_f64(a: MatRef<'_, f64>) -> (Mat<f64>, Vec<f64>, Mat<f64>) {
-    let wide = a.nrows() < a.ncols();
-    let b = if wide {
-        a.transpose().to_owned()
-    } else {
-        a.to_owned()
-    };
-    let gram = matmul_f64(b.transpose(), b.as_ref());
-    let (eigvals, eigvecs) = symmetric_evd_f64(gram.as_ref());
-    let k = b.ncols();
-    let order: Vec<usize> = (0..k).rev().collect();
-    let s: Vec<f64> = order.iter().map(|&i| eigvals[i].max(0.0).sqrt()).collect();
-    let v = Mat::<f64>::from_fn(k, k, |i, j| eigvecs[(i, order[j])]);
-    let bv = matmul_f64(b.as_ref(), v.as_ref());
-    let (mut u, r) = thin_qr_f64(bv.as_ref());
-    for j in 0..k {
-        if r[(j, j)] < 0.0 {
-            for i in 0..u.nrows() {
-                u[(i, j)] = -u[(i, j)];
-            }
-        }
-    }
-    if wide { (v, s, u) } else { (u, s, v) }
-}
-
-fn all_finite_f64(a: MatRef<'_, f64>) -> bool {
-    (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| a[(i, j)].is_finite()))
+fn all_finite<T: LinalgScalar>(a: MatRef<'_, T>) -> bool {
+    (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| a[(i, j)].is_finite_val()))
 }
 
 #[cfg(test)]
@@ -824,8 +700,8 @@ mod tests {
             );
             for (u, s, v) in [
                 thin_svd_f64(a.as_ref()),
-                svd_via_qr_f64(a.as_ref()).unwrap(),
-                svd_via_gram_f64(a.as_ref()),
+                svd_via_qr(a.as_ref(), Par::Seq).unwrap(),
+                svd_via_gram(a.as_ref(), Par::Seq),
             ] {
                 let us = Mat::from_fn(m, k, |i, j| u[(i, j)] * s[j]);
                 assert!((matmul_f64(us.as_ref(), v.transpose()) - &a).norm_max() < 1e-10);

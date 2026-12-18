@@ -585,10 +585,12 @@ impl BosonSampler {
             // Compute unique Laplace cofactors `cofactors_unique[0..p]` and their
             // Glynn L1 magnitudes using whichever side has smaller mixed-radix cost.
             simultaneous_laplace_permanents_compressed(
-                &sc.u_sub,
-                &sc.row_mults,
-                &sc.col_mults,
-                k,
+                &CompressedSubmatrix {
+                    data: &sc.u_sub,
+                    row_mults: &sc.row_mults,
+                    col_mults: &sc.col_mults,
+                    order: k,
+                },
                 &mut sc.cofactors_unique[..p],
                 &mut sc.cofactors_l1[..p],
                 &mut sc.laplace,
@@ -1058,27 +1060,38 @@ fn glynn_permanent_compressed(
     Ok((sum * scale, l1 * scale))
 }
 
+/// Multiplicity-compressed rectangular submatrix for simultaneous Laplace
+/// permanent cofactor evaluation.
+struct CompressedSubmatrix<'a> {
+    data: &'a [C64],
+    row_mults: &'a [usize],
+    col_mults: &'a [usize],
+    order: usize,
+}
+
 /// Simultaneous computation of all `p` unique `(k-1) × (k-1)` Laplace
-/// cofactors of the compressed `q × p` matrix `u_sub` (with row multiplicities
-/// `row_mults` summing to `k - 1` and column multiplicities `col_mults`
-/// summing to `k`, where `p >= 2` and `k >= 2`):
+/// cofactors of the compressed `q × p` matrix `sub.data` (with row
+/// multiplicities `sub.row_mults` summing to `k - 1` and column multiplicities
+/// `sub.col_mults` summing to `k`, where `p >= 2` and `k >= 2`):
 ///
 /// `out[u] = perm(B[:, [k] \ {col_in_group_u}])`, and `out_l1[u]` stores the
 /// corresponding Glynn L1 term magnitude for numerical cancellation checks.
 ///
 /// Automatically compares the mixed-radix Gray-code cost along rows vs along
 /// transposed columns and executes the cheaper direction.
-#[allow(clippy::too_many_arguments)]
 fn simultaneous_laplace_permanents_compressed(
-    u_sub: &[C64],
-    row_mults: &[usize],
-    col_mults: &[usize],
-    k: usize,
+    sub: &CompressedSubmatrix<'_>,
     out: &mut [C64],
     out_l1: &mut [f64],
     scratch: &mut LaplaceScratch,
     par_single: bool,
 ) -> Result<(), Error> {
+    let CompressedSubmatrix {
+        data: u_sub,
+        row_mults,
+        col_mults,
+        order: k,
+    } = *sub;
     let q = row_mults.len();
     let p = col_mults.len();
     debug_assert!(k >= 2 && p >= 2 && q >= 1);
@@ -1729,10 +1742,12 @@ mod tests {
             let mut got_l1 = vec![0.0f64; p];
             let mut laplace_sc = LaplaceScratch::default();
             simultaneous_laplace_permanents_compressed(
-                &u_sub,
-                row_m,
-                col_m,
-                k,
+                &CompressedSubmatrix {
+                    data: &u_sub,
+                    row_mults: row_m,
+                    col_mults: col_m,
+                    order: k,
+                },
                 &mut got,
                 &mut got_l1,
                 &mut laplace_sc,
@@ -2016,10 +2031,12 @@ mod tests {
         let mut laplace_sc = LaplaceScratch::default();
         assert!(
             simultaneous_laplace_permanents_compressed(
-                &u_huge,
-                &huge_rows,
-                &huge_cols,
-                65,
+                &CompressedSubmatrix {
+                    data: &u_huge,
+                    row_mults: &huge_rows,
+                    col_mults: &huge_cols,
+                    order: 65,
+                },
                 &mut out,
                 &mut out_l1,
                 &mut laplace_sc,

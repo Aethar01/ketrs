@@ -12,12 +12,12 @@
 //! Krylov or Lanczos recurrence, which runs on the GPU as for dense MPS.
 
 use super::{
-    ApplyScratch, BufferPool, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, MIN_SPLIT_K, PushBytes,
-    Scratch, TARGET_GROUPS, bytes_of, compute_barrier, copy, ensure, evolve, groups, lowest_within,
+    ApplyScratch, BufferPool, COMPLEX, DeviceOp, LANCZOS_BYTES, MAX_GROUPS, MIN_SPLIT_K, Scratch,
+    TARGET_GROUPS, compute_barrier, ensure, evolve, groups, lowest_within, push_mix_entry,
     read_complex, upload,
 };
 use crate::error::Error;
-use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel};
+use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel, PushBuf, slice_as_bytes};
 use crate::mps::Mps;
 use crate::mps::blocks::{BlockEnv, BlockOp, EnvLayout, Layout, Plan, Side, SiteBlocks};
 use crate::mps::charges::{Charges, Sectors};
@@ -200,11 +200,7 @@ impl Tables {
             .filter(|s| s.rows > 0 && s.cols > 0 && !s.entries.is_empty())
         {
             for &(f, y, y_row) in &s.entries {
-                self.0.extend_from_slice(&f.re.to_le_bytes());
-                self.0.extend_from_slice(&f.im.to_le_bytes());
-                self.u32(y);
-                self.u32(y_row);
-                self.0.extend_from_slice(&[0; 8]);
+                push_mix_entry(&mut self.0, f, y, y_row);
             }
         }
         let chunks = self.align();
@@ -271,24 +267,26 @@ fn record_products(
         if count == 0 {
             continue;
         }
-        let mut push = Vec::with_capacity(56);
-        for addr in [a, b, dst, base + g.tasks, base + tiles] {
-            push.extend_from_slice(&addr.to_le_bytes());
-        }
-        push.extend_from_slice(&count.to_le_bytes());
-        push.extend_from_slice(&flags.to_le_bytes());
-        push.extend_from_slice(&splits.to_le_bytes());
-        push.extend_from_slice(&c_split.to_le_bytes());
+        let push = PushBuf::new()
+            .u64(a)
+            .u64(b)
+            .u64(dst)
+            .u64(base + g.tasks)
+            .u64(base + tiles)
+            .u32(count)
+            .u32(flags)
+            .u32(splits)
+            .u32(c_split);
         let x = count.min(MAX_GROUPS);
-        ctx.mps_dispatch(cmd, kernel, &push, [x, count.div_ceil(x), 1]);
+        ctx.mps_dispatch(cmd, kernel, push.bytes(), [x, count.div_ceil(x), 1]);
     }
     if use_split {
         compute_barrier(ctx, cmd);
-        let push = PushBytes::default()
-            .addr(dst)
-            .addr(c)
+        let push = PushBuf::new()
+            .u64(dst)
+            .u64(c)
             .u32s(&[g.out_len, g.splits, g.out_len]);
-        ctx.mps_dispatch(cmd, MpsKernel::Sum, &push.0, [groups(g.out_len), 1, 1]);
+        ctx.mps_dispatch(cmd, MpsKernel::Sum, push.bytes(), [groups(g.out_len), 1, 1]);
     }
 }
 
@@ -297,16 +295,18 @@ fn record_mix(ctx: &GpuContext, cmd: vk::CommandBuffer, base: u64, m: Mixing, y:
     if m.chunk_count == 0 {
         return;
     }
-    let mut push = Vec::with_capacity(44);
-    for addr in [y, z, base + m.segments, base + m.entries, base + m.chunks] {
-        push.extend_from_slice(&addr.to_le_bytes());
-    }
-    push.extend_from_slice(&m.chunk_count.to_le_bytes());
+    let push = PushBuf::new()
+        .u64(y)
+        .u64(z)
+        .u64(base + m.segments)
+        .u64(base + m.entries)
+        .u64(base + m.chunks)
+        .u32(m.chunk_count);
     let x = m.chunk_count.min(MAX_GROUPS);
     ctx.mps_dispatch(
         cmd,
         MpsKernel::BlockMix,
-        &push,
+        push.bytes(),
         [x, m.chunk_count.div_ceil(x), 1],
     );
 }
@@ -349,7 +349,7 @@ impl GpuBlockSweep {
         let boundary = |side: Side, bond: &Sectors| -> Result<DeviceBlockEnv, Error> {
             Ok(DeviceBlockEnv {
                 layout: EnvLayout::boundary(side, bond, &sym.charges),
-                buffer: upload(ctx, bytes_of(&one))?,
+                buffer: upload(ctx, slice_as_bytes(&one))?,
             })
         };
         let mut left: Vec<Option<DeviceBlockEnv>> = (0..n).map(|_| None).collect();
@@ -475,16 +475,16 @@ impl GpuBlockSweep {
         ];
         tables.align();
         let site_at = tables.0.len() as u64;
-        tables.0.extend_from_slice(bytes_of(site));
+        tables.0.extend_from_slice(slice_as_bytes(site));
 
         let mut guard = self.blocks.lock().expect("GPU scratch lock");
         let s = &mut *guard;
         let bytes = tables.0.len() as u64;
         let staging = ensure(ctx, &mut s.staging, bytes, Memory::Upload)?;
         staging.write(&tables.0);
-        let staging = staging.buffer;
+        let staging = staging.buffer();
         let device = ensure(ctx, &mut s.update_tables, bytes, Memory::Device)?;
-        let (device, base) = (device.buffer, device.device_address());
+        let (device, base) = (device.buffer(), device.device_address());
         let x = ensure(
             ctx,
             &mut s.first,
@@ -514,22 +514,18 @@ impl GpuBlockSweep {
         };
         let a = base + site_at;
         let out = target.device_address();
-        let (first_ops, last_ops) = match side {
-            // x = L_s A, then L' += A† y.
-            Side::Left => ((env, a, x), (a, y, out)),
-            // x = R_t A†, then R'ᵀ += A y.
-            Side::Right => ((env, a, x), (a, y, out)),
-        };
+        // Left: x = L_s A, then L' += A† y; Right: x = R_t A†, then R'ᵀ += A y.
+        let (first_ops, last_ops) = ((env, a, x), (a, y, out));
         let (first_flags, last_flags) = match side {
             Side::Left => (0, CONJ_A | ADD),
             Side::Right => (CONJ_B, ADD),
         };
         ctx.submit(|cmd| {
-            copy(ctx, cmd, staging, device, bytes);
+            ctx.cmd_copy_buffer(cmd, staging, device, bytes);
             // SAFETY: recording; the buffer holds `out_bytes`.
             unsafe {
                 ctx.device
-                    .cmd_fill_buffer(cmd, target.buffer, 0, out_bytes, 0)
+                    .cmd_fill_buffer(cmd, target.buffer(), 0, out_bytes, 0)
             };
             compute_barrier(ctx, cmd);
             record_products(ctx, cmd, base, first, first_ops, first_flags, first_parts);
@@ -562,13 +558,15 @@ impl GpuBlockSweep {
         );
         GpuBlockOp::new(
             self,
-            left,
-            right,
-            plan,
-            SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
-            &sym.charges,
-            i,
-            SMALL_BLOCK_FLOPS,
+            BlockOpSpec {
+                left,
+                right,
+                plan,
+                sites: SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
+                charges: &sym.charges,
+                q: i,
+                cpu_flop_threshold: SMALL_BLOCK_FLOPS,
+            },
         )
     }
 
@@ -584,13 +582,15 @@ impl GpuBlockSweep {
         let plan = Plan::one_site(&left.layout, &right.layout, &mpo.sites[i], &sym.charges, i);
         GpuBlockOp::new(
             self,
-            left,
-            right,
-            plan,
-            SmallSites::One(&mpo.sites[i]),
-            &sym.charges,
-            i,
-            SMALL_BLOCK_FLOPS,
+            BlockOpSpec {
+                left,
+                right,
+                plan,
+                sites: SmallSites::One(&mpo.sites[i]),
+                charges: &sym.charges,
+                q: i,
+                cpu_flop_threshold: SMALL_BLOCK_FLOPS,
+            },
         )
     }
 
@@ -609,9 +609,11 @@ impl GpuBlockSweep {
         let bytes = (len.max(1) as u64) * COMPLEX;
         let mut guard = self.scratch.lock().expect("GPU scratch lock");
         let down = ensure(&self.ctx, &mut guard.down, bytes, Memory::Download)?;
-        let dst = down.buffer;
-        self.ctx
-            .submit(|cmd| copy(&self.ctx, cmd, env.buffer.buffer, dst, bytes))?;
+        let dst = down.buffer();
+        self.ctx.submit(|cmd| {
+            self.ctx
+                .cmd_copy_buffer(cmd, env.buffer.buffer(), dst, bytes)
+        })?;
         let data = read_complex(down.mapped(bytes as usize)?, len);
         Ok(BlockEnv {
             layout: env.layout.clone(),
@@ -630,26 +632,20 @@ impl GpuBlockSweep {
         let total = (l_bytes + r_bytes).max(COMPLEX);
         let mut guard = self.scratch.lock().expect("GPU scratch lock");
         let down = ensure(&self.ctx, &mut guard.down, total, Memory::Download)?;
-        let dst = down.buffer;
+        let dst = down.buffer();
         if l_bytes > 0 || r_bytes > 0 {
             self.ctx.submit(|cmd| {
                 if l_bytes > 0 {
-                    let reg = [vk::BufferCopy::default().size(l_bytes)];
-                    // SAFETY: recording; buffers hold the copied range.
-                    unsafe {
-                        self.ctx
-                            .device
-                            .cmd_copy_buffer(cmd, left.buffer.buffer, dst, &reg)
-                    };
+                    self.ctx
+                        .cmd_copy_buffer(cmd, left.buffer.buffer(), dst, l_bytes);
                 }
                 if r_bytes > 0 {
-                    let reg = [vk::BufferCopy::default().dst_offset(l_bytes).size(r_bytes)];
-                    // SAFETY: recording; buffers hold the copied range.
-                    unsafe {
-                        self.ctx
-                            .device
-                            .cmd_copy_buffer(cmd, right.buffer.buffer, dst, &reg)
-                    };
+                    self.ctx.cmd_copy_buffer_at(
+                        cmd,
+                        (right.buffer.buffer(), 0),
+                        (dst, l_bytes),
+                        r_bytes,
+                    );
                 }
             })?;
         }
@@ -959,18 +955,28 @@ enum BlockOpBackend<'a> {
 /// on compact vectors (see [`Layout`]).
 pub(in crate::mps) struct GpuBlockOp<'a>(BlockOpBackend<'a>);
 
+/// Specification for constructing a [`GpuBlockOp`].
+struct BlockOpSpec<'a> {
+    left: &'a DeviceBlockEnv,
+    right: &'a DeviceBlockEnv,
+    plan: Plan,
+    sites: SmallSites<'a>,
+    charges: &'a Charges,
+    q: usize,
+    cpu_flop_threshold: usize,
+}
+
 impl<'a> GpuBlockOp<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        sweep: &'a GpuBlockSweep,
-        left: &DeviceBlockEnv,
-        right: &DeviceBlockEnv,
-        plan: Plan,
-        sites: SmallSites<'_>,
-        charges: &Charges,
-        q: usize,
-        cpu_flop_threshold: usize,
-    ) -> Result<Self, Error> {
+    fn new(sweep: &'a GpuBlockSweep, spec: BlockOpSpec<'_>) -> Result<Self, Error> {
+        let BlockOpSpec {
+            left,
+            right,
+            plan,
+            sites,
+            charges,
+            q,
+            cpu_flop_threshold,
+        } = spec;
         let rows = &plan.layout.rows;
         let mut first = Vec::with_capacity(rows.len());
         for (rb, &(s, d, offset, width)) in rows.iter().enumerate() {
@@ -1140,9 +1146,9 @@ impl DeviceOp for GpuBlockOpInner<'_> {
                 let b = &mut *guard;
                 let staging = ensure(ctx, &mut b.staging, bytes, Memory::Upload)?;
                 staging.write(table_bytes);
-                let staging_buf = staging.buffer;
+                let staging_buf = staging.buffer();
                 let device = ensure(ctx, &mut b.op_tables, bytes, Memory::Device)?;
-                let (device_buf, base) = (device.buffer, device.device_address());
+                let (device_buf, base) = (device.buffer(), device.device_address());
                 (base, Some((staging_buf, device_buf, bytes)))
             }
         } else {
@@ -1161,7 +1167,7 @@ impl DeviceOp for GpuBlockOpInner<'_> {
             (self.z_len.max(1) as u64) * COMPLEX,
             Memory::Device,
         )?;
-        let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
+        let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer());
         let parts_elems = [self.first, self.last]
             .into_iter()
             .filter(|g| g.splits > 1)
@@ -1253,6 +1259,7 @@ impl LinearOperator<C64> for GpuBlockOp<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::BlockOpSpec;
     use crate::gpu::GpuContext;
     use crate::mps::envs::{Envs, Op};
     use crate::mps::{Charge, DmrgOptions, Mps, MpsOptions};
@@ -1415,7 +1422,7 @@ mod tests {
             .with_charges(&charges)
             .unwrap();
         let mut cpu = start.clone();
-        let mut gpu = start.clone();
+        let mut gpu = start;
         gpu.set_gpu(Some(ctx)).unwrap();
         cpu.tdvp(&h, 0.8, 6).unwrap();
         gpu.tdvp(&h, 0.8, 6).unwrap();
@@ -1439,8 +1446,8 @@ mod tests {
     fn bgemm_split_k_and_mixed_tiles_match_cpu() {
         let Some(ctx) = gpu() else { return };
         use super::{
-            COMPLEX, Memory, Product, Tables, bytes_of, compute_barrier, copy, ensure,
-            read_complex, record_products, upload,
+            COMPLEX, Memory, Product, Tables, compute_barrier, ensure, read_complex,
+            record_products, slice_as_bytes, upload,
         };
         // Two products in one grouped dispatch: one small (8×8 tiles) and one
         // large (16×16 tiles), with long k so split-K activates (splits > 1).
@@ -1498,15 +1505,15 @@ mod tests {
             "expected both 8×8 and 16×16 tiles"
         );
 
-        let a_buf = upload(&ctx, bytes_of(&a_data)).unwrap();
-        let b_buf = upload(&ctx, bytes_of(&b_data)).unwrap();
+        let a_buf = upload(&ctx, slice_as_bytes(&a_data)).unwrap();
+        let b_buf = upload(&ctx, slice_as_bytes(&b_data)).unwrap();
         let t_buf = upload(&ctx, &tables.0).unwrap();
         let mut c_slot = None;
         let mut parts_slot = None;
         let mut down_slot = None;
         let c_bytes = out_len as u64 * COMPLEX;
         let c_buf = ensure(&ctx, &mut c_slot, c_bytes, Memory::Device).unwrap();
-        let (c_handle, c_addr) = (c_buf.buffer, c_buf.device_address());
+        let (c_handle, c_addr) = (c_buf.buffer(), c_buf.device_address());
         let parts_addr = ensure(
             &ctx,
             &mut parts_slot,
@@ -1516,7 +1523,7 @@ mod tests {
         .unwrap()
         .device_address();
         let down_buf = ensure(&ctx, &mut down_slot, c_bytes, Memory::Download).unwrap();
-        let down_handle = down_buf.buffer;
+        let down_handle = down_buf.buffer();
         ctx.submit(|cmd| {
             record_products(
                 &ctx,
@@ -1528,7 +1535,7 @@ mod tests {
                 Some(parts_addr),
             );
             compute_barrier(&ctx, cmd);
-            copy(&ctx, cmd, c_handle, down_handle, c_bytes);
+            ctx.cmd_copy_buffer(cmd, c_handle, down_handle, c_bytes);
         })
         .unwrap();
         let got = read_complex(down_buf.mapped(c_bytes as usize).unwrap(), out_len);
@@ -1616,13 +1623,15 @@ mod tests {
                     );
                     let small = GpuBlockOp::new(
                         sweep,
-                        left,
-                        right,
-                        plan,
-                        SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
-                        &sym.charges,
-                        i,
-                        usize::MAX,
+                        BlockOpSpec {
+                            left,
+                            right,
+                            plan,
+                            sites: SmallSites::Two(&mpo.sites[i], &mpo.sites[i + 1]),
+                            charges: &sym.charges,
+                            q: i,
+                            cpu_flop_threshold: usize::MAX,
+                        },
                     )
                     .unwrap();
                     (
@@ -1637,13 +1646,15 @@ mod tests {
                         Plan::one_site(&left.layout, &right.layout, &mpo.sites[i], &sym.charges, i);
                     let small = GpuBlockOp::new(
                         sweep,
-                        left,
-                        right,
-                        plan,
-                        SmallSites::One(&mpo.sites[i]),
-                        &sym.charges,
-                        i,
-                        usize::MAX,
+                        BlockOpSpec {
+                            left,
+                            right,
+                            plan,
+                            sites: SmallSites::One(&mpo.sites[i]),
+                            charges: &sym.charges,
+                            q: i,
+                            cpu_flop_threshold: usize::MAX,
+                        },
                     )
                     .unwrap();
                     (

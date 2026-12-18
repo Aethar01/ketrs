@@ -5,10 +5,11 @@ use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
 
 /// The state a mode starts in.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub enum ModeState {
     /// The vacuum `|0⟩`.
+    #[default]
     Vacuum,
     /// The Fock state `|n⟩`.
     Fock(usize),
@@ -143,8 +144,6 @@ impl ModeState {
 
     /// The first `cutoff` Fock amplitudes of a pure state, or `None` for a
     /// mixed one. The vector is truncated, not renormalised.
-    // Used by the test reference now and by the Fock engines (M2).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fock_amplitudes(&self, cutoff: usize) -> Option<Vec<C64>> {
         let mut c = vec![C64::new(0.0, 0.0); cutoff];
         if cutoff == 0 {
@@ -163,7 +162,9 @@ impl ModeState {
                     c[*n] = C64::new(1.0, 0.0);
                 }
             }
-            ModeState::Coherent { r, phi } => coherent(C64::from_polar(*r, *phi), &mut c),
+            ModeState::Coherent { r, phi } => {
+                coherent_amplitudes_into(C64::from_polar(*r, *phi), &mut c)
+            }
             ModeState::Squeezed { r, phi } => {
                 let ratio = -C64::from_polar(r.tanh(), *phi);
                 c[0] = C64::new(1.0 / r.cosh().sqrt(), 0.0);
@@ -173,7 +174,7 @@ impl ModeState {
                 }
             }
             ModeState::Cat { r, phi, parity } => {
-                coherent(C64::from_polar(*r, *phi), &mut c);
+                coherent_amplitudes_into(C64::from_polar(*r, *phi), &mut c);
                 let rel = C64::from_polar(1.0, PI * parity);
                 let norm = 1.0 / cat_norm_sqr(*r, *parity).sqrt();
                 for (n, a) in c.iter_mut().enumerate() {
@@ -229,7 +230,6 @@ pub(crate) fn gkp_peaks(epsilon: f64, theta: f64, phi: f64, tol: f64) -> (f64, V
     (r_sq, peaks)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn gkp_fock_amplitudes(epsilon: f64, theta: f64, phi: f64, c: &mut [C64]) {
     let d = c.len();
     if d == 0 {
@@ -298,13 +298,40 @@ fn gkp_fock_amplitudes(epsilon: f64, theta: f64, phi: f64, c: &mut [C64]) {
     }
 }
 
-/// Coherent-state amplitudes `e^{−|α|²/2} αⁿ/√n!` into `c`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn coherent(alpha: C64, c: &mut [C64]) {
-    c[0] = C64::new((-alpha.norm_sqr() / 2.0).exp(), 0.0);
-    for n in 1..c.len() {
-        c[n] = c[n - 1] * alpha / (n as f64).sqrt();
+/// Fill `out` with coherent-state amplitudes `⟨n|α⟩ = e^{−|α|²/2} αⁿ / √n!`.
+pub(crate) fn coherent_amplitudes_into(alpha: C64, out: &mut [C64]) {
+    if out.is_empty() {
+        return;
     }
+    out[0] = C64::new((-0.5 * alpha.norm_sqr()).exp(), 0.0);
+    for n in 1..out.len() {
+        out[n] = out[n - 1] * alpha / (n as f64).sqrt();
+    }
+}
+
+/// Fill `out` with coherent-state amplitudes `⟨n|α⟩ = e^{−|α|²/2} αⁿ / √n!`
+/// using a precomputed `inv_sqrt` table (`inv_sqrt[n] = 1 / √n` for `n >= 1`).
+pub(crate) fn coherent_amplitudes_into_with_inv_sqrt(
+    alpha: C64,
+    out: &mut [C64],
+    inv_sqrt: &[f64],
+) {
+    if out.is_empty() {
+        return;
+    }
+    debug_assert!(inv_sqrt.len() >= out.len());
+    out[0] = C64::new((-0.5 * alpha.norm_sqr()).exp(), 0.0);
+    for n in 1..out.len() {
+        out[n] = out[n - 1] * alpha * inv_sqrt[n];
+    }
+}
+
+/// Allocate the `cutoff`-element coherent-state amplitude vector
+/// `⟨n|α⟩ = e^{−|α|²/2} αⁿ / √n!`.
+pub(crate) fn coherent_amplitudes(alpha: C64, cutoff: usize) -> Vec<C64> {
+    let mut out = vec![C64::new(0.0, 0.0); cutoff];
+    coherent_amplitudes_into(alpha, &mut out);
+    out
 }
 
 /// `‖ |α⟩ + e^{iπp}|−α⟩ ‖²`, which depends only on `|α|`.

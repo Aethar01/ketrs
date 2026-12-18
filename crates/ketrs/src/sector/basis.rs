@@ -12,7 +12,31 @@
 use crate::error::Error;
 use std::collections::HashMap;
 
-const INVALID: usize = usize::MAX;
+/// Compact optional sector offset (`usize::MAX` denotes an empty high half)
+/// so the `2^(n/2)` high-half lookup table stays one word per entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BasisIndex(usize);
+
+impl BasisIndex {
+    const NONE: Self = Self(usize::MAX);
+
+    #[inline]
+    fn some(offset: usize) -> Self {
+        debug_assert_ne!(offset, usize::MAX);
+        Self(offset)
+    }
+
+    #[inline]
+    fn get(self) -> Option<usize> {
+        (self.0 != usize::MAX).then_some(self.0)
+    }
+
+    #[inline]
+    fn unwrap_present(self) -> usize {
+        debug_assert_ne!(self.0, usize::MAX);
+        self.0
+    }
+}
 
 /// The basis states of `n_qubits` qubits whose Hamming weight on each
 /// constraint's qubits equals that constraint's weight. Qubits in no
@@ -26,9 +50,9 @@ pub struct SectorBasis {
     /// `(qubit mask, weight)` per constraint.
     constraints: Vec<(usize, usize)>,
     low_bits: usize,
-    /// Position of each high half's first state, or [`INVALID`] if no low
-    /// half completes it.
-    offset: Vec<usize>,
+    /// Position of each high half's first state, or [`BasisIndex::NONE`] if no
+    /// low half completes it.
+    offset: Vec<BasisIndex>,
     /// Weight class each high half needs from its low half.
     high_class: Vec<u32>,
     /// Weight class of each low half.
@@ -101,7 +125,7 @@ impl SectorBasis {
 
         // Each high half needs the remaining weight from its low half.
         let n_high = 1usize << (n_qubits - low_bits);
-        let mut offset = vec![INVALID; n_high];
+        let mut offset = vec![BasisIndex::NONE; n_high];
         let mut high_class = vec![0u32; n_high];
         let mut segments = Vec::new();
         let mut dim = 0usize;
@@ -113,7 +137,7 @@ impl SectorBasis {
                 .map(|(&(_, w), &got)| (w as u8).checked_sub(got))
                 .collect();
             if let Some(id) = need.and_then(|need| class_id.get(&need)) {
-                offset[h] = dim;
+                offset[h] = BasisIndex::some(dim);
                 high_class[h] = *id;
                 segments.push((h, dim));
                 dim += classes[*id as usize].len();
@@ -156,15 +180,15 @@ impl SectorBasis {
     /// The position of basis state `j` in the sector, if it is in it.
     pub fn index(&self, j: usize) -> Option<usize> {
         let (h, l) = (j >> self.low_bits, j & ((1 << self.low_bits) - 1));
-        let start = *self.offset.get(h)?;
-        (start != INVALID && self.low_class[l] == self.high_class[h])
-            .then(|| start + self.rank[l] as usize)
+        let start = self.offset.get(h)?.get()?;
+        (self.low_class[l] == self.high_class[h]).then(|| start + self.rank[l] as usize)
     }
 
     /// [`index`](Self::index) for a state known to be in the sector.
     #[inline]
-    pub(crate) fn index_unchecked(&self, j: usize) -> usize {
-        self.offset[j >> self.low_bits] + self.rank[j & ((1 << self.low_bits) - 1)] as usize
+    pub(super) fn index_unchecked(&self, j: usize) -> usize {
+        self.offset[j >> self.low_bits].unwrap_present()
+            + self.rank[j & ((1 << self.low_bits) - 1)] as usize
     }
 
     /// The basis state at `position` in the sector.
@@ -185,7 +209,7 @@ impl SectorBasis {
     /// Whether every change from local configuration `c` to `r` of `qubits`
     /// keeps all constraint weights, i.e. a matrix entry `(r, c)` is
     /// allowed. Bit `t` of `r` and `c` is the value of `qubits[t]`.
-    pub(crate) fn allows(&self, qubits: &[usize], r: usize, c: usize) -> bool {
+    pub(super) fn allows(&self, qubits: &[usize], r: usize, c: usize) -> bool {
         let spread = |local: usize| {
             qubits
                 .iter()
@@ -200,7 +224,7 @@ impl SectorBasis {
 
     /// The sector's states in order, one segment per high half: each item is
     /// `(first position, the states)`.
-    pub(crate) fn segments(&self) -> impl Iterator<Item = (usize, SegmentStates<'_>)> + '_ {
+    pub(super) fn segments(&self) -> impl Iterator<Item = (usize, SegmentStates<'_>)> + '_ {
         self.segments.iter().map(move |&(h, start)| {
             let lows = &self.classes[self.high_class[h] as usize];
             (
@@ -214,53 +238,53 @@ impl SectorBasis {
     }
 
     #[inline]
-    pub(crate) fn low_bits(&self) -> usize {
+    pub(super) fn low_bits(&self) -> usize {
         self.low_bits
     }
 
     #[inline]
-    pub(crate) fn low_class(&self) -> &[u32] {
+    pub(super) fn low_class(&self) -> &[u32] {
         &self.low_class
     }
 
     #[inline]
-    pub(crate) fn rank(&self) -> &[u32] {
+    pub(super) fn rank(&self) -> &[u32] {
         &self.rank
     }
 
     /// `(offset, required low class)` for high half `h`, or `None` if `h` has
     /// no states in the sector.
     #[inline]
-    pub(crate) fn high_info(&self, h: usize) -> Option<(usize, u32)> {
-        let start = *self.offset.get(h)?;
-        (start != INVALID).then(|| (start, self.high_class[h]))
+    pub(super) fn high_info(&self, h: usize) -> Option<(usize, u32)> {
+        let start = self.offset.get(h)?.get()?;
+        Some((start, self.high_class[h]))
     }
 
     /// `(first sector position, allowed low halves)` for high half `h`, if
     /// `h` has any states in the sector.
     #[inline]
-    pub(crate) fn segment_for_high(&self, h: usize) -> Option<(usize, &[u32])> {
+    pub(super) fn segment_for_high(&self, h: usize) -> Option<(usize, &[u32])> {
         let (start, class) = self.high_info(h)?;
         Some((start, &self.classes[class as usize]))
     }
 
     #[inline]
-    pub(crate) fn n_segments(&self) -> usize {
+    pub(super) fn n_segments(&self) -> usize {
         self.segments.len()
     }
 
     #[inline]
-    pub(crate) fn segment_start(&self, seg_idx: usize) -> usize {
+    pub(super) fn segment_start(&self, seg_idx: usize) -> usize {
         self.segments[seg_idx].1
     }
 
     #[inline]
-    pub(crate) fn segment_high(&self, seg_idx: usize) -> usize {
+    pub(super) fn segment_high(&self, seg_idx: usize) -> usize {
         self.segments[seg_idx].0
     }
 
     #[inline]
-    pub(crate) fn segment(&self, seg_idx: usize) -> (usize, SegmentStates<'_>) {
+    pub(super) fn segment(&self, seg_idx: usize) -> (usize, SegmentStates<'_>) {
         let (h, start) = self.segments[seg_idx];
         let lows = &self.classes[self.high_class[h] as usize];
         (
@@ -276,22 +300,22 @@ impl SectorBasis {
 /// The basis states of one segment: a fixed high half with each allowed low
 /// half.
 #[derive(Clone, Copy)]
-pub(crate) struct SegmentStates<'a> {
+pub(super) struct SegmentStates<'a> {
     high: usize,
     lows: &'a [u32],
 }
 
 impl<'a> SegmentStates<'a> {
-    pub(crate) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.lows.len()
     }
 
     #[inline]
-    pub(crate) fn lows(&self) -> &'a [u32] {
+    pub(super) fn lows(&self) -> &'a [u32] {
         self.lows
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = usize> + 'a {
+    pub(super) fn iter(self) -> impl Iterator<Item = usize> + 'a {
         let high = self.high;
         self.lows.iter().map(move |&l| high | l as usize)
     }

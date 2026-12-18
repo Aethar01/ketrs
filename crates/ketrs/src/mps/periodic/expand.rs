@@ -14,12 +14,12 @@
 
 use super::PeriodicMps;
 use super::symmetric::PeriodicSiteBlocks;
+use crate::mps::Tensor;
 use crate::mps::dmrg::{Env, left_operator, right_operator};
-use crate::mps::expand::complement;
-use crate::mps::linalg::matmul;
+use crate::mps::expand::{complement, pad_left, pad_right};
+use crate::mps::linalg::matmul_seq;
 use crate::mps::mpo::{Mpo, left_keyed, right_keyed};
-use crate::mps::symmetric_expand::{Chain, Piece, Placement, chain_step};
-use crate::mps::{Tensor, ZERO};
+use crate::mps::symmetric_expand::{Chain, ChainStep, Piece, Placement, chain_step};
 use faer::Mat;
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
@@ -98,7 +98,10 @@ impl PeriodicMps {
                             blocks: channels
                                 .par_iter()
                                 .map(|ya| {
-                                    matmul(expanded.as_right_matrix().conjugate(), ya.transpose())
+                                    matmul_seq(
+                                        expanded.as_right_matrix().conjugate(),
+                                        ya.transpose(),
+                                    )
                                 })
                                 .collect(),
                         };
@@ -115,7 +118,9 @@ impl PeriodicMps {
                 env = Env {
                     blocks: channels
                         .par_iter()
-                        .map(|ya| matmul(expanded.as_right_matrix().conjugate(), ya.transpose()))
+                        .map(|ya| {
+                            matmul_seq(expanded.as_right_matrix().conjugate(), ya.transpose())
+                        })
                         .collect(),
                 };
             }
@@ -138,7 +143,6 @@ impl PeriodicMps {
     ///
     /// Requires `win_sites[0..L-1]` to already be left-orthonormal (as produced
     /// by `canonicalise_window_right`).
-    #[allow(clippy::needless_range_loop)]
     pub(super) fn expand_window_left(&mut self, win_sites: &[usize], mpo: &Mpo) -> usize {
         let l_win = win_sites.len();
         if l_win < 3 {
@@ -161,8 +165,7 @@ impl PeriodicMps {
         };
         let mut added = 0usize;
         let mut total_added = 0usize;
-        for pos in 0..=max_pos {
-            let q = win_sites[pos];
+        for (pos, (&q, w_site)) in win_sites[..=max_pos].iter().zip(&mpo.sites).enumerate() {
             let ket = &self.tensors[q];
             let (l, r) = (ket.left + added, ket.right);
             let padded = if added > 0 {
@@ -178,7 +181,7 @@ impl PeriodicMps {
                 added = 0;
                 break;
             }
-            let channels = left_operator(&env, ket, &mpo.sites[pos]);
+            let channels = left_operator(&env, ket, w_site);
             let k = if room == 0 {
                 0
             } else {
@@ -205,7 +208,9 @@ impl PeriodicMps {
                         env = Env {
                             blocks: channels
                                 .par_iter()
-                                .map(|yb| matmul(expanded.as_left_matrix().adjoint(), yb.as_ref()))
+                                .map(|yb| {
+                                    matmul_seq(expanded.as_left_matrix().adjoint(), yb.as_ref())
+                                })
                                 .collect(),
                         };
                     }
@@ -221,7 +226,7 @@ impl PeriodicMps {
                 env = Env {
                     blocks: channels
                         .par_iter()
-                        .map(|yb| matmul(expanded.as_left_matrix().adjoint(), yb.as_ref()))
+                        .map(|yb| matmul_seq(expanded.as_left_matrix().adjoint(), yb.as_ref()))
                         .collect(),
                 };
             }
@@ -296,7 +301,7 @@ impl PeriodicMps {
                                 continue;
                             };
                             debug_assert_eq!(*tb, t_bra);
-                            acc += faer::Scale(f) * matmul(blk, r.transpose());
+                            acc += faer::Scale(f) * matmul_seq(blk, r.transpose());
                             any = true;
                         }
                         any.then_some(Piece {
@@ -310,12 +315,14 @@ impl PeriodicMps {
             let index = |p: usize, b: usize, j: usize| p * dim + bra_right.range(b).start + j;
             let cols = sym.group_cols(bra_right, q);
             let (sectors, placement, grown, next) = chain_step(
-                &bond,
-                &deltas[pos],
-                &charges,
-                cols,
-                padded.as_right_matrix(),
-                room,
+                ChainStep {
+                    bond: &bond,
+                    deltas: &deltas[pos],
+                    charges: &charges,
+                    cols,
+                    basis: padded.as_right_matrix(),
+                    room,
+                },
                 index,
                 pieces,
             );
@@ -398,7 +405,7 @@ impl PeriodicMps {
                                 continue;
                             };
                             debug_assert_eq!(*sb, s_bra);
-                            acc += faer::Scale(f) * matmul(blk.transpose(), l.transpose());
+                            acc += faer::Scale(f) * matmul_seq(blk.transpose(), l.transpose());
                             any = true;
                         }
                         any.then_some(Piece {
@@ -412,12 +419,14 @@ impl PeriodicMps {
             let index = |p: usize, b: usize, j: usize| (bra_left.range(b).start + j) * 2 + p;
             let cols = sym.group_rows(bra_left, q);
             let (sectors, placement, grown, next) = chain_step(
-                &bond,
-                &deltas[pos + 1],
-                &charges,
-                cols,
-                padded.as_left_matrix().transpose(),
-                room,
+                ChainStep {
+                    bond: &bond,
+                    deltas: &deltas[pos + 1],
+                    charges: &charges,
+                    cols,
+                    basis: padded.as_left_matrix().transpose(),
+                    room,
+                },
                 index,
                 pieces,
             );
@@ -433,28 +442,5 @@ impl PeriodicMps {
             self.tensors[q_next] = p.left(&self.tensors[q_next]);
         }
         total_added
-    }
-}
-
-fn pad_left(t: &Tensor, left: usize) -> Tensor {
-    let mut data = t.data.clone();
-    data.resize(left * 2 * t.right, ZERO);
-    Tensor {
-        left,
-        right: t.right,
-        data,
-    }
-}
-
-fn pad_right(t: &Tensor, right: usize) -> Tensor {
-    let mut data = vec![ZERO; t.left * 2 * right];
-    for lp in 0..t.left * 2 {
-        data[lp * right..lp * right + t.right]
-            .copy_from_slice(&t.data[lp * t.right..(lp + 1) * t.right]);
-    }
-    Tensor {
-        left: t.left,
-        right,
-        data,
     }
 }

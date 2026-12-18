@@ -54,6 +54,7 @@ use crate::gate::Gate;
 use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::statevector::shots::pack;
 use crate::trajectory::{self, Trajectory};
+use crate::util::splitmix64;
 use faer::{Mat, MatRef};
 use num_complex::Complex64 as C64;
 use rand::Rng;
@@ -72,6 +73,10 @@ enum Absorb {
     Left,
     Right,
 }
+
+/// Batched multi-observable expectation values and parameter gradients:
+/// `(values[batch][observable], gradients[batch][observable][param])`.
+pub type ExpectationsGradientBatch = (Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>);
 
 /// Truncation settings for [`Mps`].
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +114,27 @@ impl Tensor {
     /// The tensor as a `left × (2·right)` matrix.
     fn as_right_matrix(&self) -> MatRef<'_, C64> {
         MatRef::from_row_major_slice(&self.data, self.left, 2 * self.right)
+    }
+
+    /// The contiguous slice of length `right` for left bond index `l` and
+    /// physical state `p`.
+    #[inline]
+    fn row_slice(&self, l: usize, p: usize) -> &[C64] {
+        &self.data[(2 * l + p) * self.right..][..self.right]
+    }
+
+    /// Mutable slice of length `right` for left bond index `l` and physical
+    /// state `p`.
+    #[inline]
+    fn row_slice_mut(&mut self, l: usize, p: usize) -> &mut [C64] {
+        let start = (2 * l + p) * self.right;
+        &mut self.data[start..start + self.right]
+    }
+
+    /// Single tensor entry `(l, p, r)`.
+    #[inline]
+    fn entry(&self, l: usize, p: usize, r: usize) -> C64 {
+        self.data[(2 * l + p) * self.right + r]
     }
 
     fn from_matrix(m: MatRef<'_, C64>, left: usize, right: usize) -> Tensor {
@@ -203,11 +229,9 @@ impl Mps {
         assert!(n_qubits > 0 && bond > 0, "need at least one qubit and bond");
         let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
         let mut uniform = move || {
+            let z = splitmix64(state);
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+            (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
         };
         // Bond q (between q and q+1) can't exceed 2^min(q+1, n-q-1).
         let cap = |q: usize| -> usize {
@@ -235,7 +259,9 @@ impl Mps {
         };
         mps.move_center(0);
         let norm = mps.norm_sqr().sqrt();
-        mps.tensors[0].data.iter_mut().for_each(|a| *a /= norm);
+        if norm > 0.0 {
+            mps.tensors[0].data.iter_mut().for_each(|a| *a /= norm);
+        }
         mps
     }
 
@@ -261,10 +287,6 @@ impl Mps {
             #[cfg(feature = "gpu")]
             gpu: None,
         }
-    }
-
-    fn normalise_center_zero(&mut self) {
-        self.move_center(0);
     }
 
     /// Number of qubits.
@@ -667,11 +689,7 @@ impl Mps {
         for (t, &b) in self.tensors.iter().zip(bits) {
             let p = b as usize;
             row = (0..t.right)
-                .map(|r| {
-                    (0..t.left)
-                        .map(|l| row[l] * t.data[(2 * l + p) * t.right + r])
-                        .sum()
-                })
+                .map(|r| (0..t.left).map(|l| row[l] * t.entry(l, p, r)).sum())
                 .collect();
         }
         row[0]
@@ -688,11 +706,7 @@ impl Mps {
             for (idx, row) in rows.iter().enumerate() {
                 for p in 0..2 {
                     next[idx | p << q] = (0..t.right)
-                        .map(|r| {
-                            (0..t.left)
-                                .map(|l| row[l] * t.data[(2 * l + p) * t.right + r])
-                                .sum()
-                        })
+                        .map(|r| (0..t.left).map(|l| row[l] * t.entry(l, p, r)).sum())
                         .collect();
                 }
             }
@@ -734,6 +748,9 @@ impl Mps {
             });
         }
         let norm = self.norm_sqr();
+        if norm == 0.0 {
+            return Ok(0.0);
+        }
         Ok(observable
             .terms()
             .iter()
@@ -786,20 +803,17 @@ impl Mps {
     pub fn sample_bits(&mut self, shots: usize, rng: &mut impl Rng) -> Vec<Vec<bool>> {
         self.move_center(0);
         let norm = self.norm_sqr();
+        let init_scale = if norm > 0.0 { 1.0 / norm.sqrt() } else { 0.0 };
         (0..shots)
             .map(|_| {
                 // With everything right of the centre right-orthonormal, the
                 // marginal of each next qubit is the norm of the projected row.
-                let mut row = vec![C64::new(1.0 / norm.sqrt(), 0.0)];
+                let mut row = vec![C64::new(init_scale, 0.0)];
                 let mut bits = Vec::with_capacity(self.n_qubits());
                 for t in &self.tensors {
                     let project = |p: usize| -> Vec<C64> {
                         (0..t.right)
-                            .map(|r| {
-                                (0..t.left)
-                                    .map(|l| row[l] * t.data[(2 * l + p) * t.right + r])
-                                    .sum()
-                            })
+                            .map(|r| (0..t.left).map(|l| row[l] * t.entry(l, p, r)).sum())
                             .collect()
                     };
                     let zero = project(0);
@@ -812,8 +826,12 @@ impl Mps {
                         (zero, p0)
                     };
                     bits.push(one_out);
-                    let scale = 1.0 / prob.sqrt();
-                    row = chosen.into_iter().map(|a| a * scale).collect();
+                    row = if prob > 0.0 {
+                        let scale = 1.0 / prob.sqrt();
+                        chosen.into_iter().map(|a| a * scale).collect()
+                    } else {
+                        chosen
+                    };
                 }
                 bits
             })
@@ -823,7 +841,7 @@ impl Mps {
     /// Probability that measuring `qubit` gives 1.
     pub fn probability_one(&mut self, qubit: usize) -> Result<f64, Error> {
         let (one, total) = self.qubit_weights(qubit)?;
-        Ok(one / total)
+        Ok(if total > 0.0 { one / total } else { 0.0 })
     }
 
     /// Measure `qubit`, collapsing the state. Returns the outcome.
@@ -885,7 +903,11 @@ impl Mps {
     /// orthonormal.
     fn project_centre(&mut self, qubit: usize, outcome: bool, one: f64, total: f64) {
         let weight = if outcome { one } else { total - one };
-        let scale = (total / weight).sqrt();
+        let scale = if weight > 0.0 {
+            (total / weight).sqrt()
+        } else {
+            0.0
+        };
         let t = &mut self.tensors[qubit];
         let r = t.right;
         for (i, a) in t.data.iter_mut().enumerate() {
@@ -1012,12 +1034,9 @@ impl Mps {
     fn rdm_1q(&mut self, q: usize) -> [C64; 4] {
         self.move_center(q);
         let t = &self.tensors[q];
-        let r = t.right;
         let (mut r00, mut r11, mut r01) = (0.0, 0.0, ZERO);
         for l in 0..t.left {
-            for k in 0..r {
-                let a0 = t.data[2 * l * r + k];
-                let a1 = t.data[(2 * l + 1) * r + k];
+            for (&a0, &a1) in t.row_slice(l, 0).iter().zip(t.row_slice(l, 1)) {
                 r00 += a0.norm_sqr();
                 r11 += a1.norm_sqr();
                 r01 += a0 * a1.conj();
@@ -1073,22 +1092,24 @@ impl Mps {
             .map(|k| crate::statevector::noise::expectation(k, &rho))
             .collect();
         let idx = crate::statevector::noise::choose_index(&probs, rng);
-        let inv = 1.0 / probs[idx].sqrt();
-        let mut m = [[ZERO; 4]; 4];
-        let perm = |x: usize| {
-            if flipped {
-                ((x & 1) << 1) | (x >> 1)
-            } else {
-                x
+        if probs[idx] > 0.0 {
+            let inv = 1.0 / probs[idx].sqrt();
+            let mut m = [[ZERO; 4]; 4];
+            let perm = |x: usize| {
+                if flipped {
+                    ((x & 1) << 1) | (x >> 1)
+                } else {
+                    x
+                }
+            };
+            for r in 0..4 {
+                for c in 0..4 {
+                    m[perm(r)][perm(c)] = kraus[idx][r * 4 + c] * inv;
+                }
             }
-        };
-        for r in 0..4 {
-            for c in 0..4 {
-                m[perm(r)][perm(c)] = kraus[idx][r * 4 + c] * inv;
-            }
+            let gated = layers::apply_bond_matrix(&theta, &m, right);
+            self.split(lo, gated.as_ref(), Absorb::Right);
         }
-        let gated = layers::apply_bond_matrix(&theta, &m, right);
-        self.split(lo, gated.as_ref(), Absorb::Right);
         for s in lo + 1..hi {
             self.apply_adjacent(s, &SWAP);
         }
@@ -1236,10 +1257,14 @@ impl Trajectory for NoisyMps<'_> {
                             let probs: Vec<f64> =
                                 kraus.iter().map(|k| kraus_prob(k, &rho)).collect();
                             let idx = choose_index(&probs, rng);
-                            let inv = 1.0 / probs[idx].sqrt();
-                            let k = &kraus[idx];
-                            self.state
-                                .apply_1q(q, [[k[0] * inv, k[1] * inv], [k[2] * inv, k[3] * inv]]);
+                            if probs[idx] > 0.0 {
+                                let inv = 1.0 / probs[idx].sqrt();
+                                let k = &kraus[idx];
+                                self.state.apply_1q(
+                                    q,
+                                    [[k[0] * inv, k[1] * inv], [k[2] * inv, k[3] * inv]],
+                                );
+                            }
                         }
                         [q0, q1] => self.state.apply_2q_kraus(q0, q1, kraus, rng),
                         _ => {

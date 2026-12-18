@@ -174,9 +174,15 @@ impl Mps {
         parameters: &[f64],
         observable: &PauliSum,
     ) -> Result<(f64, Vec<f64>), Error> {
-        let (mut vals, mut grads) =
-            self.expectations_gradient(circuit, parameters, &[observable])?;
-        Ok((vals.pop().unwrap(), grads.pop().unwrap()))
+        let (vals, grads) = self.expectations_gradient(circuit, parameters, &[observable])?;
+        let val = vals.into_iter().next().ok_or_else(|| {
+            Error::InvalidArgument("missing expectation value for observable".into())
+        })?;
+        let grad = grads
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::InvalidArgument("missing gradient for observable".into()))?;
+        Ok((val, grad))
     }
 
     /// `⟨ψ(θ)|Hᵢ|ψ(θ)⟩` and its gradient row `∂⟨Hᵢ⟩/∂θ` for every observable
@@ -248,6 +254,42 @@ impl Mps {
         Ok((values?, gradients))
     }
 
+    /// Validate `circuit` (flattening repeats), evaluate `eval` over
+    /// `parameters_batch` in parallel, and unzip the `(value, gradient)` pairs.
+    fn eval_gradient_batch<V, G, F>(
+        &self,
+        circuit: &Circuit,
+        parameters_batch: &[&[f64]],
+        eval: F,
+    ) -> Result<(Vec<V>, Vec<G>), Error>
+    where
+        V: Send,
+        G: Send,
+        F: Fn(&Circuit, &[f64]) -> Result<(V, G), Error> + Sync,
+    {
+        self.require_dense("expectation_gradient")?;
+        let owned;
+        let flat = if circuit.has_repeats() {
+            owned = circuit.flatten()?;
+            &owned
+        } else {
+            circuit
+        };
+        flat.check_qubit_only("Mps")?;
+        if flat.n_qubits() != self.n_qubits() {
+            return Err(Error::QubitCountMismatch {
+                expected: self.n_qubits(),
+                found: flat.n_qubits(),
+            });
+        }
+        flat.check_unitary()?;
+        let results: Vec<(V, G)> = parameters_batch
+            .par_iter()
+            .map(|&params| eval(flat, params))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(results.into_iter().unzip())
+    }
+
     /// Evaluate [`expectation_gradient`](Self::expectation_gradient) over a
     /// batch of parameter vectors in parallel.
     pub fn expectation_gradient_batch(
@@ -256,64 +298,21 @@ impl Mps {
         parameters_batch: &[&[f64]],
         observable: &PauliSum,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), Error> {
-        if circuit.has_repeats() {
-            let flat = circuit.flatten()?;
-            return self.expectation_gradient_batch(&flat, parameters_batch, observable);
-        }
-        circuit.check_qubit_only("Mps")?;
-        if circuit.n_qubits() != self.n_qubits() {
-            return Err(Error::QubitCountMismatch {
-                expected: self.n_qubits(),
-                found: circuit.n_qubits(),
-            });
-        }
-        circuit.check_unitary()?;
-        let results: Result<Vec<(f64, Vec<f64>)>, Error> = parameters_batch
-            .par_iter()
-            .map(|&params| self.expectation_gradient(circuit, params, observable))
-            .collect();
-        let results = results?;
-        let mut values = Vec::with_capacity(results.len());
-        let mut grads = Vec::with_capacity(results.len());
-        for (v, g) in results {
-            values.push(v);
-            grads.push(g);
-        }
-        Ok((values, grads))
+        self.eval_gradient_batch(circuit, parameters_batch, |flat, params| {
+            self.expectation_gradient(flat, params, observable)
+        })
     }
 
     /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
     /// batch of parameter vectors in parallel.
-    #[allow(clippy::type_complexity)]
     pub fn expectations_gradient_batch(
         &self,
         circuit: &Circuit,
         parameters_batch: &[&[f64]],
         observables: &[&PauliSum],
-    ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
-        if circuit.has_repeats() {
-            let flat = circuit.flatten()?;
-            return self.expectations_gradient_batch(&flat, parameters_batch, observables);
-        }
-        circuit.check_qubit_only("Mps")?;
-        if circuit.n_qubits() != self.n_qubits() {
-            return Err(Error::QubitCountMismatch {
-                expected: self.n_qubits(),
-                found: circuit.n_qubits(),
-            });
-        }
-        circuit.check_unitary()?;
-        let results: Result<Vec<(Vec<f64>, Vec<Vec<f64>>)>, Error> = parameters_batch
-            .par_iter()
-            .map(|&params| self.expectations_gradient(circuit, params, observables))
-            .collect();
-        let results = results?;
-        let mut values = Vec::with_capacity(results.len());
-        let mut grads = Vec::with_capacity(results.len());
-        for (v, g) in results {
-            values.push(v);
-            grads.push(g);
-        }
-        Ok((values, grads))
+    ) -> Result<super::ExpectationsGradientBatch, Error> {
+        self.eval_gradient_batch(circuit, parameters_batch, |flat, params| {
+            self.expectations_gradient(flat, params, observables)
+        })
     }
 }

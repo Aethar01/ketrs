@@ -47,15 +47,15 @@ mod pauli;
 use crate::circuit::{Circuit, Operation};
 use crate::classical::{Instruction, Piece};
 use crate::error::Error;
-use crate::gate::Gate;
-use crate::observable::Pauli;
+pub(crate) use crate::optimize::clifford_t::exact_eighth_turn;
+pub(crate) use crate::optimize::one_qubit::zyz_decompose;
 use crate::optimize::one_qubit::{gate_is_diagonal, wrap_pi};
 use crate::optimize::passes::{
     Node, Segment, canonicalize_and_remove_identities, clifford_and_template_rewrites,
     commutative_cancellation, is_diagonal_on_subset, merge_and_cancel_adjacent, optimize_1q_runs,
     two_qubit_peephole_kak,
 };
-use crate::optimize::pauli::lower_pauli_rotations;
+use crate::optimize::pauli::{PauliLowering, lower_pauli_rotations};
 use std::collections::BTreeMap;
 
 /// How aggressively to optimize a [`Circuit`].
@@ -175,12 +175,14 @@ impl OptimizeOptions {
 impl Circuit {
     /// Return a losslessly optimized equivalent circuit using the default
     /// settings ([`OptimizationLevel::Level2`], [`Basis::Native`]).
+    #[must_use]
     pub fn optimize(&self) -> Circuit {
         self.optimize_with(&OptimizeOptions::default())
     }
 
     /// Return a losslessly optimized equivalent circuit at the given
     /// [`OptimizationLevel`].
+    #[must_use]
     pub fn optimize_level(&self, level: OptimizationLevel) -> Circuit {
         self.optimize_with(&OptimizeOptions::with_level(level))
     }
@@ -190,6 +192,7 @@ impl Circuit {
     /// Lossless (unitary-exact up to `tolerance`) under [`Basis::Native`] and
     /// [`Basis::Cx`]; approximates continuous single-qubit rotations to target
     /// accuracy `eps` under [`Basis::CliffordT`].
+    #[must_use]
     pub fn optimize_with(&self, options: &OptimizeOptions) -> Circuit {
         if self.check_qubit_only("optimize").is_err() {
             return self.clone();
@@ -224,7 +227,7 @@ impl Circuit {
                     *entry = (*entry).saturating_add(inner.saturating_mul(c));
                 }
             } else {
-                *counts.entry(op_name(op).to_string()).or_insert(0) += 1;
+                *counts.entry(op.name().to_string()).or_insert(0) += 1;
             }
         }
         for (_, inst) in self.instructions() {
@@ -249,100 +252,37 @@ impl Circuit {
     /// ladder depth `2*(w - 1)` on its support qubits. For repeated subroutines
     /// (`Operation::Repeat`), `body_depth * count` is a conservative upper bound.
     pub fn two_qubit_depth(&self) -> usize {
-        if self.is_unitary() {
-            let mut depths = vec![0usize; self.n_qubits()];
-            for op in self.ops() {
-                if let Operation::Repeat { body, count } = op {
-                    let c = usize::try_from(*count).unwrap_or(usize::MAX);
-                    if c == 0 {
-                        continue;
-                    }
-                    let bd = body.two_qubit_depth();
-                    if bd == 0 {
-                        continue;
-                    }
-                    let qs = two_qubit_support(body);
-                    let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
-                    let d = base.saturating_add(bd.saturating_mul(c));
-                    for &q in &qs {
-                        depths[q] = d;
-                    }
-                    continue;
-                }
-                let qs = op.qubits();
-                if qs.len() < 2 {
-                    continue;
-                }
-                let weight = match op {
-                    Operation::PauliRotation { pauli, .. } => 2 * (pauli.weight() - 1),
-                    _ => 1,
-                };
-                let d = qs.iter().map(|&q| depths[q]).max().unwrap_or(0) + weight;
-                for &q in &qs {
-                    depths[q] = d;
-                }
-            }
-            return depths.into_iter().max().unwrap_or(0);
-        }
         let mut depths = vec![0usize; self.n_qubits()];
-        for piece in self.pieces() {
-            match piece {
-                Piece::Gates(run) => {
-                    for op in run.ops() {
-                        if let Operation::Repeat { body, count } = op {
-                            let c = usize::try_from(*count).unwrap_or(usize::MAX);
-                            if c == 0 {
-                                continue;
-                            }
-                            let bd = body.two_qubit_depth();
-                            if bd == 0 {
-                                continue;
-                            }
-                            let qs = two_qubit_support(body);
-                            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
-                            let d = base.saturating_add(bd.saturating_mul(c));
-                            for &q in &qs {
-                                depths[q] = d;
-                            }
-                            continue;
+        if self.is_unitary() {
+            accumulate_two_qubit_depth(self.ops(), &mut depths);
+        } else {
+            for piece in self.pieces() {
+                match piece {
+                    Piece::Gates(run) => accumulate_two_qubit_depth(run.ops(), &mut depths),
+                    Piece::Instruction(inst) => match inst {
+                        Instruction::Measure { .. }
+                        | Instruction::Reset { .. }
+                        | Instruction::Assign { .. }
+                        | Instruction::Break
+                        | Instruction::Continue => {}
+                        Instruction::IfElse {
+                            then, otherwise, ..
+                        } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            let sub = then.two_qubit_depth().max(otherwise.two_qubit_depth());
+                            depths.fill(cur + sub);
                         }
-                        let qs = op.qubits();
-                        if qs.len() < 2 {
-                            continue;
+                        Instruction::While { body, .. } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            depths.fill(cur + body.two_qubit_depth());
                         }
-                        let weight = match op {
-                            Operation::PauliRotation { pauli, .. } => 2 * (pauli.weight() - 1),
-                            _ => 1,
-                        };
-                        let d = qs.iter().map(|&q| depths[q]).max().unwrap_or(0) + weight;
-                        for &q in &qs {
-                            depths[q] = d;
+                        Instruction::For { passes } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            let sub: usize = passes.iter().map(Circuit::two_qubit_depth).sum();
+                            depths.fill(cur + sub);
                         }
-                    }
+                    },
                 }
-                Piece::Instruction(inst) => match inst {
-                    Instruction::Measure { .. }
-                    | Instruction::Reset { .. }
-                    | Instruction::Assign { .. }
-                    | Instruction::Break
-                    | Instruction::Continue => {}
-                    Instruction::IfElse {
-                        then, otherwise, ..
-                    } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        let sub = then.two_qubit_depth().max(otherwise.two_qubit_depth());
-                        depths.fill(cur + sub);
-                    }
-                    Instruction::While { body, .. } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        depths.fill(cur + body.two_qubit_depth());
-                    }
-                    Instruction::For { passes } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        let sub: usize = passes.iter().map(Circuit::two_qubit_depth).sum();
-                        depths.fill(cur + sub);
-                    }
-                },
             }
         }
         depths.into_iter().max().unwrap_or(0)
@@ -351,91 +291,37 @@ impl Circuit {
     /// Circuit depth: the length of the longest path through operations
     /// (and measurements/resets/control-flow instructions) sharing qubits.
     pub fn depth(&self) -> usize {
-        if self.is_unitary() {
-            let mut depths = vec![0usize; self.n_qubits()];
-            for op in self.ops() {
-                if let Operation::Repeat { body, count } = op {
-                    let c = usize::try_from(*count).unwrap_or(usize::MAX);
-                    if c == 0 {
-                        continue;
-                    }
-                    let bd = body.depth();
-                    if bd == 0 {
-                        continue;
-                    }
-                    let qs = op.qubits();
-                    let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
-                    let d = base.saturating_add(bd.saturating_mul(c));
-                    for &q in &qs {
-                        depths[q] = d;
-                    }
-                    continue;
-                }
-                let qs = op.qubits();
-                if qs.is_empty() {
-                    continue;
-                }
-                let d = qs.iter().map(|&q| depths[q]).max().unwrap_or(0) + 1;
-                for &q in &qs {
-                    depths[q] = d;
-                }
-            }
-            return depths.into_iter().max().unwrap_or(0);
-        }
         let mut depths = vec![0usize; self.n_qubits()];
-        for piece in self.pieces() {
-            match piece {
-                Piece::Gates(run) => {
-                    for op in run.ops() {
-                        if let Operation::Repeat { body, count } = op {
-                            let c = usize::try_from(*count).unwrap_or(usize::MAX);
-                            if c == 0 {
-                                continue;
-                            }
-                            let bd = body.depth();
-                            if bd == 0 {
-                                continue;
-                            }
-                            let qs = op.qubits();
-                            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
-                            let d = base.saturating_add(bd.saturating_mul(c));
-                            for &q in &qs {
-                                depths[q] = d;
-                            }
-                            continue;
+        if self.is_unitary() {
+            accumulate_depth(self.ops(), &mut depths);
+        } else {
+            for piece in self.pieces() {
+                match piece {
+                    Piece::Gates(run) => accumulate_depth(run.ops(), &mut depths),
+                    Piece::Instruction(inst) => match inst {
+                        Instruction::Measure { qubit, .. } | Instruction::Reset { qubit } => {
+                            depths[*qubit] += 1;
                         }
-                        let qs = op.qubits();
-                        if qs.is_empty() {
-                            continue;
+                        Instruction::Assign { .. } | Instruction::Break | Instruction::Continue => {
                         }
-                        let d = qs.iter().map(|&q| depths[q]).max().unwrap_or(0) + 1;
-                        for &q in &qs {
-                            depths[q] = d;
+                        Instruction::IfElse {
+                            then, otherwise, ..
+                        } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            let sub = then.depth().max(otherwise.depth());
+                            depths.fill(cur + sub);
                         }
-                    }
+                        Instruction::While { body, .. } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            depths.fill(cur + body.depth());
+                        }
+                        Instruction::For { passes } => {
+                            let cur = depths.iter().copied().max().unwrap_or(0);
+                            let sub: usize = passes.iter().map(Circuit::depth).sum();
+                            depths.fill(cur + sub);
+                        }
+                    },
                 }
-                Piece::Instruction(inst) => match inst {
-                    Instruction::Measure { qubit, .. } | Instruction::Reset { qubit } => {
-                        depths[*qubit] += 1;
-                    }
-                    Instruction::Assign { .. } | Instruction::Break | Instruction::Continue => {}
-                    Instruction::IfElse {
-                        then, otherwise, ..
-                    } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        let sub = then.depth().max(otherwise.depth());
-                        depths.fill(cur + sub);
-                    }
-                    Instruction::While { body, .. } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        depths.fill(cur + body.depth());
-                    }
-                    Instruction::For { passes } => {
-                        let cur = depths.iter().copied().max().unwrap_or(0);
-                        let sub: usize = passes.iter().map(Circuit::depth).sum();
-                        depths.fill(cur + sub);
-                    }
-                },
             }
         }
         depths.into_iter().max().unwrap_or(0)
@@ -556,7 +442,12 @@ fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: boo
             clifford_and_template_rewrites(seg, options.level, Basis::Native, false, tol);
             canonicalize_and_remove_identities(seg, tol);
         }
-        lower_pauli_rotations(seg, options.level >= OptimizationLevel::Level2, tol);
+        let lowering = if options.level >= OptimizationLevel::Level2 {
+            PauliLowering::Network
+        } else {
+            PauliLowering::Direct
+        };
+        lower_pauli_rotations(seg, lowering, tol);
         clifford_t::lower_to_cx_preserving_exact_angles(seg);
         if options.level >= OptimizationLevel::Level1 {
             canonicalize_and_remove_identities(seg, tol);
@@ -587,12 +478,17 @@ fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: boo
                 lower_multi_controlled(seg);
             }
         }
-        lower_pauli_rotations(seg, options.level >= OptimizationLevel::Level2, tol);
+        let lowering = if options.level >= OptimizationLevel::Level2 {
+            PauliLowering::Network
+        } else {
+            PauliLowering::Direct
+        };
+        lower_pauli_rotations(seg, lowering, tol);
         canonicalize_and_remove_identities(seg, tol);
     }
 
-    let mut best = seg.clone();
-    let mut best_cost = seg.cost(options.basis);
+    let mut best = (options.level == OptimizationLevel::Level3)
+        .then(|| (seg.clone(), seg.cost(options.basis)));
 
     for _ in 0..max_iters {
         let mut changed = false;
@@ -612,10 +508,12 @@ fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: boo
             changed |= optimize_1q_runs(seg, tol);
         }
 
-        let cost = seg.cost(options.basis);
-        if cost < best_cost {
-            best = seg.clone();
-            best_cost = cost;
+        if let Some((best_seg, best_cost)) = &mut best {
+            let cost = seg.cost(options.basis);
+            if cost < *best_cost {
+                *best_seg = seg.clone();
+                *best_cost = cost;
+            }
         }
 
         if !changed {
@@ -623,8 +521,10 @@ fn optimize_segment(seg: &mut Segment, options: &OptimizeOptions, keep_real: boo
         }
     }
 
-    if options.level == OptimizationLevel::Level3 && seg.cost(options.basis) > best_cost {
-        *seg = best;
+    if let Some((best_seg, best_cost)) = best
+        && seg.cost(options.basis) > best_cost
+    {
+        *seg = best_seg;
     }
     seg.global_phase = wrap_pi(seg.global_phase);
 }
@@ -769,7 +669,7 @@ fn optimize_non_unitary(circuit: &Circuit, options: &OptimizeOptions, tol: f64) 
                                 keep[idx] = false;
                                 any_dropped = true;
                             } else {
-                                for q in node.op.qubits() {
+                                for q in node.op.qubits_iter() {
                                     measured[q] = false;
                                 }
                             }
@@ -861,7 +761,7 @@ fn eliminate_known_zero_gates(seg: &mut Segment, known_zero: &mut [bool], tol: f
             }
         }
         // Any remaining gate clears `known_zero` on all qubits it acts on.
-        for q in node.op.qubits() {
+        for q in node.op.qubits_iter() {
             known_zero[q] = false;
         }
         out.push(node);
@@ -872,68 +772,67 @@ fn eliminate_known_zero_gates(seg: &mut Segment, known_zero: &mut [bool], tol: f
     removed
 }
 
-fn op_name(op: &Operation) -> &'static str {
-    match op {
-        Operation::Gate { gate, .. } => match gate {
-            Gate::H => "h",
-            Gate::X => "x",
-            Gate::Y => "y",
-            Gate::Z => "z",
-            Gate::S => "s",
-            Gate::Sdg => "sdg",
-            Gate::T => "t",
-            Gate::Tdg => "tdg",
-            Gate::Rx(_) => "rx",
-            Gate::Ry(_) => "ry",
-            Gate::Rz(_) => "rz",
-            Gate::Phase(_) => "p",
-            Gate::U { .. } => "u",
-            Gate::Unitary(_) => "unitary",
-        },
-        Operation::Controlled { gate, .. } => match gate {
-            Gate::X => "cx",
-            Gate::Y => "cy",
-            Gate::Z => "cz",
-            Gate::H => "ch",
-            Gate::Rx(_) => "crx",
-            Gate::Ry(_) => "cry",
-            Gate::Rz(_) => "crz",
-            Gate::Phase(_) => "cp",
-            _ => "cu",
-        },
-        Operation::MultiControlled { gate, controls, .. } => match (gate, controls.len()) {
-            (Gate::X, 2) => "ccx",
-            (Gate::X, _) => "mcx",
-            (Gate::Phase(_), _) => "mcp",
-            _ => "multi_controlled",
-        },
-        Operation::Swap(..) => "swap",
-        Operation::ControlledSwap { controls, .. } => {
-            if controls.len() == 1 {
-                "cswap"
-            } else {
-                "controlled_swap"
+fn accumulate_two_qubit_depth(ops: &[Operation], depths: &mut [usize]) {
+    for op in ops {
+        if let Operation::Repeat { body, count } = op {
+            let c = usize::try_from(*count).unwrap_or(usize::MAX);
+            if c == 0 {
+                continue;
             }
+            let bd = body.two_qubit_depth();
+            if bd == 0 {
+                continue;
+            }
+            let qs = two_qubit_support(body);
+            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+            let d = base.saturating_add(bd.saturating_mul(c));
+            for &q in &qs {
+                depths[q] = d;
+            }
+            continue;
         }
-        Operation::Unitary2 { .. } => "unitary2",
-        Operation::PauliRotation { pauli, .. } => match pauli.ops() {
-            [(_, Pauli::X), (_, Pauli::X)] => "rxx",
-            [(_, Pauli::Y), (_, Pauli::Y)] => "ryy",
-            [(_, Pauli::Z), (_, Pauli::Z)] => "rzz",
-            [(_, Pauli::Z), (_, Pauli::X)] | [(_, Pauli::X), (_, Pauli::Z)] => "rzx",
-            _ => "pauli_rotation",
-        },
-        Operation::QuditUnitary1 { .. } => "qudit_unitary1",
-        Operation::QuditUnitary2 { .. } => "qudit_unitary2",
-        Operation::QuditRotation { kind, .. } => match kind {
-            crate::circuit::QuditRotationKind::Rx => "rx",
-            crate::circuit::QuditRotationKind::Ry => "ry",
-            crate::circuit::QuditRotationKind::Rz => "rz",
-            crate::circuit::QuditRotationKind::Phase => "p",
-            crate::circuit::QuditRotationKind::CPhase => "cp",
-        },
-        Operation::Evolve { .. } => "evolve",
-        Operation::Repeat { .. } => "repeat",
+        let qs = op.qubits_iter();
+        if qs.len() < 2 {
+            continue;
+        }
+        let weight = match op {
+            Operation::PauliRotation { pauli, .. } => 2 * (pauli.weight() - 1),
+            _ => 1,
+        };
+        let d = qs.clone().map(|q| depths[q]).max().unwrap_or(0) + weight;
+        for q in qs {
+            depths[q] = d;
+        }
+    }
+}
+
+fn accumulate_depth(ops: &[Operation], depths: &mut [usize]) {
+    for op in ops {
+        if let Operation::Repeat { body, count } = op {
+            let c = usize::try_from(*count).unwrap_or(usize::MAX);
+            if c == 0 {
+                continue;
+            }
+            let bd = body.depth();
+            if bd == 0 {
+                continue;
+            }
+            let qs = op.qubits();
+            let base = qs.iter().map(|&q| depths[q]).max().unwrap_or(0);
+            let d = base.saturating_add(bd.saturating_mul(c));
+            for &q in &qs {
+                depths[q] = d;
+            }
+            continue;
+        }
+        let qs = op.qubits_iter();
+        let Some(prev_d) = qs.clone().map(|q| depths[q]).max() else {
+            continue;
+        };
+        let d = prev_d + 1;
+        for q in qs {
+            depths[q] = d;
+        }
     }
 }
 
@@ -949,7 +848,7 @@ fn two_qubit_support(circuit: &Circuit) -> Vec<usize> {
                 }
             }
         } else {
-            let qs = op.qubits();
+            let qs = op.qubits_iter();
             if qs.len() >= 2 {
                 for q in qs {
                     hit[q] = true;

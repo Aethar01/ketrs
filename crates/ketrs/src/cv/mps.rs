@@ -15,19 +15,19 @@ use super::circuit::{Measurement, ModeCircuit, ModeOp};
 use super::fixed_n::{build_two_mode_blocks, givens_decompose};
 use super::fock_ops::{
     beam_splitter_blocks, cached_quad_eigen, cubic_phase_matrix, displacement_matrix,
-    hermite_fock_wavefunctions, quadratic_phase_matrix, squeezing_parity_blocks,
-    two_mode_squeezing_blocks,
+    hermite_fock_wavefunctions, quadratic_phase_matrix, sample_heterodyne_from_rho,
+    sample_homodyne_from_rho, squeezing_parity_blocks, two_mode_squeezing_blocks,
 };
 use super::gate::{ModeGate, TwoModeGate};
+use super::state::coherent_amplitudes;
 use crate::error::Error;
 use crate::mps::linalg::{thin_qr, thin_svd};
 use crate::mps::{QuditMps, QuditMpsSite};
+use crate::util::try_run_shots;
 use faer::linalg::matmul::matmul as faer_matmul;
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use num_complex::Complex64 as C64;
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
-use rayon::prelude::*;
+use rand::Rng;
 
 /// Minimum shot count to parallelise independent MPS trajectories.
 const SAMPLE_PAR_MIN_SHOTS: usize = 16;
@@ -362,28 +362,12 @@ impl BosonicMps {
         }
 
         let n_res = circuit.n_results();
-        if shots >= SAMPLE_PAR_MIN_SHOTS {
-            let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
-            seeds
-                .into_par_iter()
-                .map(|seed| {
-                    let mut local_rng = StdRng::seed_from_u64(seed);
-                    let mut st = prefix.clone();
-                    let mut res = Vec::with_capacity(n_res);
-                    st.run_ops(suffix, &mut res, &mut local_rng)?;
-                    Ok(res)
-                })
-                .collect()
-        } else {
-            let mut out = Vec::with_capacity(shots);
-            for _ in 0..shots {
-                let mut st = prefix.clone();
-                let mut res = Vec::with_capacity(n_res);
-                st.run_ops(suffix, &mut res, rng)?;
-                out.push(res);
-            }
-            Ok(out)
-        }
+        try_run_shots(shots, SAMPLE_PAR_MIN_SHOTS, rng, |local_rng| {
+            let mut st = prefix.clone();
+            let mut res = Vec::with_capacity(n_res);
+            st.run_ops(suffix, &mut res, local_rng)?;
+            Ok(res)
+        })
     }
 
     fn run_ops<R: Rng + ?Sized>(
@@ -1193,34 +1177,10 @@ impl BosonicMps {
         self.move_center(mode);
         let d = self.cutoff;
         let rho = self.local_reduced_density(mode);
-
-        // Classical turning point of level d is √(4d) (for ħ = 2); add margin 5.
-        let q_max = (4.0 * (d as f64)).sqrt() + 5.0;
-        let n_grid = (d * 24).clamp(256, 2048);
-        let dq = 2.0 * q_max / (n_grid as f64);
-        let mut psi = vec![0.0; d];
-        let mut cdf = Vec::with_capacity(n_grid);
-        let mut cum = 0.0;
-        for i in 0..n_grid {
-            let q = -q_max + (i as f64 + 0.5) * dq;
-            hermite_fock_wavefunctions(q, d, &mut psi);
-            let mut dens = 0.0;
-            for m in 0..d {
-                let pm = psi[m];
-                let row = m * d;
-                dens += rho[row + m].re * pm * pm;
-                for n in (m + 1)..d {
-                    dens += 2.0 * rho[row + n].re * pm * psi[n];
-                }
-            }
-            cum += dens.max(0.0) * dq;
-            cdf.push(cum);
-        }
-        let u = rng.random::<f64>() * cum;
-        let idx = cdf.partition_point(|&c| c < u).min(n_grid - 1);
-        let outcome = -q_max + (idx as f64 + rng.random::<f64>()) * dq;
+        let outcome = sample_homodyne_from_rho(&rho, d, 0.0, rng);
 
         // Project onto ⟨q| and reset `mode` to `|0⟩`.
+        let mut psi = vec![0.0; d];
         hermite_fock_wavefunctions(outcome, d, &mut psi);
         let ket: Vec<C64> = psi.iter().map(|&w| C64::new(w, 0.0)).collect();
         self.project_onto_bra_and_reset(mode, &ket);
@@ -1237,41 +1197,15 @@ impl BosonicMps {
         self.move_center(mode);
         let d = self.cutoff;
         let rho = self.local_reduced_density(mode);
-
-        let a_max = (d as f64).sqrt() + 3.5;
-        let n_grid = 64usize;
-        let da = 2.0 * a_max / (n_grid as f64);
-        let mut coh = vec![C64::new(0.0, 0.0); d];
-        let mut cdf = Vec::with_capacity(n_grid * n_grid);
-        let mut cum = 0.0;
-        for ix in 0..n_grid {
-            let re = -a_max + (ix as f64 + 0.5) * da;
-            for ip in 0..n_grid {
-                let im = -a_max + (ip as f64 + 0.5) * da;
-                coherent_ket(C64::new(re, im), &mut coh);
-                let mut q_val = 0.0;
-                for m in 0..d {
-                    let cm = coh[m].conj();
-                    let row = m * d;
-                    q_val += (cm * coh[m] * rho[row + m]).re;
-                    for n in (m + 1)..d {
-                        q_val += 2.0 * (cm * coh[n] * rho[row + n]).re;
-                    }
-                }
-                cum += q_val.max(0.0);
-                cdf.push(cum);
-            }
-        }
-        let u = rng.random::<f64>() * cum;
-        let cell = cdf.partition_point(|&c| c < u).min(n_grid * n_grid - 1);
-        let re = -a_max + ((cell / n_grid) as f64 + rng.random::<f64>()) * da;
-        let im = -a_max + ((cell % n_grid) as f64 + rng.random::<f64>()) * da;
+        let alpha = sample_heterodyne_from_rho(&rho, d, rng);
 
         // Project onto ⟨α| (bra coefficients are `coh[p].conj()`) and reset to `|0⟩`.
-        coherent_ket(C64::new(re, im), &mut coh);
-        let bra: Vec<C64> = coh.into_iter().map(|z| z.conj()).collect();
+        let bra: Vec<C64> = coherent_amplitudes(alpha, d)
+            .into_iter()
+            .map(|z| z.conj())
+            .collect();
         self.project_onto_bra_and_reset(mode, &bra);
-        Ok((re, im))
+        Ok((alpha.re, alpha.im))
     }
 
     fn local_reduced_density(&self, mode: usize) -> Vec<C64> {
@@ -1321,16 +1255,6 @@ impl BosonicMps {
             }
         }
         s.data = new_data;
-    }
-}
-
-fn coherent_ket(alpha: C64, out: &mut [C64]) {
-    if out.is_empty() {
-        return;
-    }
-    out[0] = C64::new((-0.5 * alpha.norm_sqr()).exp(), 0.0);
-    for n in 1..out.len() {
-        out[n] = out[n - 1] * alpha / (n as f64).sqrt();
     }
 }
 
@@ -1674,6 +1598,8 @@ fn apply_quad_product_theta(
 mod tests {
     use super::*;
     use crate::cv::{FockState, ModeState};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     fn close(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} vs {b} (diff {})", (a - b).abs());

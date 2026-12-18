@@ -143,7 +143,9 @@ impl Mps {
 
         self.move_center(0);
         let norm = self.norm_sqr().sqrt();
-        self.tensors[0].data.iter_mut().for_each(|a| *a /= norm);
+        if norm > 0.0 {
+            self.tensors[0].data.iter_mut().for_each(|a| *a /= norm);
+        }
 
         let mut envs = Envs::new(self, &mpo)?;
         for i in (0..n - 1).rev() {
@@ -216,8 +218,11 @@ impl Mps {
         let (l, r) = (self.tensors[i].left, self.tensors[i + 1].right);
         let op = envs.two_site(i, self, mpo)?;
         let mut v0 = op.two_site_vector(self, i);
-        let scale = 1.0 / norm(&v0);
-        v0.iter_mut().for_each(|a| *a *= scale);
+        let v0_norm = norm(&v0);
+        if v0_norm > 0.0 {
+            let scale = 1.0 / v0_norm;
+            v0.iter_mut().for_each(|a| *a *= scale);
+        }
 
         // The Ritz value is the energy of `x` to within the Lanczos
         // tolerance squared, without another product.
@@ -398,7 +403,13 @@ pub(super) fn noise_room(keep: usize) -> usize {
 /// `b` between the two sites, `Σ_a (L_a ⊗ W_i[a][b]) θ` as a `(l, p) × (q, r)`
 /// matrix. Its columns are the left halves of the partial terms of `H` that
 /// continue past site `i`.
-fn left_perturbation(env: &Env, w: &MpoSite, theta: &[C64], l: usize, r: usize) -> Vec<Mat<C64>> {
+pub(super) fn left_perturbation(
+    env: &Env,
+    w: &MpoSite,
+    theta: &[C64],
+    l: usize,
+    r: usize,
+) -> Vec<Mat<C64>> {
     let theta = MatRef::from_row_major_slice(theta, l, 4 * r);
     // y_a[l, (p, q, r)] = Σ_l' L_a[l, l'] θ[l', p, q, r]
     let y: Vec<Mat<C64>> = env
@@ -431,7 +442,13 @@ fn left_perturbation(env: &Env, w: &MpoSite, theta: &[C64], l: usize, r: usize) 
 
 /// The mirror of [`left_perturbation`] for a split moving left: for each
 /// MPO bond index `a` between the two sites, `Σ_c (W_{i+1}[a][c] ⊗ R_c) θ`.
-fn right_perturbation(env: &Env, w: &MpoSite, theta: &[C64], l: usize, r: usize) -> Vec<Mat<C64>> {
+pub(super) fn right_perturbation(
+    env: &Env,
+    w: &MpoSite,
+    theta: &[C64],
+    l: usize,
+    r: usize,
+) -> Vec<Mat<C64>> {
     let theta = MatRef::from_row_major_slice(theta, 4 * l, r);
     // z_c[(l, p, q), r] = Σ_r' θ[l, p, q, r'] R_c[r, r']
     let z: Vec<Mat<C64>> = env
@@ -485,7 +502,7 @@ pub(super) fn two_site_vector(a: &Tensor, b: &Tensor) -> Vec<C64> {
 /// The environment of sites `< i + 1` from that of sites `< i`, site `i`'s
 /// tensor and its MPO site.
 pub(super) fn update_left(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
-    let y = left_operator(env, a, w);
+    let y = left_operator_impl(env, a, w, true);
     let bra = a.as_left_matrix().adjoint();
     Env {
         blocks: y
@@ -497,33 +514,11 @@ pub(super) fn update_left(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
 
 /// Sequential [`update_left`] for callers already inside a Rayon parallel loop.
 pub(super) fn update_left_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
-    let r = a.right;
-    let l = env.blocks[0].nrows();
-    let x: Vec<Mat<C64>> = env
-        .blocks
-        .iter()
-        .map(|e| matmul_seq(e.as_ref(), a.as_right_matrix()))
-        .collect();
-    let rows = right_keyed(w);
+    let y = left_operator_impl(env, a, w, false);
     let bra = a.as_left_matrix().adjoint();
-    let blocks = (0..w.right)
-        .map(|b| {
-            let mut y = Mat::<C64>::zeros(l * 2, r);
-            for p_out in 0..2 {
-                for &(a_idx, p_in, f) in &rows[b * 2 + p_out] {
-                    for col in 0..r {
-                        let x_col = x[a_idx].col_as_slice(p_in * r + col);
-                        let y_col = y.col_as_slice_mut(col);
-                        for (row, &v) in x_col.iter().enumerate() {
-                            y_col[2 * row + p_out] += f * v;
-                        }
-                    }
-                }
-            }
-            matmul_seq(bra, y.as_ref())
-        })
-        .collect();
-    Env { blocks }
+    Env {
+        blocks: y.iter().map(|yb| matmul_seq(bra, yb.as_ref())).collect(),
+    }
 }
 
 /// The mirror of [`right_operator`]: the MPO site `w` applied to `ket` and
@@ -531,39 +526,51 @@ pub(super) fn update_left_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
 /// each right MPO index `b`, a matrix with rows `(l_bra, p)` and columns on
 /// `ket`'s right bond.
 pub(super) fn left_operator(env: &Env, ket: &Tensor, w: &MpoSite) -> Vec<Mat<C64>> {
+    left_operator_impl(env, ket, w, true)
+}
+
+fn left_operator_impl(env: &Env, ket: &Tensor, w: &MpoSite, parallel: bool) -> Vec<Mat<C64>> {
     let r = ket.right;
     let l = env.blocks[0].nrows();
     // x_a[l, (p, r')] = Σ_l' env_a[l, l'] A[l', p, r']
-    let x: Vec<Mat<C64>> = env
-        .blocks
-        .par_iter()
-        .map(|e| matmul_seq(e.as_ref(), ket.as_right_matrix()))
-        .collect();
+    let x: Vec<Mat<C64>> = if parallel {
+        env.blocks
+            .par_iter()
+            .map(|e| matmul_seq(e.as_ref(), ket.as_right_matrix()))
+            .collect()
+    } else {
+        env.blocks
+            .iter()
+            .map(|e| matmul_seq(e.as_ref(), ket.as_right_matrix()))
+            .collect()
+    };
     let rows = right_keyed(w);
-    (0..w.right)
-        .into_par_iter()
-        .map(|b| {
-            let mut y = Mat::<C64>::zeros(l * 2, r);
-            for p_out in 0..2 {
-                for &(a, p_in, f) in &rows[b * 2 + p_out] {
-                    for col in 0..r {
-                        let x_col = x[a].col_as_slice(p_in * r + col);
-                        let y_col = y.col_as_slice_mut(col);
-                        for (row, &v) in x_col.iter().enumerate() {
-                            y_col[2 * row + p_out] += f * v;
-                        }
+    let build = |b: usize| {
+        let mut y = Mat::<C64>::zeros(l * 2, r);
+        for p_out in 0..2 {
+            for &(a, p_in, f) in &rows[b * 2 + p_out] {
+                for col in 0..r {
+                    let x_col = x[a].col_as_slice(p_in * r + col);
+                    let y_col = y.col_as_slice_mut(col);
+                    for (row, &v) in x_col.iter().enumerate() {
+                        y_col[2 * row + p_out] += f * v;
                     }
                 }
             }
-            y
-        })
-        .collect()
+        }
+        y
+    };
+    if parallel {
+        (0..w.right).into_par_iter().map(build).collect()
+    } else {
+        (0..w.right).map(build).collect()
+    }
 }
 
 /// The environment of sites `> i − 1` from that of sites `> i`, site `i`'s
 /// tensor and its MPO site.
 pub(super) fn update_right(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
-    let y = right_operator(env, a, w);
+    let y = right_operator_impl(env, a, w, true);
     let bra = a.as_right_matrix().conjugate();
     Env {
         blocks: y
@@ -575,33 +582,11 @@ pub(super) fn update_right(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
 
 /// Sequential [`update_right`] for callers already inside a Rayon parallel loop.
 pub(super) fn update_right_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
-    let l = a.left;
-    let r = env.blocks[0].nrows();
-    let x: Vec<Mat<C64>> = env
-        .blocks
-        .iter()
-        .map(|e| matmul_seq(a.as_left_matrix(), e.transpose()))
-        .collect();
-    let rows = left_keyed(w);
+    let y = right_operator_impl(env, a, w, false);
     let bra = a.as_right_matrix().conjugate();
-    let blocks = (0..w.left)
-        .map(|a_idx| {
-            let mut y = Mat::<C64>::zeros(l, 2 * r);
-            for p_out in 0..2 {
-                for &(c, p_in, f) in &rows[a_idx * 2 + p_out] {
-                    for col in 0..r {
-                        let x_col = x[c].col_as_slice(col);
-                        let y_col = y.col_as_slice_mut(p_out * r + col);
-                        for (row, v) in y_col.iter_mut().enumerate() {
-                            *v += f * x_col[2 * row + p_in];
-                        }
-                    }
-                }
-            }
-            matmul_seq(bra, y.transpose())
-        })
-        .collect();
-    Env { blocks }
+    Env {
+        blocks: y.iter().map(|ya| matmul_seq(bra, ya.transpose())).collect(),
+    }
 }
 
 /// The MPO site `w` applied to `ket` and contracted with a right
@@ -610,31 +595,43 @@ pub(super) fn update_right_seq(env: &Env, a: &Tensor, w: &MpoSite) -> Env {
 /// `(p, r_bra)`. Contracting its columns with a bra tensor gives the next
 /// environment; with a ket tensor, [`update_right`].
 pub(super) fn right_operator(env: &Env, ket: &Tensor, w: &MpoSite) -> Vec<Mat<C64>> {
+    right_operator_impl(env, ket, w, true)
+}
+
+fn right_operator_impl(env: &Env, ket: &Tensor, w: &MpoSite, parallel: bool) -> Vec<Mat<C64>> {
     let l = ket.left;
     let r = env.blocks[0].nrows();
     // x_c[(l', p), r] = Σ_r' A[l', p, r'] env_c[r, r']
-    let x: Vec<Mat<C64>> = env
-        .blocks
-        .par_iter()
-        .map(|e| matmul_seq(ket.as_left_matrix(), e.transpose()))
-        .collect();
+    let x: Vec<Mat<C64>> = if parallel {
+        env.blocks
+            .par_iter()
+            .map(|e| matmul_seq(ket.as_left_matrix(), e.transpose()))
+            .collect()
+    } else {
+        env.blocks
+            .iter()
+            .map(|e| matmul_seq(ket.as_left_matrix(), e.transpose()))
+            .collect()
+    };
     let rows = left_keyed(w);
-    (0..w.left)
-        .into_par_iter()
-        .map(|a| {
-            let mut y = Mat::<C64>::zeros(l, 2 * r);
-            for p_out in 0..2 {
-                for &(c, p_in, f) in &rows[a * 2 + p_out] {
-                    for col in 0..r {
-                        let x_col = x[c].col_as_slice(col);
-                        let y_col = y.col_as_slice_mut(p_out * r + col);
-                        for (row, v) in y_col.iter_mut().enumerate() {
-                            *v += f * x_col[2 * row + p_in];
-                        }
+    let build = |a: usize| {
+        let mut y = Mat::<C64>::zeros(l, 2 * r);
+        for p_out in 0..2 {
+            for &(c, p_in, f) in &rows[a * 2 + p_out] {
+                for col in 0..r {
+                    let x_col = x[c].col_as_slice(col);
+                    let y_col = y.col_as_slice_mut(p_out * r + col);
+                    for (row, v) in y_col.iter_mut().enumerate() {
+                        *v += f * x_col[2 * row + p_in];
                     }
                 }
             }
-            y
-        })
-        .collect()
+        }
+        y
+    };
+    if parallel {
+        (0..w.left).into_par_iter().map(build).collect()
+    } else {
+        (0..w.left).map(build).collect()
+    }
 }

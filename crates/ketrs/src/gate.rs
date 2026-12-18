@@ -16,6 +16,7 @@ pub type Matrix4 = [[C64; 4]; 4];
 /// Multi-qubit operations are built from these via
 /// [`Operation`](crate::Operation), e.g. CX is a controlled [`Gate::X`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Gate {
     /// Hadamard.
     H,
@@ -60,6 +61,7 @@ const I: C64 = C64::new(0.0, 1.0);
 
 impl Gate {
     /// The gate's matrix in the basis `(|0⟩, |1⟩)`.
+    #[must_use]
     pub fn matrix(&self) -> Matrix2 {
         let h = C64::new(FRAC_1_SQRT_2, 0.0);
         match *self {
@@ -96,6 +98,7 @@ impl Gate {
     }
 
     /// The inverse gate, so that `g.inverse().matrix()` is `g.matrix()†`.
+    #[must_use]
     pub fn inverse(&self) -> Gate {
         match *self {
             Gate::H | Gate::X | Gate::Y | Gate::Z => *self,

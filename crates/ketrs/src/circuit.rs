@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 /// Parameterisable rotation family on mixed-dimension qudit sites (`d != 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum QuditRotationKind {
     /// Spin-`s` rotation `exp(-i θ S_x)` (`s = (d - 1)/2`).
     Rx,
@@ -73,7 +74,7 @@ pub enum Operation {
     /// `qubits[i]`, matching Qiskit's `UnitaryGate` on `[q0, q1]`.
     Unitary2 {
         /// The 4×4 matrix.
-        matrix: Matrix4,
+        matrix: Box<Matrix4>,
         /// The qubits, least significant first.
         qubits: [usize; 2],
     },
@@ -138,42 +139,178 @@ pub enum Operation {
     },
 }
 
-impl Operation {
-    /// The qubits this operation acts on.
-    pub fn qubits(&self) -> Vec<usize> {
+/// Stack-backed iterator over the qubit/site indices an [`Operation`] acts on.
+///
+/// Allocates on the heap only for [`Operation::Repeat`], whose body may touch
+/// an arbitrary deduplicated set of sites; all other operations iterate with
+/// zero heap allocations.
+#[derive(Clone, Debug)]
+pub(crate) enum QubitIter<'a> {
+    /// A borrowed prefix slice (empty for 1q/2q ops) followed by `0..=2` inline
+    /// trailing sites.
+    SliceAndInline {
+        slice: &'a [usize],
+        inline: [usize; 2],
+        inline_pos: u8,
+        inline_len: u8,
+    },
+    /// Sites from a [`PauliString`]'s `(qubit, Pauli)` slice.
+    Pauli(&'a [(usize, Pauli)]),
+    /// Contiguous range `0..n` (for [`Operation::Evolve`]).
+    Range(std::ops::Range<usize>),
+    /// Deduplicated site list for [`Operation::Repeat`].
+    Owned(std::vec::IntoIter<usize>),
+}
+
+impl QubitIter<'_> {
+    /// Whether `q` appears in the remaining sites of this iterator.
+    #[inline]
+    pub(crate) fn contains(&self, q: usize) -> bool {
         match self {
-            Operation::Gate { target, .. } => vec![*target],
+            QubitIter::SliceAndInline {
+                slice,
+                inline,
+                inline_pos,
+                inline_len,
+            } => {
+                slice.contains(&q)
+                    || inline[*inline_pos as usize..*inline_len as usize].contains(&q)
+            }
+            QubitIter::Pauli(ops) => ops.iter().any(|&(p, _)| p == q),
+            QubitIter::Range(r) => r.contains(&q),
+            QubitIter::Owned(iter) => iter.as_slice().contains(&q),
+        }
+    }
+}
+
+impl Iterator for QubitIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            QubitIter::SliceAndInline {
+                slice,
+                inline,
+                inline_pos,
+                inline_len,
+            } => {
+                if let Some((&first, rest)) = slice.split_first() {
+                    *slice = rest;
+                    Some(first)
+                } else if *inline_pos < *inline_len {
+                    let q = inline[*inline_pos as usize];
+                    *inline_pos += 1;
+                    Some(q)
+                } else {
+                    None
+                }
+            }
+            QubitIter::Pauli(ops) => {
+                let (&(q, _), rest) = ops.split_first()?;
+                *ops = rest;
+                Some(q)
+            }
+            QubitIter::Range(r) => r.next(),
+            QubitIter::Owned(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for QubitIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            QubitIter::SliceAndInline {
+                slice,
+                inline_pos,
+                inline_len,
+                ..
+            } => slice.len() + usize::from(*inline_len - *inline_pos),
+            QubitIter::Pauli(ops) => ops.len(),
+            QubitIter::Range(r) => r.len(),
+            QubitIter::Owned(iter) => iter.len(),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for QubitIter<'_> {}
+
+impl Operation {
+    /// Stack-backed iterator over the qubits/sites this operation acts on.
+    pub(crate) fn qubits_iter(&self) -> QubitIter<'_> {
+        let fixed1 = |q: usize| QubitIter::SliceAndInline {
+            slice: &[],
+            inline: [q, 0],
+            inline_pos: 0,
+            inline_len: 1,
+        };
+        let fixed2 = |a: usize, b: usize| QubitIter::SliceAndInline {
+            slice: &[],
+            inline: [a, b],
+            inline_pos: 0,
+            inline_len: 2,
+        };
+        match self {
+            Operation::Gate { target, .. } | Operation::QuditUnitary1 { target, .. } => {
+                fixed1(*target)
+            }
             Operation::Controlled {
                 control, target, ..
-            } => vec![*control, *target],
-            Operation::Swap(a, b) => vec![*a, *b],
-            Operation::Unitary2 { qubits, .. } => qubits.to_vec(),
-            Operation::PauliRotation { pauli, .. } => pauli.qubits().collect(),
+            } => fixed2(*control, *target),
+            Operation::Swap(a, b) => fixed2(*a, *b),
+            Operation::Unitary2 { qubits, .. } => fixed2(qubits[0], qubits[1]),
+            Operation::QuditUnitary2 { sites, .. } => fixed2(sites[0], sites[1]),
+            Operation::PauliRotation { pauli, .. } => QubitIter::Pauli(pauli.ops()),
             Operation::MultiControlled {
                 controls, target, ..
-            } => controls.iter().copied().chain([*target]).collect(),
-            Operation::ControlledSwap { controls, a, b } => {
-                controls.iter().copied().chain([*a, *b]).collect()
-            }
-            Operation::QuditUnitary1 { target, .. } => vec![*target],
-            Operation::QuditUnitary2 { sites, .. } => sites.to_vec(),
-            Operation::QuditRotation { sites, .. } => sites.clone(),
-            Operation::Evolve { mpo, .. } => (0..mpo.n_sites()).collect(),
+            } => QubitIter::SliceAndInline {
+                slice: controls.as_slice(),
+                inline: [*target, 0],
+                inline_pos: 0,
+                inline_len: 1,
+            },
+            Operation::ControlledSwap { controls, a, b } => QubitIter::SliceAndInline {
+                slice: controls.as_slice(),
+                inline: [*a, *b],
+                inline_pos: 0,
+                inline_len: 2,
+            },
+            Operation::QuditRotation { sites, .. } => QubitIter::SliceAndInline {
+                slice: sites.as_slice(),
+                inline: [0, 0],
+                inline_pos: 0,
+                inline_len: 0,
+            },
+            Operation::Evolve { mpo, .. } => QubitIter::Range(0..mpo.n_sites()),
             Operation::Repeat { body, .. } => {
                 let mut seen = vec![false; body.n_qubits()];
                 for op in body.ops() {
-                    for q in op.qubits() {
+                    for q in op.qubits_iter() {
                         if q < seen.len() {
                             seen[q] = true;
                         }
                     }
                 }
-                seen.into_iter()
+                let qs: Vec<usize> = seen
+                    .into_iter()
                     .enumerate()
                     .filter_map(|(q, used)| used.then_some(q))
-                    .collect()
+                    .collect();
+                QubitIter::Owned(qs.into_iter())
             }
         }
+    }
+
+    /// The qubits this operation acts on.
+    pub fn qubits(&self) -> Vec<usize> {
+        self.qubits_iter().collect()
     }
 
     /// Whether this operation is one of the specialized `d = 2` qubit variants
@@ -224,6 +361,24 @@ impl Operation {
             }
             op => op,
         }
+    }
+
+    /// Simplify `self` in place (see [`simplified`](Self::simplified)),
+    /// returning whether the operation changed.
+    pub(crate) fn simplify_in_place(&mut self) -> bool {
+        let simplifiable = matches!(
+            self,
+            Operation::MultiControlled { controls, .. } if controls.len() <= 1
+        ) || matches!(
+            self,
+            Operation::ControlledSwap { controls, .. } if controls.is_empty()
+        );
+        if !simplifiable {
+            return false;
+        }
+        let prev = std::mem::replace(self, Operation::Swap(0, 0));
+        *self = prev.simplified();
+        true
     }
 
     /// A controlled swap as `CX(b, a)`, `X` on `b` controlled by `controls`
@@ -337,7 +492,7 @@ impl Operation {
                 b: m(b),
             },
             Operation::Unitary2 { matrix, qubits } => Operation::Unitary2 {
-                matrix: *matrix,
+                matrix: matrix.clone(),
                 qubits: qubits.map(|q| map[q]),
             },
             Operation::PauliRotation { pauli, theta } => Operation::PauliRotation {
@@ -397,20 +552,52 @@ impl Operation {
                 .max()
                 .unwrap_or(0),
             Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
-                self.qubits().into_iter().max().unwrap_or(0)
+                self.qubits_iter().max().unwrap_or(0)
             }
         }
     }
 
     /// Check that every qubit is in range and none is repeated.
     pub fn validate(&self, n_qubits: usize) -> Result<(), Error> {
-        let qubits = self.qubits();
-        for (i, &q) in qubits.iter().enumerate() {
+        let mut iter = self.qubits_iter();
+        let Some(q0) = iter.next() else {
+            return Ok(());
+        };
+        if q0 >= n_qubits {
+            return Err(Error::QubitOutOfRange {
+                qubit: q0,
+                n_qubits,
+            });
+        }
+        let Some(q1) = iter.next() else {
+            return Ok(());
+        };
+        if q1 >= n_qubits {
+            return Err(Error::QubitOutOfRange {
+                qubit: q1,
+                n_qubits,
+            });
+        }
+        if q1 == q0 {
+            return Err(Error::DuplicateQubit(q1));
+        }
+        let mut seen = [0usize; 16];
+        seen[0] = q0;
+        seen[1] = q1;
+        let mut len = 2usize;
+        let mut overflow = Vec::new();
+        for q in iter {
             if q >= n_qubits {
                 return Err(Error::QubitOutOfRange { qubit: q, n_qubits });
             }
-            if qubits[..i].contains(&q) {
+            if seen[..len].contains(&q) || overflow.contains(&q) {
                 return Err(Error::DuplicateQubit(q));
+            }
+            if len < seen.len() {
+                seen[len] = q;
+                len += 1;
+            } else {
+                overflow.push(q);
             }
         }
         Ok(())
@@ -427,7 +614,7 @@ impl Operation {
             | Operation::ControlledSwap { .. }
             | Operation::Unitary2 { .. }
             | Operation::PauliRotation { .. } => {
-                for q in self.qubits() {
+                for q in self.qubits_iter() {
                     if dims[q] != 2 {
                         return Err(Error::InvalidArgument(format!(
                             "qubit operation on site {q} requires dimension 2, got {}",
@@ -564,6 +751,72 @@ impl Operation {
         }
     }
 
+    /// Lowercase operation name used by resource estimation and gate counts.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Operation::Gate { gate, .. } => match gate {
+                Gate::H => "h",
+                Gate::X => "x",
+                Gate::Y => "y",
+                Gate::Z => "z",
+                Gate::S => "s",
+                Gate::Sdg => "sdg",
+                Gate::T => "t",
+                Gate::Tdg => "tdg",
+                Gate::Rx(_) => "rx",
+                Gate::Ry(_) => "ry",
+                Gate::Rz(_) => "rz",
+                Gate::Phase(_) => "p",
+                Gate::U { .. } => "u",
+                Gate::Unitary(_) => "unitary",
+            },
+            Operation::Controlled { gate, .. } => match gate {
+                Gate::X => "cx",
+                Gate::Y => "cy",
+                Gate::Z => "cz",
+                Gate::H => "ch",
+                Gate::Rx(_) => "crx",
+                Gate::Ry(_) => "cry",
+                Gate::Rz(_) => "crz",
+                Gate::Phase(_) => "cp",
+                _ => "cu",
+            },
+            Operation::MultiControlled { gate, controls, .. } => match (gate, controls.len()) {
+                (Gate::X, 2) => "ccx",
+                (Gate::X, _) => "mcx",
+                (Gate::Phase(_), _) => "mcp",
+                _ => "multi_controlled",
+            },
+            Operation::Swap(..) => "swap",
+            Operation::ControlledSwap { controls, .. } => {
+                if controls.len() == 1 {
+                    "cswap"
+                } else {
+                    "controlled_swap"
+                }
+            }
+            Operation::Unitary2 { .. } => "unitary2",
+            Operation::PauliRotation { pauli, .. } => match pauli.ops() {
+                [(_, Pauli::X), (_, Pauli::X)] => "rxx",
+                [(_, Pauli::Y), (_, Pauli::Y)] => "ryy",
+                [(_, Pauli::Z), (_, Pauli::Z)] => "rzz",
+                [(_, Pauli::Z), (_, Pauli::X)] | [(_, Pauli::X), (_, Pauli::Z)] => "rzx",
+                _ => "pauli_rotation",
+            },
+            Operation::QuditUnitary1 { .. } => "qudit_unitary1",
+            Operation::QuditUnitary2 { .. } => "qudit_unitary2",
+            Operation::QuditRotation { kind, .. } => match kind {
+                QuditRotationKind::Rx => "rx",
+                QuditRotationKind::Ry => "ry",
+                QuditRotationKind::Rz => "rz",
+                QuditRotationKind::Phase => "p",
+                QuditRotationKind::CPhase => "cp",
+            },
+            Operation::Evolve { .. } => "evolve",
+            Operation::Repeat { .. } => "repeat",
+        }
+    }
+
     /// The inverse operation.
     pub fn inverse(&self) -> Operation {
         match self {
@@ -592,39 +845,21 @@ impl Operation {
             },
             Operation::ControlledSwap { .. } => self.clone(),
             Operation::Unitary2 { matrix, qubits } => Operation::Unitary2 {
-                matrix: adjoint(matrix),
+                matrix: Box::new(adjoint::<4>(matrix)),
                 qubits: *qubits,
             },
             Operation::PauliRotation { pauli, theta } => Operation::PauliRotation {
                 pauli: pauli.clone(),
                 theta: -theta,
             },
-            Operation::QuditUnitary1 { target, matrix } => {
-                let d = (matrix.len() as f64).sqrt().round() as usize;
-                let mut inv = vec![C64::new(0.0, 0.0); matrix.len()];
-                for i in 0..d {
-                    for j in 0..d {
-                        inv[i * d + j] = matrix[j * d + i].conj();
-                    }
-                }
-                Operation::QuditUnitary1 {
-                    target: *target,
-                    matrix: inv,
-                }
-            }
-            Operation::QuditUnitary2 { sites, matrix } => {
-                let n = (matrix.len() as f64).sqrt().round() as usize;
-                let mut inv = vec![C64::new(0.0, 0.0); matrix.len()];
-                for i in 0..n {
-                    for j in 0..n {
-                        inv[i * n + j] = matrix[j * n + i].conj();
-                    }
-                }
-                Operation::QuditUnitary2 {
-                    sites: *sites,
-                    matrix: inv,
-                }
-            }
+            Operation::QuditUnitary1 { target, matrix } => Operation::QuditUnitary1 {
+                target: *target,
+                matrix: adjoint_flat(matrix),
+            },
+            Operation::QuditUnitary2 { sites, matrix } => Operation::QuditUnitary2 {
+                sites: *sites,
+                matrix: adjoint_flat(matrix),
+            },
             Operation::QuditRotation { kind, sites, theta } => Operation::QuditRotation {
                 kind: *kind,
                 sites: sites.clone(),
@@ -808,6 +1043,7 @@ impl Circuit {
     }
 
     /// Number of classical bits.
+    #[must_use]
     pub fn n_clbits(&self) -> usize {
         self.n_clbits
     }
@@ -914,13 +1150,19 @@ impl Circuit {
         Ok(self)
     }
 
-    /// A branch or loop body must have this circuit's sites and at most its
-    /// classical bits.
+    /// A branch or loop body must have this circuit's sites, at most its
+    /// classical bits, and at most its parameters.
     fn check_block(&self, body: &Circuit) -> Result<(), Error> {
         if body.dims != self.dims || body.n_clbits > self.n_clbits {
             return Err(Error::InvalidArgument(
                 "a block must have the circuit's sites and at most its classical bits".into(),
             ));
+        }
+        if body.n_parameters > self.n_parameters {
+            return Err(Error::InvalidArgument(format!(
+                "a block references {} parameters, but the enclosing circuit has only {}",
+                body.n_parameters, self.n_parameters
+            )));
         }
         Ok(())
     }
@@ -1028,6 +1270,7 @@ impl Circuit {
     }
 
     /// Number of parameters; [`bind`](Self::bind) takes this many values.
+    #[must_use]
     pub fn n_parameters(&self) -> usize {
         self.n_parameters
     }
@@ -1149,6 +1392,7 @@ impl Circuit {
     }
 
     /// Number of sites (qubits or qudits).
+    #[must_use]
     pub fn n_qubits(&self) -> usize {
         self.dims.len()
     }
@@ -1418,6 +1662,7 @@ impl Circuit {
     /// # Panics
     /// If the circuit has measurements, resets or classical control, which
     /// can't be undone.
+    #[must_use]
     pub fn inverse(&self) -> Circuit {
         assert!(self.is_unitary(), "only unitary circuits can be inverted");
         let last = self.ops.len().saturating_sub(1);
@@ -1484,7 +1729,7 @@ impl Circuit {
         // Where each operation's angle ends up, and its factor there.
         let mut angle_at = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
-            if let Some(&q) = op.qubits().iter().find(|q| controls.contains(q)) {
+            if let Some(q) = op.qubits_iter().find(|q| controls.contains(q)) {
                 return Err(Error::DuplicateQubit(q));
             }
             let controlled =
@@ -1771,61 +2016,44 @@ impl Circuit {
     pub fn tdg(&mut self, q: usize) -> &mut Self {
         self.gate(Gate::Tdg, q)
     }
-    /// X rotation `exp(-i θ S_x)` (`s = (d - 1)/2`, matching `RX(θ)` for `d = 2`).
-    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
-    pub fn rx(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        let angle = theta.into();
+    fn single_site_rotation(
+        &mut self,
+        angle: impl Into<Angle>,
+        q: usize,
+        gate: fn(f64) -> Gate,
+        kind: QuditRotationKind,
+    ) -> &mut Self {
+        let angle = angle.into();
         if self.dims.get(q) == Some(&2) {
-            self.gate_rotation(angle, q, Gate::Rx)
+            self.gate_rotation(angle, q, gate)
         } else {
             self.add_rotation(angle, |theta| Operation::QuditRotation {
-                kind: QuditRotationKind::Rx,
+                kind,
                 sites: vec![q],
                 theta,
             })
         }
+    }
+
+    /// X rotation `exp(-i θ S_x)` (`s = (d - 1)/2`, matching `RX(θ)` for `d = 2`).
+    /// Accepts [`Parameter`] angles on both qubit and qudit sites.
+    pub fn rx(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
+        self.single_site_rotation(theta, q, Gate::Rx, QuditRotationKind::Rx)
     }
     /// Y rotation `exp(-i θ S_y)` (`s = (d - 1)/2`, matching `RY(θ)` for `d = 2`).
     /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn ry(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        let angle = theta.into();
-        if self.dims.get(q) == Some(&2) {
-            self.gate_rotation(angle, q, Gate::Ry)
-        } else {
-            self.add_rotation(angle, |theta| Operation::QuditRotation {
-                kind: QuditRotationKind::Ry,
-                sites: vec![q],
-                theta,
-            })
-        }
+        self.single_site_rotation(theta, q, Gate::Ry, QuditRotationKind::Ry)
     }
     /// Z rotation `exp(-i θ S_z)` (`s = (d - 1)/2`, matching `RZ(θ)` for `d = 2`).
     /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn rz(&mut self, theta: impl Into<Angle>, q: usize) -> &mut Self {
-        let angle = theta.into();
-        if self.dims.get(q) == Some(&2) {
-            self.gate_rotation(angle, q, Gate::Rz)
-        } else {
-            self.add_rotation(angle, |theta| Operation::QuditRotation {
-                kind: QuditRotationKind::Rz,
-                sites: vec![q],
-                theta,
-            })
-        }
+        self.single_site_rotation(theta, q, Gate::Rz, QuditRotationKind::Rz)
     }
     /// Phase gate `|j⟩ → exp(i λ j) |j⟩` (matches `P(λ)` for `d = 2`).
     /// Accepts [`Parameter`] angles on both qubit and qudit sites.
     pub fn p(&mut self, lambda: impl Into<Angle>, q: usize) -> &mut Self {
-        let angle = lambda.into();
-        if self.dims.get(q) == Some(&2) {
-            self.gate_rotation(angle, q, Gate::Phase)
-        } else {
-            self.add_rotation(angle, |theta| Operation::QuditRotation {
-                kind: QuditRotationKind::Phase,
-                sites: vec![q],
-                theta,
-            })
-        }
+        self.single_site_rotation(lambda, q, Gate::Phase, QuditRotationKind::Phase)
     }
     /// Generic single-qubit rotation.
     pub fn u(&mut self, theta: f64, phi: f64, lambda: f64, q: usize) -> &mut Self {
@@ -2036,19 +2264,34 @@ impl Circuit {
     /// Arbitrary two-qubit unitary; see [`Operation::Unitary2`] for ordering.
     pub fn unitary2(&mut self, matrix: Matrix4, q0: usize, q1: usize) -> &mut Self {
         self.add(Operation::Unitary2 {
-            matrix,
+            matrix: Box::new(matrix),
             qubits: [q0, q1],
         })
     }
 }
 
-/// `exp(-iθ/2 · P)` as basis changes, a CX parity ladder and one `Rz`:
-/// `P = V Z…Z V†` with `V = H` for X and `V = S H` for Y.
-pub(crate) fn decompose_pauli_rotation(pauli: &PauliString, theta: f64) -> Vec<Operation> {
-    let ops = pauli.ops();
+/// Conjugate transpose of a flat row-major `d × d` square matrix.
+fn adjoint_flat(matrix: &[C64]) -> Vec<C64> {
+    let d = matrix.len().isqrt();
+    debug_assert_eq!(d * d, matrix.len());
+    let mut inv = vec![C64::new(0.0, 0.0); matrix.len()];
+    for i in 0..d {
+        for j in 0..d {
+            inv[i * d + j] = matrix[j * d + i].conj();
+        }
+    }
+    inv
+}
+
+/// `exp(-iθ/2 · P)` as basis changes, a CX parity ladder along `order` and one
+/// central `Rz`: `P = V Z…Z V†` with `V = H` for X and `V = S H` for Y.
+pub(crate) fn decompose_pauli_rotation_ordered(
+    order: &[(usize, Pauli)],
+    theta: f64,
+) -> Vec<Operation> {
     let mut before = Vec::new();
     let mut after = Vec::new();
-    for &(q, p) in ops {
+    for &(q, p) in order {
         let gate = |gate| Operation::Gate { gate, target: q };
         match p {
             Pauli::X => {
@@ -2062,7 +2305,7 @@ pub(crate) fn decompose_pauli_rotation(pauli: &PauliString, theta: f64) -> Vec<O
             Pauli::Z | Pauli::I => {}
         }
     }
-    let ladder: Vec<Operation> = ops
+    let ladder: Vec<Operation> = order
         .windows(2)
         .map(|w| Operation::Controlled {
             gate: Gate::X,
@@ -2070,7 +2313,7 @@ pub(crate) fn decompose_pauli_rotation(pauli: &PauliString, theta: f64) -> Vec<O
             target: w[1].0,
         })
         .collect();
-    let last = ops.last().expect("weight above two").0;
+    let last = order.last().expect("weight above zero").0;
     let mut out = before;
     out.extend(ladder.iter().cloned());
     out.push(Operation::Gate {
@@ -2080,6 +2323,12 @@ pub(crate) fn decompose_pauli_rotation(pauli: &PauliString, theta: f64) -> Vec<O
     out.extend(ladder.into_iter().rev());
     out.extend(after);
     out
+}
+
+/// `exp(-iθ/2 · P)` as basis changes, a CX parity ladder and one `Rz`:
+/// `P = V Z…Z V†` with `V = H` for X and `V = S H` for Y.
+pub(crate) fn decompose_pauli_rotation(pauli: &PauliString, theta: f64) -> Vec<Operation> {
+    decompose_pauli_rotation_ordered(pauli.ops(), theta)
 }
 
 /// A two-qubit unitary (index `2·b₁ + b₀` for `qubits = [q₀, q₁]`) as

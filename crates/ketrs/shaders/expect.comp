@@ -20,49 +20,7 @@
 
 layout(std430, set = 0, binding = 2) writeonly buffer Out { real partial[]; };
 
-#if SUBGROUP
-shared real sums[64];
-
-real reduce_real(real acc) {
-    acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0u) {
-        sums[gl_SubgroupID] = acc;
-    }
-    barrier();
-    real res = real(0.0);
-    if (gl_SubgroupID == 0u) {
-        real v = real(0.0);
-        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
-            v += sums[i];
-        }
-        res = subgroupAdd(v);
-    }
-    return res;
-}
-#else
-shared real sums[256];
-
-real reduce_real(real acc) {
-    uint lane = gl_LocalInvocationID.x;
-    sums[lane] = acc;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            sums[lane] += sums[lane + s];
-        }
-        barrier();
-    }
-    return sums[0];
-}
-#endif
-
-bool is_leader() {
-#if SUBGROUP
-    return gl_SubgroupID == 0u && gl_SubgroupInvocationID == 0u;
-#else
-    return gl_LocalInvocationID.x == 0u;
-#endif
-}
+REDUCE_WORKGROUP(reduce_real, sums, real, real(0.0))
 
 void main() {
     idx_t x = IDX_PC(pc.a);
@@ -81,7 +39,7 @@ void main() {
         real total_sum = reduce_real(total);
         barrier();
         real one_sum = reduce_real(one);
-        if (is_leader()) {
+        if (is_workgroup_leader()) {
             partial[out_base + 2u * gl_WorkGroupID.x] = total_sum;
             partial[out_base + 2u * gl_WorkGroupID.x + 1u] = one_sum;
         }
@@ -168,7 +126,7 @@ void main() {
     }
 
     real total_sum = reduce_real(acc);
-    if (is_leader()) {
+    if (is_workgroup_leader()) {
         partial[out_base + gl_WorkGroupID.x] = total_sum;
     }
 }

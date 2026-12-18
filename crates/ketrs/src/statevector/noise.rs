@@ -39,7 +39,10 @@ impl<T: Scalar> DenseState<T> {
     ) -> Result<Vec<bool>, Error> {
         noise.check()?;
         let mut noisy = Noisy {
-            state: std::mem::replace(self, DenseState::zero(0)),
+            state: DenseState {
+                n_qubits: self.n_qubits,
+                amps: std::mem::take(&mut self.amps),
+            },
             noise: PreparedNoise::new(noise),
         };
         let result = trajectory::run_trajectory(&mut noisy, circuit, rng);
@@ -93,9 +96,8 @@ impl<T: Scalar> DenseState<T> {
         }
         let kraus = channel.kraus();
         let rho = self.reduced_density_matrix(qubits);
-        let probs: Vec<f64> = kraus.iter().map(|k| expectation(k, &rho)).collect();
-        let idx = choose_index(&probs, rng);
-        let inv = 1.0 / probs[idx].sqrt();
+        let (idx, prob) = sample_kraus(kraus, &rho, rng);
+        let inv = 1.0 / prob.sqrt();
         let scaled: Vec<C64> = kraus[idx].iter().map(|&x| x * inv).collect();
         self.apply_steps(&[Step::Matrix {
             qubits: qubits.to_vec(),
@@ -138,6 +140,15 @@ impl Prepared {
     }
 }
 
+/// Which slot of a [`NoiseModel`] a prepared channel belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelSlot {
+    /// Single-qubit channel (`NoiseModel::one_qubit`).
+    OneQubit,
+    /// Two-qubit channel (`NoiseModel::two_qubit`).
+    TwoQubit,
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedNoise<'a> {
     pub(crate) model: &'a NoiseModel,
@@ -154,13 +165,38 @@ impl<'a> PreparedNoise<'a> {
         }
     }
 
-    pub(crate) fn prepared(&self, channel: &Channel) -> &Prepared {
-        let one = self.model.one_qubit.as_ref();
-        if one.is_some_and(|c| std::ptr::eq(c, channel)) {
-            self.one_qubit.as_ref().expect("prepared with the model")
-        } else {
-            self.two_qubit.as_ref().expect("prepared with the model")
+    pub(crate) fn slot(&self, slot: ChannelSlot) -> &Prepared {
+        match slot {
+            ChannelSlot::OneQubit => self.one_qubit.as_ref().expect("prepared with the model"),
+            ChannelSlot::TwoQubit => self.two_qubit.as_ref().expect("prepared with the model"),
         }
+    }
+
+    pub(crate) fn channels_after(
+        &self,
+        op: &crate::circuit::Operation,
+    ) -> Vec<(ChannelSlot, Vec<usize>)> {
+        let qubits = op.qubits();
+        match (&self.two_qubit, qubits.len()) {
+            (Some(_), 2) => vec![(ChannelSlot::TwoQubit, qubits)],
+            _ => match &self.one_qubit {
+                Some(_) => qubits
+                    .iter()
+                    .map(|&q| (ChannelSlot::OneQubit, vec![q]))
+                    .collect(),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn prepared(&self, channel: &Channel) -> &Prepared {
+        let slot =
+            if (channel.n_qubits() == 2 || self.one_qubit.is_none()) && self.two_qubit.is_some() {
+                ChannelSlot::TwoQubit
+            } else {
+                ChannelSlot::OneQubit
+            };
+        self.slot(slot)
     }
 }
 
@@ -202,8 +238,8 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
                 continue;
             }
             steps.push(Step::Gate(Box::new(op.clone())));
-            for (channel, qubits) in self.noise.model.channels_after(op) {
-                match self.noise.prepared(channel) {
+            for (slot, qubits) in self.noise.channels_after(op) {
+                match self.noise.slot(slot) {
                     Prepared::Mixture(terms) => {
                         if let Some(u) = choose(terms, |(p, _)| *p, rng).1.clone() {
                             steps.push(Step::Matrix { qubits, matrix: u });
@@ -212,9 +248,8 @@ impl<T: Scalar> Trajectory for Noisy<'_, T> {
                     Prepared::Kraus(kraus) => {
                         self.state.apply_steps(&std::mem::take(&mut steps))?;
                         let rho = self.state.reduced_density_matrix(&qubits);
-                        let probs: Vec<f64> = kraus.iter().map(|k| expectation(k, &rho)).collect();
-                        let i = choose_index(&probs, rng);
-                        let scale = 1.0 / probs[i].sqrt();
+                        let (i, prob) = sample_kraus(kraus, &rho, rng);
+                        let scale = 1.0 / prob.sqrt();
                         let matrix = kraus[i].iter().map(|&x| x * scale).collect();
                         steps.push(Step::Matrix { qubits, matrix });
                     }
@@ -412,7 +447,7 @@ impl<T: Scalar> DenseState<T> {
 
 /// `Tr(K ρ K†)`, the probability of Kraus operator `K`.
 pub(crate) fn expectation(k: &[C64], rho: &[C64]) -> f64 {
-    let dim = (rho.len() as f64).sqrt() as usize;
+    let dim = rho.len().isqrt();
     let mut total = 0.0;
     for r in 0..dim {
         for a in 0..dim {
@@ -422,6 +457,25 @@ pub(crate) fn expectation(k: &[C64], rho: &[C64]) -> f64 {
         }
     }
     total.max(0.0)
+}
+
+/// Sample a Kraus operator index and its probability `Tr(K ρ K†)`, keeping
+/// probabilities on the stack for 1- and 2-qubit channels (up to 16 operators).
+fn sample_kraus(kraus: &[Vec<C64>], rho: &[C64], rng: &mut impl Rng) -> (usize, f64) {
+    const INLINE_KRAUS: usize = 16;
+    if kraus.len() <= INLINE_KRAUS {
+        let mut probs = [0.0f64; INLINE_KRAUS];
+        for (p, k) in probs.iter_mut().zip(kraus) {
+            *p = expectation(k, rho);
+        }
+        let slice = &probs[..kraus.len()];
+        let idx = choose_index(slice, rng);
+        (idx, slice[idx])
+    } else {
+        let probs: Vec<f64> = kraus.iter().map(|k| expectation(k, rho)).collect();
+        let idx = choose_index(&probs, rng);
+        (idx, probs[idx])
+    }
 }
 
 pub(crate) fn choose_index(weights: &[f64], rng: &mut impl Rng) -> usize {
@@ -442,6 +496,18 @@ pub(crate) fn choose<'t, I>(
     weight: impl Fn(&I) -> f64,
     rng: &mut impl Rng,
 ) -> &'t I {
-    let weights: Vec<f64> = items.iter().map(weight).collect();
-    &items[choose_index(&weights, rng)]
+    let total: f64 = items.iter().map(&weight).sum();
+    let mut x = rng.random::<f64>() * total;
+    let mut last_positive = 0;
+    for (i, item) in items.iter().enumerate() {
+        let w = weight(item);
+        if w > 0.0 {
+            last_positive = i;
+        }
+        if x < w {
+            return item;
+        }
+        x -= w;
+    }
+    &items[last_positive]
 }

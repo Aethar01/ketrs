@@ -79,14 +79,7 @@ const MAX_SPLIT: usize = 16;
 impl Mpo {
     /// The MPO of `hamiltonian` on `n_qubits` qubits, over Paulis.
     pub(crate) fn new(hamiltonian: &PauliSum, n_qubits: usize) -> Result<Mpo, Error> {
-        let (shift, terms) = pauli_terms(hamiltonian, n_qubits)?;
-        let terms: Vec<Term> = terms
-            .into_iter()
-            .map(|(c, ops)| {
-                let ops = ops.into_iter().map(|(q, p)| (q, Local::from(p))).collect();
-                (C64::new(c, 0.0), ops)
-            })
-            .collect();
+        let (shift, terms) = Mpo::elementary_terms(hamiltonian, n_qubits, None)?;
         Ok(Mpo::from_terms(&terms, n_qubits, shift, None))
     }
 
@@ -99,90 +92,7 @@ impl Mpo {
         n_qubits: usize,
         charges: &Charges,
     ) -> Result<Mpo, Error> {
-        let (shift, terms) = pauli_terms(hamiltonian, n_qubits)?;
-        let scale = terms.iter().map(|t| t.0.abs()).fold(0.0, f64::max);
-        // Elementary strings, with the input terms that gave each.
-        let mut strings: HashMap<Suffix, (C64, Vec<usize>)> = HashMap::new();
-        for (index, (c, ops)) in terms.iter().enumerate() {
-            let split = ops
-                .iter()
-                .filter(|&&(q, p)| matches!(p, Pauli::X | Pauli::Y) && charges.distinguishes(q))
-                .count();
-            if split > MAX_SPLIT {
-                return Err(Error::InvalidArgument(format!(
-                    "term {} has {split} X or Y factors on charged qubits, more than {MAX_SPLIT}",
-                    describe(ops)
-                )));
-            }
-            let mut expanded: Vec<Term> = vec![(C64::new(*c, 0.0), Vec::with_capacity(ops.len()))];
-            for &(q, p) in ops {
-                let ladder = match p {
-                    Pauli::X if charges.distinguishes(q) => {
-                        [C64::new(1.0, 0.0), C64::new(1.0, 0.0)]
-                    }
-                    Pauli::Y if charges.distinguishes(q) => {
-                        [C64::new(0.0, -1.0), C64::new(0.0, 1.0)]
-                    }
-                    _ => {
-                        expanded.iter_mut().for_each(|t| t.1.push((q, p.into())));
-                        continue;
-                    }
-                };
-                expanded = expanded
-                    .into_iter()
-                    .flat_map(|(c, ops)| {
-                        [(Local::Lower, ladder[0]), (Local::Raise, ladder[1])].map(|(op, f)| {
-                            let mut ops = ops.clone();
-                            ops.push((q, op));
-                            (c * f, ops)
-                        })
-                    })
-                    .collect();
-            }
-            for (c, ops) in expanded {
-                let entry = strings
-                    .entry(ops)
-                    .or_insert((C64::new(0.0, 0.0), Vec::new()));
-                entry.0 += c;
-                entry.1.push(index);
-            }
-        }
-        let tolerance = 1e-12 * scale;
-        let mut kept: Vec<Term> = Vec::new();
-        let mut broken = Vec::new();
-        for (ops, (c, sources)) in strings {
-            if c.norm() <= tolerance {
-                continue;
-            }
-            let change = charge_change(&ops, charges);
-            if change.iter().any(|&x| x != 0) {
-                broken.push((change, sources));
-            } else {
-                kept.push((c, ops));
-            }
-        }
-        if !broken.is_empty() {
-            broken.sort();
-            let examples: Vec<String> = broken
-                .iter()
-                .take(3)
-                .map(|(change, sources)| {
-                    let names: Vec<String> = sources
-                        .iter()
-                        .take(4)
-                        .map(|&k| describe(&terms[k].1))
-                        .collect();
-                    format!("{} change the charges by {change:?}", names.join(" + "))
-                })
-                .collect();
-            return Err(Error::BreaksSymmetry(format!(
-                "the Hamiltonian doesn't conserve the charges: {} part(s) don't, e.g. {}",
-                broken.len(),
-                examples.join("; ")
-            )));
-        }
-        // A deterministic order, so the MPO doesn't depend on hashing.
-        kept.sort_by(|a, b| a.1.cmp(&b.1));
+        let (shift, kept) = Mpo::elementary_terms(hamiltonian, n_qubits, Some(charges))?;
         Ok(Mpo::from_terms(&kept, n_qubits, shift, Some(charges)))
     }
 
@@ -427,13 +337,12 @@ impl Mpo {
     }
 }
 
+/// Non-identity Hamiltonian terms as `(coefficient, ops)` on increasing qubits.
+type PauliTerms = Vec<(f64, Vec<(usize, Pauli)>)>;
+
 /// The identity coefficient and the other terms of `hamiltonian`, as
 /// `(coefficient, ops)` with ops on increasing qubits.
-#[allow(clippy::type_complexity)]
-fn pauli_terms(
-    hamiltonian: &PauliSum,
-    n_qubits: usize,
-) -> Result<(f64, Vec<(f64, Vec<(usize, Pauli)>)>), Error> {
+fn pauli_terms(hamiltonian: &PauliSum, n_qubits: usize) -> Result<(f64, PauliTerms), Error> {
     if hamiltonian.min_qubits() > n_qubits {
         return Err(Error::QubitOutOfRange {
             qubit: hamiltonian.min_qubits() - 1,

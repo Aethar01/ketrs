@@ -1,5 +1,5 @@
 #version 460
-// ketrs-variants: MAX_N = 16 20 24 28
+// ketrs-variants: MAX_N = 20 24 28
 // Exact double-precision Glynn Gray-code permanent on Vulkan compute.
 //
 // Input matrix `A` (`n × n`, column-major: column `j` at `A[j * n + i]`,

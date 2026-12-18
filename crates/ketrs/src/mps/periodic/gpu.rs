@@ -18,11 +18,11 @@
 //! eigensolves run entirely in GPU memory via [`DeviceOp`].
 
 use crate::error::Error;
-use crate::gpu::{Buffer, GpuContext, Memory};
+use crate::gpu::{Buffer, GpuContext, Memory, slice_as_bytes};
 use crate::mps::gpu::{
     ApplyScratch, COMPLEX, DeviceOp, Gemm, LANCZOS_BYTES, MIN_SPLIT_K, Mix, Operand, Scratch,
-    TARGET_GROUPS, TILE, Table, apply_on_device, bytes_of, compute_barrier, ensure, evolve, gemm,
-    lowest_within, mix, usage,
+    TARGET_GROUPS, TILE, Table, apply_on_device, compute_barrier, ensure, evolve, gemm,
+    lowest_within, mix, push_mix_entry, usage,
 };
 use crate::statevector::eigen::{EigenOptions, Ritz};
 use crate::statevector::krylov::LinearOperator;
@@ -75,7 +75,7 @@ fn acquire_slot_buffer(
     if let Some(buf) = slot.as_ref()
         && Arc::strong_count(buf) == 1
     {
-        if buf.size >= bytes {
+        if buf.size() >= bytes {
             return Ok(Arc::clone(buf));
         }
         *slot = None;
@@ -178,10 +178,10 @@ impl GpuLocalOp {
 
         for spec in &active {
             let l_off = align16(&mut packed);
-            packed.extend_from_slice(bytes_of(&spec.l_stack));
+            packed.extend_from_slice(slice_as_bytes(&spec.l_stack));
 
             let r_off = align16(&mut packed);
-            packed.extend_from_slice(bytes_of(&spec.r_stack));
+            packed.extend_from_slice(slice_as_bytes(&spec.r_stack));
 
             let starts_off = align16(&mut packed);
             let mut at = 0u32;
@@ -196,11 +196,7 @@ impl GpuLocalOp {
             let entries_start = packed.len();
             for row in &spec.rows {
                 for &(sl, p_in, f) in row {
-                    packed.extend_from_slice(&f.re.to_le_bytes());
-                    packed.extend_from_slice(&f.im.to_le_bytes());
-                    packed.extend_from_slice(&(sl as u32).to_le_bytes());
-                    packed.extend_from_slice(&(p_in as u32).to_le_bytes());
-                    packed.extend_from_slice(&[0u8; 8]);
+                    push_mix_entry(&mut packed, f, sl, p_in);
                 }
             }
             if packed.len() == entries_start {
@@ -258,20 +254,19 @@ impl GpuLocalOp {
     }
 
     /// Execute `out = Op x` on the GPU in one command-buffer submission.
-    /// Returns `true` on success, `false` if a Vulkan error occurred (leaving
-    /// the error recorded and allowing graceful CPU fallback).
+    /// Returns `true` on success, `false` if a Vulkan error occurred (clearing
+    /// the recorded error so subsequent calls are not permanently poisoned and
+    /// allowing graceful CPU fallback).
     pub(super) fn try_apply(&self, x: &[C64], out: &mut [C64]) -> bool {
         let len = self.l * self.phys * self.r;
         debug_assert_eq!(x.len(), len);
         debug_assert_eq!(out.len(), len);
-        if self.terms.is_empty() {
-            out.fill(C64::new(0.0, 0.0));
-            return true;
-        }
+        *self.error.lock().expect("GPU periodic error lock") = None;
         apply_on_device(self, x, out);
         self.error
             .lock()
             .expect("GPU periodic error lock")
+            .take()
             .is_none()
     }
 
@@ -329,14 +324,14 @@ impl DeviceOp for GpuLocalOp {
             let mut guard = self.scratch.lock().expect("GPU periodic scratch lock");
             let staging = ensure(ctx, &mut guard.op_staging, upload_bytes, Memory::Upload)?;
             staging.write(packed);
-            Some((staging.buffer, self.data.buffer, upload_bytes))
+            Some((staging.buffer(), self.data.buffer(), upload_bytes))
         } else {
             None
         };
 
         let y = ensure(ctx, &mut s.y, y_bytes, Memory::Device)?.device_address();
         let z_buffer = ensure(ctx, &mut s.z, z_bytes, Memory::Device)?;
-        let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer);
+        let (z, z_buf) = (z_buffer.device_address(), z_buffer.buffer());
         let parts = ensure(ctx, &mut s.parts, parts_bytes, Memory::Device)?.device_address();
         *pending = None;
 

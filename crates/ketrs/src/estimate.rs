@@ -31,10 +31,10 @@
 use crate::circuit::{Circuit, Operation, decompose_unitary2};
 use crate::classical::{Instruction, Piece};
 use crate::error::Error;
-use crate::gate::{Gate, Matrix2};
+use crate::gate::Gate;
 use crate::observable::Pauli;
+use crate::optimize::{exact_eighth_turn, zyz_decompose};
 use std::collections::{BTreeMap, HashMap};
-use std::f64::consts::{FRAC_PI_4, TAU};
 use std::sync::Arc;
 
 const ANGLE_TOL: f64 = 1e-12;
@@ -75,48 +75,8 @@ pub struct ResourceEstimate {
 /// Ross–Selinger typical T-count estimate for a single axial rotation to
 /// accuracy `eps`.
 #[inline]
-pub(crate) fn ross_selinger_t_count(eps: f64) -> u64 {
+fn ross_selinger_t_count(eps: f64) -> u64 {
     (3.0 * (-eps.log2()) + 11.0).ceil().max(1.0) as u64
-}
-
-/// If `theta` is within `ANGLE_TOL` of `k * π/4`, return `Some(k mod 8)` in `0..8`.
-#[inline]
-fn eighth_turns(theta: f64) -> Option<u8> {
-    if !theta.is_finite() {
-        return None;
-    }
-    let wrapped = theta.rem_euclid(TAU);
-    let q = wrapped / FRAC_PI_4;
-    let r = q.round();
-    if (q - r).abs() * FRAC_PI_4 <= ANGLE_TOL {
-        Some((r as i64).rem_euclid(8) as u8)
-    } else {
-        None
-    }
-}
-
-/// Euler ZYZ angles `(theta, phi, lambda)` such that
-/// `U = e^{iγ} Rz(phi) Ry(theta) Rz(lambda)` up to global phase.
-fn zyz_angles(m: &Matrix2) -> (f64, f64, f64) {
-    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    let half_phase = det.arg() * 0.5;
-    let inv = num_complex::Complex64::cis(-half_phase);
-    let u00 = m[0][0] * inv;
-    let u10 = m[1][0] * inv;
-    let u11 = m[1][1] * inv;
-
-    let c = u00.norm().clamp(0.0, 1.0);
-    let s = u10.norm().clamp(0.0, 1.0);
-    let theta = 2.0 * s.atan2(c);
-    if s < ANGLE_TOL {
-        (0.0, 0.0, 2.0 * u11.arg())
-    } else if c < ANGLE_TOL {
-        (std::f64::consts::PI, 2.0 * u10.arg(), 0.0)
-    } else {
-        let half_sum = u11.arg();
-        let half_diff = u10.arg();
-        (theta, half_sum + half_diff, half_sum - half_diff)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -309,9 +269,9 @@ impl Estimator {
         }
 
         s.total_gates = s.total_gates.saturating_add(1);
-        add_count(&mut s.gate_counts, op_name(op), 1);
+        add_count(&mut s.gate_counts, op.name(), 1);
 
-        for q in op.qubits() {
+        for q in op.qubits_iter() {
             if q < touched.len() {
                 touched[q] = true;
             }
@@ -503,7 +463,7 @@ impl Estimator {
         if is_param {
             return (self.t_rot, self.t_rot, basis_c, 1);
         }
-        match eighth_turns(theta) {
+        match exact_eighth_turn(theta, ANGLE_TOL) {
             Some(0) => (0, 0, 0, 0),
             Some(2 | 4 | 6) => (0, 0, 1, 0),
             Some(1 | 7) => (1, 1, basis_c, 0),
@@ -521,7 +481,7 @@ impl Estimator {
             Gate::Rx(a) | Gate::Ry(a) => self.cost_axial_angle(a, is_param, true),
             Gate::U { theta, phi, lambda } => self.cost_zyz(theta, phi, lambda),
             Gate::Unitary(m) => {
-                let (theta, phi, lambda) = zyz_angles(&m);
+                let (theta, phi, lambda, _) = zyz_decompose(&m, ANGLE_TOL);
                 self.cost_zyz(theta, phi, lambda)
             }
         }
@@ -574,7 +534,7 @@ impl Estimator {
             }
             Gate::Phase(a) => {
                 if !is_param {
-                    match eighth_turns(a) {
+                    match exact_eighth_turn(a, ANGLE_TOL) {
                         Some(0) => return,
                         Some(4) => {
                             // CPhase(π) = CZ
@@ -615,9 +575,8 @@ impl Estimator {
                 sync(t_depths, td);
             }
             Gate::Unitary(m) => {
-                let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-                let gamma = det.arg() * 0.5;
-                let (theta, phi, lambda) = zyz_angles(&m);
+                let (theta, phi, lambda, gamma_u) = zyz_decompose(&m, ANGLE_TOL);
+                let gamma = gamma_u + (phi + lambda) * 0.5;
                 let (t, td, c, r) = self.cost_controlled_zyz(theta, phi, lambda, gamma);
                 s.t_count = s.t_count.saturating_add(t);
                 s.clifford_count = s.clifford_count.saturating_add(c);
@@ -712,71 +671,6 @@ fn merge_repeated(
         if q < touched.len() {
             touched[q] = true;
         }
-    }
-}
-
-fn op_name(op: &Operation) -> &'static str {
-    match op {
-        Operation::Gate { gate, .. } => match gate {
-            Gate::H => "h",
-            Gate::X => "x",
-            Gate::Y => "y",
-            Gate::Z => "z",
-            Gate::S => "s",
-            Gate::Sdg => "sdg",
-            Gate::T => "t",
-            Gate::Tdg => "tdg",
-            Gate::Rx(_) => "rx",
-            Gate::Ry(_) => "ry",
-            Gate::Rz(_) => "rz",
-            Gate::Phase(_) => "p",
-            Gate::U { .. } => "u",
-            Gate::Unitary(_) => "unitary",
-        },
-        Operation::Controlled { gate, .. } => match gate {
-            Gate::X => "cx",
-            Gate::Y => "cy",
-            Gate::Z => "cz",
-            Gate::H => "ch",
-            Gate::Rx(_) => "crx",
-            Gate::Ry(_) => "cry",
-            Gate::Rz(_) => "crz",
-            Gate::Phase(_) => "cp",
-            _ => "cu",
-        },
-        Operation::MultiControlled { gate, controls, .. } => match (gate, controls.len()) {
-            (Gate::X, 2) => "ccx",
-            (Gate::X, _) => "mcx",
-            (Gate::Phase(_), _) => "mcp",
-            _ => "multi_controlled",
-        },
-        Operation::Swap(..) => "swap",
-        Operation::ControlledSwap { controls, .. } => {
-            if controls.len() == 1 {
-                "cswap"
-            } else {
-                "controlled_swap"
-            }
-        }
-        Operation::Unitary2 { .. } => "unitary2",
-        Operation::PauliRotation { pauli, .. } => match pauli.ops() {
-            [(_, Pauli::X), (_, Pauli::X)] => "rxx",
-            [(_, Pauli::Y), (_, Pauli::Y)] => "ryy",
-            [(_, Pauli::Z), (_, Pauli::Z)] => "rzz",
-            [(_, Pauli::Z), (_, Pauli::X)] | [(_, Pauli::X), (_, Pauli::Z)] => "rzx",
-            _ => "pauli_rotation",
-        },
-        Operation::QuditUnitary1 { .. } => "qudit_unitary1",
-        Operation::QuditUnitary2 { .. } => "qudit_unitary2",
-        Operation::QuditRotation { kind, .. } => match kind {
-            crate::circuit::QuditRotationKind::Rx => "rx",
-            crate::circuit::QuditRotationKind::Ry => "ry",
-            crate::circuit::QuditRotationKind::Rz => "rz",
-            crate::circuit::QuditRotationKind::Phase => "p",
-            crate::circuit::QuditRotationKind::CPhase => "cp",
-        },
-        Operation::Evolve { .. } => "evolve",
-        Operation::Repeat { .. } => "repeat",
     }
 }
 

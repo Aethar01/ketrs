@@ -487,10 +487,11 @@ macro_rules! from_circuit {
             /// Run `circuit` on `|0…0⟩`.
             ///
             /// # Panics
-            /// If `circuit` has unbound parameters; use
+            /// If `circuit` has unbound parameters, non-unitary instructions
+            /// (measurements, resets, or classical control flow), qudit sites,
+            /// or unsupported operations such as MPO evolution; use
             /// [`try_from_circuit`](Self::try_from_circuit) to get an error
-            /// instead. Complex amplitudes represent every operation, so
-            /// nothing else fails.
+            /// instead.
             pub fn from_circuit(circuit: &Circuit) -> Self {
                 Self::try_from_circuit(circuit).unwrap_or_else(|e| panic!("{e}"))
             }

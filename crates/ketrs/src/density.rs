@@ -12,7 +12,7 @@
 use crate::circuit::{Circuit, Operation};
 use crate::classical::{Instruction, Piece};
 use crate::error::Error;
-use crate::fusion::local_matrix;
+use crate::fusion::{LocalMatrix, local_matrix_stack};
 use crate::gate::Gate;
 use crate::observable::{Pauli, PauliString, PauliSum};
 use crate::statevector::hamiltonian::{GroupedPauliSum, Imaginary, diagonal_entry};
@@ -75,7 +75,8 @@ impl Channel {
                     })
                     .sum();
                 let want = if r == c { ONE } else { ZERO };
-                if (sum - want).norm() > 1e-10 {
+                let err = (sum - want).norm();
+                if err.is_nan() || err > 1e-10 {
                     return Err(Error::InvalidArgument(
                         "Kraus operators are not trace preserving (Σ K†K ≠ 1)".into(),
                     ));
@@ -145,6 +146,11 @@ impl Channel {
     /// Amplitude damping (energy relaxation): `|1⟩` decays to `|0⟩` with
     /// probability `γ`.
     pub fn amplitude_damping(gamma: f64) -> Result<Self, Error> {
+        if !gamma.is_finite() || !(0.0..=1.0).contains(&gamma) {
+            return Err(Error::InvalidArgument(format!(
+                "amplitude damping parameter {gamma} must lie in [0, 1]"
+            )));
+        }
         let c = |x: f64| C64::new(x, 0.0);
         Self::from_kraus(vec![
             vec![vec![ONE, ZERO], vec![ZERO, c((1.0 - gamma).sqrt())]],
@@ -155,6 +161,11 @@ impl Channel {
     /// Phase damping (pure dephasing): off-diagonal elements shrink by
     /// `√(1 − λ)`.
     pub fn phase_damping(lambda: f64) -> Result<Self, Error> {
+        if !lambda.is_finite() || !(0.0..=1.0).contains(&lambda) {
+            return Err(Error::InvalidArgument(format!(
+                "phase damping parameter {lambda} must lie in [0, 1]"
+            )));
+        }
         let c = |x: f64| C64::new(x, 0.0);
         Self::from_kraus(vec![
             vec![vec![ONE, ZERO], vec![ZERO, c((1.0 - lambda).sqrt())]],
@@ -357,7 +368,7 @@ pub struct NoiseModel {
     pub two_qubit: Option<Channel>,
     /// `[P(read 1 | 0), P(read 0 | 1)]`: the chance that a measurement
     /// records the wrong bit (the state collapses to the true outcome).
-    /// Used by noisy trajectories; density matrices don't measure.
+    /// Used by noisy trajectories and noisy density-matrix sampling.
     pub readout: Option<[f64; 2]>,
 }
 
@@ -397,10 +408,17 @@ pub struct DensityMatrix {
 
 impl DensityMatrix {
     /// `|0…0⟩⟨0…0|`.
+    ///
+    /// # Panics
+    /// If `2 * n_qubits >= usize::BITS as usize`.
     pub fn zero(n_qubits: usize) -> Self {
+        let doubled = n_qubits
+            .checked_mul(2)
+            .filter(|&d| d < usize::BITS as usize)
+            .expect("density matrix dimension overflows usize");
         DensityMatrix {
             n_qubits,
-            vec: Statevector::zero(2 * n_qubits),
+            vec: Statevector::zero(doubled),
         }
     }
 
@@ -572,6 +590,9 @@ impl DensityMatrix {
 
     /// Draw `shots` basis-state indices from the diagonal.
     pub fn sample(&self, shots: usize, rng: &mut impl Rng) -> Vec<usize> {
+        if shots == 0 {
+            return Vec::new();
+        }
         let cumulative: Vec<f64> = self
             .probabilities()
             .iter()
@@ -580,7 +601,9 @@ impl DensityMatrix {
                 Some(*acc)
             })
             .collect();
-        let total = cumulative[cumulative.len() - 1];
+        let Some(&total) = cumulative.last() else {
+            return Vec::new();
+        };
         (0..shots)
             .map(|_| {
                 let r = rng.random::<f64>() * total;
@@ -835,10 +858,19 @@ impl DensityMatrix {
                 continue;
             }
             let channels = noise.channels_after(op);
-            match local_matrix(op) {
-                Some((local, u)) if !channels.is_empty() => {
+            match local_matrix_stack(op) {
+                Some(LocalMatrix::One(q, u)) if !channels.is_empty() => {
+                    let flat = [u[0][0], u[0][1], u[1][0], u[1][1]];
                     steps.push(superoperator_step(
-                        &noisy_gate(&u, &local, &channels),
+                        &noisy_gate(&flat, &[q], &channels),
+                        &[q],
+                        n,
+                    ));
+                }
+                Some(LocalMatrix::Two(local, u)) if !channels.is_empty() => {
+                    let flat: [C64; 16] = std::array::from_fn(|idx| u[idx / 4][idx % 4]);
+                    steps.push(superoperator_step(
+                        &noisy_gate(&flat, &local, &channels),
                         &local,
                         n,
                     ));
@@ -914,9 +946,9 @@ fn superoperator_step(channel: &Channel, qubits: &[usize], n: usize) -> Step {
 /// The gate `u` on `qubits` followed by `channels` (each on some of those
 /// qubits), as one channel on `qubits`: Kraus operators `Kₙ ⋯ K₁ u` for
 /// every choice of one Kraus operator per channel.
-fn noisy_gate(u: &[Vec<C64>], qubits: &[usize], channels: &[(&Channel, Vec<usize>)]) -> Channel {
+fn noisy_gate(u: &[C64], qubits: &[usize], channels: &[(&Channel, Vec<usize>)]) -> Channel {
     let dim = 1 << qubits.len();
-    let mut kraus: Vec<Vec<C64>> = vec![u.iter().flatten().copied().collect()];
+    let mut kraus: Vec<Vec<C64>> = vec![u.to_vec()];
     for (channel, on) in channels {
         // Positions of the channel's qubits among the gate's.
         let bits: Vec<usize> = on
@@ -997,13 +1029,10 @@ fn conjugate(op: &Operation, shift: usize) -> Operation {
             a: a + shift,
             b: b + shift,
         },
-        Operation::Unitary2 { .. } => {
-            let (qubits, m) = local_matrix(op).expect("two-qubit operation");
-            Operation::Unitary2 {
-                matrix: std::array::from_fn(|r| std::array::from_fn(|c| m[r][c].conj())),
-                qubits: [qubits[0] + shift, qubits[1] + shift],
-            }
-        }
+        Operation::Unitary2 { matrix, qubits } => Operation::Unitary2 {
+            matrix: Box::new(matrix.map(|row| row.map(|x| x.conj()))),
+            qubits: [qubits[0] + shift, qubits[1] + shift],
+        },
         Operation::PauliRotation { pauli, theta } => {
             // (e^{-iθP/2})* = e^{iθP*/2}, and P* = (−1)^{#Y} P.
             let n_y = pauli.ops().iter().filter(|&&(_, p)| p == Pauli::Y).count();

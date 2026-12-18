@@ -16,7 +16,8 @@
 //! - 3 `CX`s in the general case (Vatan & Williams, Phys. Rev. A 69, 032315).
 
 use crate::circuit::Operation;
-use crate::gate::{Gate, Matrix2, Matrix4};
+use crate::fusion::{LocalMatrix, local_matrix_stack};
+use crate::gate::{Gate, Matrix2, Matrix4, adjoint};
 use crate::observable::{Pauli, PauliString};
 use crate::optimize::Basis;
 use crate::optimize::one_qubit::{
@@ -44,10 +45,6 @@ fn mat4_mul(a: &Matrix4, b: &Matrix4) -> Matrix4 {
     std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
 }
 
-fn mat4_adj(m: &Matrix4) -> Matrix4 {
-    std::array::from_fn(|r| std::array::from_fn(|c| m[c][r].conj()))
-}
-
 fn mat4_transpose(m: &Matrix4) -> Matrix4 {
     std::array::from_fn(|r| std::array::from_fn(|c| m[c][r]))
 }
@@ -62,32 +59,19 @@ pub(crate) fn kron2(b: &Matrix2, a: &Matrix2) -> Matrix4 {
     std::array::from_fn(|r| std::array::from_fn(|c| b[r >> 1][c >> 1] * a[r & 1][c & 1]))
 }
 
-/// Determinant of a 4×4 complex matrix via cofactor expansion.
-fn mat4_det(m: &Matrix4) -> C64 {
-    let det3 = |rows: [usize; 3], cols: [usize; 3]| -> C64 {
-        let [r0, r1, r2] = rows;
+/// Determinant of a 4×4 matrix via cofactor expansion.
+fn mat4_det<T>(m: &[[T; 4]; 4]) -> T
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
+{
+    let det3 = |cols: [usize; 3]| -> T {
         let [c0, c1, c2] = cols;
-        m[r0][c0] * (m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1])
-            - m[r0][c1] * (m[r1][c0] * m[r2][c2] - m[r1][c2] * m[r2][c0])
-            + m[r0][c2] * (m[r1][c0] * m[r2][c1] - m[r1][c1] * m[r2][c0])
+        m[1][c0] * (m[2][c1] * m[3][c2] - m[2][c2] * m[3][c1])
+            - m[1][c1] * (m[2][c0] * m[3][c2] - m[2][c2] * m[3][c0])
+            + m[1][c2] * (m[2][c0] * m[3][c1] - m[2][c1] * m[3][c0])
     };
-    m[0][0] * det3([1, 2, 3], [1, 2, 3]) - m[0][1] * det3([1, 2, 3], [0, 2, 3])
-        + m[0][2] * det3([1, 2, 3], [0, 1, 3])
-        - m[0][3] * det3([1, 2, 3], [0, 1, 2])
-}
-
-/// Determinant of a 4×4 real matrix.
-fn mat4_det_real(m: &[[f64; 4]; 4]) -> f64 {
-    let det3 = |rows: [usize; 3], cols: [usize; 3]| -> f64 {
-        let [r0, r1, r2] = rows;
-        let [c0, c1, c2] = cols;
-        m[r0][c0] * (m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1])
-            - m[r0][c1] * (m[r1][c0] * m[r2][c2] - m[r1][c2] * m[r2][c0])
-            + m[r0][c2] * (m[r1][c0] * m[r2][c1] - m[r1][c1] * m[r2][c0])
-    };
-    m[0][0] * det3([1, 2, 3], [1, 2, 3]) - m[0][1] * det3([1, 2, 3], [0, 2, 3])
-        + m[0][2] * det3([1, 2, 3], [0, 1, 3])
-        - m[0][3] * det3([1, 2, 3], [0, 1, 2])
+    m[0][0] * det3([1, 2, 3]) - m[0][1] * det3([0, 2, 3]) + m[0][2] * det3([0, 1, 3])
+        - m[0][3] * det3([0, 1, 2])
 }
 
 /// Jacobi eigendecomposition of an `n × n` real symmetric matrix (`n <= 4`).
@@ -217,7 +201,7 @@ fn simultaneous_real_evd(re: &[[f64; 4]; 4], im: &[[f64; 4]; 4]) -> [[f64; 4]; 4
     }
 
     // Ensure det(v) = +1 so v ∈ SO(4).
-    if mat4_det_real(&v) < 0.0 {
+    if mat4_det(&v) < 0.0 {
         for row in &mut v {
             row[0] = -row[0];
         }
@@ -277,7 +261,7 @@ fn factor_kron(k: &Matrix4) -> (Matrix2, Matrix2, f64) {
 fn so4_to_su2_pair(o: &[[f64; 4]; 4]) -> (Matrix2, Matrix2, f64) {
     let q = magic_q();
     let oc: Matrix4 = std::array::from_fn(|r| std::array::from_fn(|c| C64::new(o[r][c], 0.0)));
-    let k = mat4_mul(&mat4_mul(&q, &oc), &mat4_adj(&q));
+    let k = mat4_mul(&mat4_mul(&q, &oc), &adjoint(&q));
     factor_kron(&k)
 }
 
@@ -303,7 +287,7 @@ pub(crate) fn kak_decompose(u: &Matrix4) -> KakDecomposition {
     let u_su: Matrix4 = std::array::from_fn(|r| std::array::from_fn(|c| u[r][c] * scale));
 
     let q = magic_q();
-    let q_adj = mat4_adj(&q);
+    let q_adj = adjoint(&q);
     let u_b = mat4_mul(&mat4_mul(&q_adj, &u_su), &q);
 
     // M = U_B^T U_B is complex symmetric & unitary; Re(M) and Im(M) commute.
@@ -350,7 +334,7 @@ pub(crate) fn kak_decompose(u: &Matrix4) -> KakDecomposition {
     }
 
     // Ensure det(O_L) = +1 (if -1, negate col 0 of O_L and shift φ_0 by π).
-    if mat4_det_real(&o_l) < 0.0 {
+    if mat4_det(&o_l) < 0.0 {
         for row in &mut o_l {
             row[0] = -row[0];
         }
@@ -359,25 +343,23 @@ pub(crate) fn kak_decompose(u: &Matrix4) -> KakDecomposition {
 
     // Now U_B = O_L · diag(e^{i φ_k}) · O_R^T with O_L, O_R ∈ SO(4) and
     // det(D) = e^{i Σ φ_k} = +1, so Σ φ_k = 2π·n. Shift φ_0 so Σ φ_k = 0.
-    let mut sum_phi: f64 = phis.iter().sum();
+    let sum_phi: f64 = phis.iter().sum();
     // Round sum_phi / (2π) to nearest integer.
     let wraps = (sum_phi / (2.0 * PI)).round();
     phis[0] -= wraps * 2.0 * PI;
-    sum_phi = phis.iter().sum();
-    let _ = sum_phi;
 
     // Extract raw interaction coordinates (cx, cy, cz):
     // φ_0 =  cx - cy + cz
     // φ_1 =  cx + cy - cz
     // φ_2 = -cx - cy - cz
     // φ_3 = -cx + cy + cz
-    let mut cx = (phis[0] + phis[1]) * 0.5;
-    let mut cy = (phis[1] + phis[3]) * 0.5;
-    let mut cz = (phis[0] + phis[3]) * 0.5;
+    let cx = (phis[0] + phis[1]) * 0.5;
+    let cy = (phis[1] + phis[3]) * 0.5;
+    let cz = (phis[0] + phis[3]) * 0.5;
 
-    let (mut a1, mut b1, s1) = so4_to_su2_pair(&o_l);
+    let (a1, b1, s1) = so4_to_su2_pair(&o_l);
     let o_rt = std::array::from_fn(|r| std::array::from_fn(|c| o_r[c][r]));
-    let (mut a0, mut b0, s0) = so4_to_su2_pair(&o_rt);
+    let (a0, b0, s0) = so4_to_su2_pair(&o_rt);
     if s0 * s1 < 0.0 {
         global_phase += PI;
     }
@@ -386,18 +368,7 @@ pub(crate) fn kak_decompose(u: &Matrix4) -> KakDecomposition {
     //   π/4 ≥ cx ≥ cy ≥ |cz| ≥ 0, and if cx == π/4 then cz ≥ 0.
     // All local Clifford adjustments preserve
     //   e^{iγ} (b1 ⊗ a1) exp(i(cx XX + cy YY + cz ZZ)) (b0 ⊗ a0) == U!
-    canonicalize_weyl(
-        &mut cx,
-        &mut cy,
-        &mut cz,
-        &mut a0,
-        &mut b0,
-        &mut a1,
-        &mut b1,
-        &mut global_phase,
-    );
-
-    KakDecomposition {
+    let mut decomp = KakDecomposition {
         a0,
         b0,
         a1,
@@ -405,138 +376,143 @@ pub(crate) fn kak_decompose(u: &Matrix4) -> KakDecomposition {
         cx,
         cy,
         cz,
-        global_phase: wrap_pi(global_phase),
-    }
+        global_phase,
+    };
+    decomp.canonicalize_weyl();
+    decomp.global_phase = wrap_pi(decomp.global_phase);
+    decomp
 }
 
-/// Shift `(cx, cy, cz)` into the canonical Weyl chamber by absorbing local
-/// Clifford gates into `(a0, b0, a1, b1)` and `global_phase`.
-#[allow(clippy::too_many_arguments)]
-fn canonicalize_weyl(
-    cx: &mut f64,
-    cy: &mut f64,
-    cz: &mut f64,
-    a0: &mut Matrix2,
-    b0: &mut Matrix2,
-    a1: &mut Matrix2,
-    b1: &mut Matrix2,
-    phase: &mut f64,
-) {
-    // Helper: shift coordinate by k * π/2 using exp(i π/2 PP) = i (P ⊗ P).
-    // exp(i(c + k π/2) PP) = i^k (P^k ⊗ P^k) exp(i c PP).
-    let shift_axis =
-        |c: &mut f64, p: &Matrix2, a1: &mut Matrix2, b1: &mut Matrix2, phase: &mut f64| {
-            // Reduce c into (-π/4, π/4] by subtracting multiples of π/2:
-            // exp(i c PP) = exp(i (c - k π/2) PP) · exp(i k π/2 PP) = i^k (P^k ⊗ P^k) exp(i c' PP).
-            let k = (*c / FRAC_PI_2).round() as i64;
-            if k != 0 {
-                *c -= (k as f64) * FRAC_PI_2;
-                let k_mod4 = k.rem_euclid(4);
-                *phase += (k_mod4 as f64) * FRAC_PI_2;
-                if k_mod4 % 2 == 1 {
-                    *a1 = mat2_mul(a1, p);
-                    *b1 = mat2_mul(b1, p);
-                }
+impl KakDecomposition {
+    /// Reduce coordinate `c` into `(-π/4, π/4]` using `exp(i π/2 PP) = i (P ⊗ P)`.
+    fn shift_axis(c: &mut f64, p: &Matrix2, a1: &mut Matrix2, b1: &mut Matrix2, phase: &mut f64) {
+        let k = (*c / FRAC_PI_2).round() as i64;
+        if k != 0 {
+            *c -= (k as f64) * FRAC_PI_2;
+            let k_mod4 = k.rem_euclid(4);
+            *phase += (k_mod4 as f64) * FRAC_PI_2;
+            if k_mod4 % 2 == 1 {
+                *a1 = mat2_mul(a1, p);
+                *b1 = mat2_mul(b1, p);
             }
-        };
-
-    let mx = Gate::X.matrix();
-    let my = Gate::Y.matrix();
-    let mz = Gate::Z.matrix();
-    let mh = Gate::H.matrix(); // H X H = Z, H Z H = X, H Y H = -Y
-    let ms = Gate::S.matrix(); // S X S† = Y, S Y S† = -X, S Z S† = Z
-    let msdg = Gate::Sdg.matrix();
-
-    // Step 1: reduce each coordinate into [-π/4, π/4].
-    shift_axis(cx, &mx, a1, b1, phase);
-    shift_axis(cy, &my, a1, b1, phase);
-    shift_axis(cz, &mz, a1, b1, phase);
-
-    // Helper: conjugate by local (u ⊗ u) on left and (u† ⊗ u†) on right:
-    // (u† ⊗ u†) · [u⊗u · E · u†⊗u†] · (u ⊗ u) = E.
-    // So replacing E with E' = (u⊗u) E (u†⊗u†) updates:
-    //   a1 <- a1 u†,  b1 <- b1 u†,  a0 <- u a0,  b0 <- u b0.
-    let conj_both = |u: &Matrix2,
-                     u_adj: &Matrix2,
-                     a0: &mut Matrix2,
-                     b0: &mut Matrix2,
-                     a1: &mut Matrix2,
-                     b1: &mut Matrix2| {
-        *a1 = mat2_mul(a1, u_adj);
-        *b1 = mat2_mul(b1, u_adj);
-        *a0 = mat2_mul(u, a0);
-        *b0 = mat2_mul(u, b0);
-    };
-
-    // Helper: negate two coordinates using (P ⊗ I):
-    // (X ⊗ I) (cx XX + cy YY + cz ZZ) (X ⊗ I) = cx XX - cy YY - cz ZZ!
-    let flip_yz = |cy: &mut f64, cz: &mut f64, a0: &mut Matrix2, a1: &mut Matrix2| {
-        *cy = -*cy;
-        *cz = -*cz;
-        *a1 = mat2_mul(a1, &mx);
-        *a0 = mat2_mul(&mx, a0);
-    };
-    let flip_xz = |cx: &mut f64, cz: &mut f64, a0: &mut Matrix2, a1: &mut Matrix2| {
-        *cx = -*cx;
-        *cz = -*cz;
-        *a1 = mat2_mul(a1, &my);
-        *a0 = mat2_mul(&my, a0);
-    };
-    let flip_xy = |cx: &mut f64, cy: &mut f64, a0: &mut Matrix2, a1: &mut Matrix2| {
-        *cx = -*cx;
-        *cy = -*cy;
-        *a1 = mat2_mul(a1, &mz);
-        *a0 = mat2_mul(&mz, a0);
-    };
-
-    // Step 2: sort |cx| >= |cy| >= |cz| via local Cliffords.
-    // (S ⊗ S) swaps X <-> Y (with (-X)(-X)=+XX, YY=+YY), preserves Z!
-    // (H ⊗ H) swaps X <-> Z, preserves Y (with (-Y)(-Y)=+YY)!
-    if cx.abs() < cy.abs() {
-        std::mem::swap(cx, cy);
-        conj_both(&ms, &msdg, a0, b0, a1, b1);
-    }
-    if cx.abs() < cz.abs() {
-        std::mem::swap(cx, cz);
-        conj_both(&mh, &mh, a0, b0, a1, b1);
-    }
-    if cy.abs() < cz.abs() {
-        // Swap Y <-> Z via Rx(π/2): Rx(π/2) Y Rx(-π/2) = Z, Rx(π/2) Z Rx(-π/2) = -Y.
-        std::mem::swap(cy, cz);
-        let rx_p = Gate::Rx(FRAC_PI_2).matrix();
-        let rx_m = Gate::Rx(-FRAC_PI_2).matrix();
-        conj_both(&rx_p, &rx_m, a0, b0, a1, b1);
+        }
     }
 
-    // Step 3: make cx >= 0 and cy >= 0 by flipping pairs of signs.
-    if *cx < 0.0 && *cy < 0.0 {
-        flip_xy(cx, cy, a0, a1);
-    } else if *cx < 0.0 {
-        flip_xz(cx, cz, a0, a1);
-    } else if *cy < 0.0 {
-        flip_yz(cy, cz, a0, a1);
+    /// Conjugate the entangling core by `u ⊗ u`, absorbing `u† ⊗ u†` into
+    /// `(a1, b1)` and `u ⊗ u` into `(a0, b0)`.
+    fn conj_both(&mut self, u: &Matrix2, u_adj: &Matrix2) {
+        self.a1 = mat2_mul(&self.a1, u_adj);
+        self.b1 = mat2_mul(&self.b1, u_adj);
+        self.a0 = mat2_mul(u, &self.a0);
+        self.b0 = mat2_mul(u, &self.b0);
     }
 
-    // Step 4: boundary of Weyl chamber: if cx == π/4 and cz < 0,
-    // shift cx by -π/2 -> -π/4, then flip_xz gives cx = +π/4, cz = -cz > 0!
-    if (*cx - FRAC_PI_4).abs() < 1e-12 && *cz < -1e-12 {
-        // exp(i(π/4 XX + cy YY + cz ZZ)) = i (X⊗X) exp(i(-π/4 XX + cy YY + cz ZZ))
-        *cx -= FRAC_PI_2;
-        *phase += FRAC_PI_2;
-        *a1 = mat2_mul(a1, &mx);
-        *b1 = mat2_mul(b1, &mx);
-        flip_xz(cx, cz, a0, a1);
+    /// Negate `(cy, cz)` via `(X ⊗ I) (cx XX + cy YY + cz ZZ) (X ⊗ I)`.
+    fn flip_yz(&mut self, mx: &Matrix2) {
+        self.cy = -self.cy;
+        self.cz = -self.cz;
+        self.a1 = mat2_mul(&self.a1, mx);
+        self.a0 = mat2_mul(mx, &self.a0);
     }
 
-    // Clean tiny zeros.
-    if cx.abs() < 1e-13 {
-        *cx = 0.0;
+    /// Negate `(cx, cz)` via `(Y ⊗ I) (cx XX + cy YY + cz ZZ) (Y ⊗ I)`.
+    fn flip_xz(&mut self, my: &Matrix2) {
+        self.cx = -self.cx;
+        self.cz = -self.cz;
+        self.a1 = mat2_mul(&self.a1, my);
+        self.a0 = mat2_mul(my, &self.a0);
     }
-    if cy.abs() < 1e-13 {
-        *cy = 0.0;
+
+    /// Negate `(cx, cy)` via `(Z ⊗ I) (cx XX + cy YY + cz ZZ) (Z ⊗ I)`.
+    fn flip_xy(&mut self, mz: &Matrix2) {
+        self.cx = -self.cx;
+        self.cy = -self.cy;
+        self.a1 = mat2_mul(&self.a1, mz);
+        self.a0 = mat2_mul(mz, &self.a0);
     }
-    if cz.abs() < 1e-13 {
-        *cz = 0.0;
+
+    /// Shift `(cx, cy, cz)` into the canonical Weyl chamber by absorbing local
+    /// Clifford gates into `(a0, b0, a1, b1)` and `global_phase`.
+    fn canonicalize_weyl(&mut self) {
+        let mx = Gate::X.matrix();
+        let my = Gate::Y.matrix();
+        let mz = Gate::Z.matrix();
+        let mh = Gate::H.matrix(); // H X H = Z, H Z H = X, H Y H = -Y
+        let ms = Gate::S.matrix(); // S X S† = Y, S Y S† = -X, S Z S† = Z
+        let msdg = Gate::Sdg.matrix();
+
+        // Step 1: reduce each coordinate into [-π/4, π/4].
+        Self::shift_axis(
+            &mut self.cx,
+            &mx,
+            &mut self.a1,
+            &mut self.b1,
+            &mut self.global_phase,
+        );
+        Self::shift_axis(
+            &mut self.cy,
+            &my,
+            &mut self.a1,
+            &mut self.b1,
+            &mut self.global_phase,
+        );
+        Self::shift_axis(
+            &mut self.cz,
+            &mz,
+            &mut self.a1,
+            &mut self.b1,
+            &mut self.global_phase,
+        );
+
+        // Step 2: sort |cx| >= |cy| >= |cz| via local Cliffords.
+        // (S ⊗ S) swaps X <-> Y (with (-X)(-X)=+XX, YY=+YY), preserves Z!
+        // (H ⊗ H) swaps X <-> Z, preserves Y (with (-Y)(-Y)=+YY)!
+        if self.cx.abs() < self.cy.abs() {
+            std::mem::swap(&mut self.cx, &mut self.cy);
+            self.conj_both(&ms, &msdg);
+        }
+        if self.cx.abs() < self.cz.abs() {
+            std::mem::swap(&mut self.cx, &mut self.cz);
+            self.conj_both(&mh, &mh);
+        }
+        if self.cy.abs() < self.cz.abs() {
+            // Swap Y <-> Z via Rx(π/2): Rx(π/2) Y Rx(-π/2) = Z, Rx(π/2) Z Rx(-π/2) = -Y.
+            std::mem::swap(&mut self.cy, &mut self.cz);
+            let rx_p = Gate::Rx(FRAC_PI_2).matrix();
+            let rx_m = Gate::Rx(-FRAC_PI_2).matrix();
+            self.conj_both(&rx_p, &rx_m);
+        }
+
+        // Step 3: make cx >= 0 and cy >= 0 by flipping pairs of signs.
+        if self.cx < 0.0 && self.cy < 0.0 {
+            self.flip_xy(&mz);
+        } else if self.cx < 0.0 {
+            self.flip_xz(&my);
+        } else if self.cy < 0.0 {
+            self.flip_yz(&mx);
+        }
+
+        // Step 4: boundary of Weyl chamber: if cx == π/4 and cz < 0,
+        // shift cx by -π/2 -> -π/4, then flip_xz gives cx = +π/4, cz = -cz > 0!
+        if (self.cx - FRAC_PI_4).abs() < 1e-12 && self.cz < -1e-12 {
+            // exp(i(π/4 XX + cy YY + cz ZZ)) = i (X⊗X) exp(i(-π/4 XX + cy YY + cz ZZ))
+            self.cx -= FRAC_PI_2;
+            self.global_phase += FRAC_PI_2;
+            self.a1 = mat2_mul(&self.a1, &mx);
+            self.b1 = mat2_mul(&self.b1, &mx);
+            self.flip_xz(&my);
+        }
+
+        // Clean tiny zeros.
+        if self.cx.abs() < 1e-13 {
+            self.cx = 0.0;
+        }
+        if self.cy.abs() < 1e-13 {
+            self.cy = 0.0;
+        }
+        if self.cz.abs() < 1e-13 {
+            self.cz = 0.0;
+        }
     }
 }
 
@@ -892,91 +868,31 @@ pub(crate) fn eval_2q_ops(ops: &[Operation], qubits: [usize; 2], global_phase: f
 /// Build the 4×4 matrix of any 1q or 2q operation whose qubits are a subset of
 /// `qubits = [q0, q1]`.
 pub(crate) fn op_matrix4_on(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
-    match *op {
-        Operation::Gate { gate, target } => {
-            if target == qubits[0] {
-                kron2(&I2, &gate.matrix())
+    match local_matrix_stack(op) {
+        Some(LocalMatrix::One(q, m)) => {
+            if q == qubits[0] {
+                kron2(&I2, &m)
             } else {
-                debug_assert_eq!(target, qubits[1]);
-                kron2(&gate.matrix(), &I2)
+                debug_assert_eq!(q, qubits[1]);
+                kron2(&m, &I2)
             }
         }
-        Operation::Controlled {
-            gate,
-            control,
-            target,
-        } => {
-            let u = gate.matrix();
-            let mut m = [[ZERO; 4]; 4];
-            if control == qubits[0] && target == qubits[1] {
-                m[0][0] = ONE;
-                m[2][2] = ONE;
-                for r in 0..2 {
-                    for c in 0..2 {
-                        m[2 * r + 1][2 * c + 1] = u[r][c];
-                    }
-                }
-            } else {
-                debug_assert!(control == qubits[1] && target == qubits[0]);
-                m[0][0] = ONE;
-                m[1][1] = ONE;
-                for r in 0..2 {
-                    for c in 0..2 {
-                        m[2 + r][2 + c] = u[r][c];
-                    }
-                }
-            }
-            m
-        }
-        Operation::Swap(a, b) => {
-            debug_assert!((a == qubits[0] && b == qubits[1]) || (a == qubits[1] && b == qubits[0]));
-            let mut m = [[ZERO; 4]; 4];
-            for (r, c) in [(0, 0), (1, 2), (2, 1), (3, 3)] {
-                m[r][c] = ONE;
-            }
-            m
-        }
-        Operation::Unitary2 { matrix, qubits: qs } => {
+        Some(LocalMatrix::Two(qs, m)) => {
             if qs == qubits {
-                matrix
+                m
             } else {
                 debug_assert_eq!(qs, [qubits[1], qubits[0]]);
                 const P: [usize; 4] = [0, 2, 1, 3];
-                std::array::from_fn(|r| std::array::from_fn(|c| matrix[P[r]][P[c]]))
+                std::array::from_fn(|r| std::array::from_fn(|c| m[P[r]][P[c]]))
             }
         }
-        Operation::PauliRotation { ref pauli, theta } => {
-            let p0 = pauli
-                .ops()
-                .iter()
-                .find(|&&(q, _)| q == qubits[0])
-                .map_or(Pauli::I, |&(_, p)| p);
-            let p1 = pauli
-                .ops()
-                .iter()
-                .find(|&&(q, _)| q == qubits[1])
-                .map_or(Pauli::I, |&(_, p)| p);
-            let pm = kron2(
-                &crate::optimize::one_qubit::pauli_mat2(p1),
-                &crate::optimize::one_qubit::pauli_mat2(p0),
-            );
-            let (s, c) = (theta / 2.0).sin_cos();
-            std::array::from_fn(|row| {
-                std::array::from_fn(|col| {
-                    let id = if row == col { C64::new(c, 0.0) } else { ZERO };
-                    id + C64::new(0.0, -s) * pm[row][col]
-                })
-            })
-        }
-        Operation::MultiControlled { .. }
-        | Operation::ControlledSwap { .. }
-        | Operation::QuditUnitary1 { .. }
-        | Operation::QuditUnitary2 { .. }
-        | Operation::QuditRotation { .. }
-        | Operation::Evolve { .. }
-        | Operation::Repeat { .. } => {
-            unreachable!("multi-controlled, qudit, and repeat operations are not 2q blocks")
-        }
+        None => match op {
+            Operation::PauliRotation { pauli, theta } if pauli.ops().is_empty() => {
+                let phase = C64::cis(-*theta / 2.0);
+                std::array::from_fn(|r| std::array::from_fn(|c| if r == c { phase } else { ZERO }))
+            }
+            _ => unreachable!("multi-controlled, qudit, and repeat operations are not 2q blocks"),
+        },
     }
 }
 
@@ -1001,7 +917,7 @@ mod tests {
     }
 
     fn count_2q(ops: &[Operation]) -> usize {
-        ops.iter().filter(|op| op.qubits().len() >= 2).count()
+        ops.iter().filter(|op| op.qubits_iter().len() >= 2).count()
     }
 
     #[test]

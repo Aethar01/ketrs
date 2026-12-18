@@ -15,7 +15,9 @@ use super::fock_ops::{
 };
 use super::gate::{ModeGate, TwoModeGate};
 use crate::error::Error;
-use crate::gpu::context::{Buffer, CvKernel, GpuContext, MAX_GROUPS, Memory, REDUCTION_GROUPS};
+use crate::gpu::context::{
+    Buffer, CvKernel, GpuContext, MAX_GROUPS, Memory, PushBuf, REDUCTION_GROUPS, slice_as_bytes,
+};
 use ash::vk;
 use num_complex::Complex64 as C64;
 use std::sync::Arc;
@@ -36,16 +38,6 @@ const MAX_PERM_GROUPS: u32 = 4096;
 /// Workgroup size declared in `cv_fock_*.comp`.
 const FOCK_WORKGROUP: u32 = 256;
 
-fn c64_as_bytes(slice: &[C64]) -> &[u8] {
-    // SAFETY: `Complex<f64>` is `#[repr(C)]` two contiguous `f64`s (16 bytes).
-    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
-}
-
-fn u32_as_bytes(slice: &[u32]) -> &[u8] {
-    // SAFETY: `u32` has no padding bytes.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
-}
-
 fn bytes_to_c64_vec(bytes: &[u8]) -> Vec<C64> {
     assert_eq!(bytes.len() % 16, 0);
     let n = bytes.len() / 16;
@@ -63,12 +55,12 @@ fn sum_f64_bytes(bytes: &[u8]) -> f64 {
     chunks.iter().map(|&c| f64::from_ne_bytes(c)).sum()
 }
 
-fn addr_uvec2(addr: u64) -> [u32; 2] {
-    [addr as u32, (addr >> 32) as u32]
-}
-
-fn storage_bda_usage(extra: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
-    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | extra
+const fn storage_bda_usage(extra: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::from_raw(
+        vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw()
+            | extra.as_raw(),
+    )
 }
 
 /// Exact double-precision permanent of an `n × n` row-major complex matrix on
@@ -131,8 +123,7 @@ pub(crate) fn permanent_gpu_direct(
     let out_bytes = (num_groups as u64) * 16;
 
     let kernel = match n {
-        0..=16 => CvKernel::Permanent16,
-        17..=20 => CvKernel::Permanent20,
+        0..=20 => CvKernel::Permanent20,
         21..=24 => CvKernel::Permanent24,
         _ => CvKernel::Permanent28,
     };
@@ -140,31 +131,18 @@ pub(crate) fn permanent_gpu_direct(
     let max_mat_bytes = (MAX_GPU_PERM_N * MAX_GPU_PERM_N * 16) as u64;
     let max_out_bytes = (MAX_PERM_GROUPS as u64) * 16;
     let mut scratch = ctx.perm_scratch(max_mat_bytes, max_out_bytes)?;
-    scratch.write_matrix(c64_as_bytes(&col_major));
+    scratch.write_matrix(slice_as_bytes(&col_major));
 
-    #[repr(C)]
-    struct PermPush {
-        mat_addr: [u32; 2],
-        out_addr: [u32; 2],
-        n: u32,
-        total_steps: u32,
-        steps_per_thread: u32,
-        _pad: u32,
-    }
-    let push = PermPush {
-        mat_addr: addr_uvec2(scratch.mat_address()),
-        out_addr: addr_uvec2(scratch.out_address()),
-        n: n as u32,
-        total_steps,
-        steps_per_thread,
-        _pad: 0,
-    };
-    let push_bytes: &[u8] = unsafe {
-        std::slice::from_raw_parts(&push as *const PermPush as *const u8, size_of::<PermPush>())
-    };
+    let push = PushBuf::new()
+        .u64(scratch.mat_address())
+        .u64(scratch.out_address())
+        .u32(n as u32)
+        .u32(total_steps)
+        .u32(steps_per_thread)
+        .u32(0);
 
     ctx.submit(|cmd| {
-        ctx.cv_dispatch(cmd, kernel, push_bytes, [num_groups, 1, 1]);
+        ctx.cv_dispatch(cmd, kernel, push.bytes(), [num_groups, 1, 1]);
     })?;
 
     let partials = bytes_to_c64_vec(scratch.read_out(out_bytes as usize)?);
@@ -220,40 +198,9 @@ pub struct GpuFockState {
 }
 
 impl GpuFockState {
-    /// Vacuum state `|0…0⟩` on `n_modes` modes with Fock cutoff `cutoff` in GPU VRAM.
-    pub fn vacuum(ctx: &Arc<GpuContext>, n_modes: usize, cutoff: usize) -> Result<Self, Error> {
-        if !ctx.supports_cv() {
-            return Err(Error::Gpu(
-                "GPU lacks 64-bit float or buffer-device-address support for CV Fock kernels"
-                    .into(),
-            ));
-        }
+    fn allocate(ctx: &Arc<GpuContext>, n_modes: usize, cutoff: usize) -> Result<Self, Error> {
+        ctx.require_cv()?;
         let total_len = checked_dim(cutoff, n_modes)?;
-        let mut init = vec![C64::new(0.0, 0.0); total_len];
-        init[0] = C64::new(1.0, 0.0);
-        Self::from_amplitudes(ctx, n_modes, cutoff, &init)
-    }
-
-    /// Upload a host slice of `cutoff^n_modes` amplitudes into GPU VRAM.
-    pub fn from_amplitudes(
-        ctx: &Arc<GpuContext>,
-        n_modes: usize,
-        cutoff: usize,
-        amps: &[C64],
-    ) -> Result<Self, Error> {
-        if !ctx.supports_cv() {
-            return Err(Error::Gpu(
-                "GPU lacks 64-bit float or buffer-device-address support for CV Fock kernels"
-                    .into(),
-            ));
-        }
-        let total_len = checked_dim(cutoff, n_modes)?;
-        if amps.len() != total_len {
-            return Err(Error::InvalidArgument(format!(
-                "expected {total_len} amplitudes for {n_modes} modes at cutoff {cutoff}, got {}",
-                amps.len()
-            )));
-        }
         let bytes = (total_len * 16) as u64;
         let state = Buffer::new(
             ctx,
@@ -277,34 +224,6 @@ impl GpuFockState {
             storage_bda_usage(vk::BufferUsageFlags::TRANSFER_SRC),
             Memory::Device,
         )?;
-
-        let src_bytes = c64_as_bytes(amps);
-        let mut staging = ctx.upload_staging(bytes)?;
-        let chunk_cap = (staging.capacity() & !15).max(16);
-        let mut offset = 0u64;
-        while offset < bytes {
-            let chunk = (bytes - offset).min(chunk_cap);
-            let start = offset as usize;
-            let len = chunk as usize;
-            staging
-                .as_mut_slice(len)
-                .copy_from_slice(&src_bytes[start..start + len]);
-            let staging_buf = staging.buffer();
-            ctx.submit(|cmd| {
-                let region = [vk::BufferCopy::default()
-                    .src_offset(0)
-                    .dst_offset(offset)
-                    .size(chunk)];
-                // SAFETY: valid buffers of sufficient size in a recording command buffer.
-                unsafe {
-                    ctx.device
-                        .cmd_copy_buffer(cmd, staging_buf, state.buffer, &region);
-                }
-            })?;
-            offset += chunk;
-        }
-        drop(staging);
-
         Ok(GpuFockState {
             ctx: Arc::clone(ctx),
             n_modes,
@@ -318,6 +237,69 @@ impl GpuFockState {
             host_pool: Vec::new(),
             host_prepared: Vec::new(),
         })
+    }
+
+    /// Vacuum state `|0…0⟩` on `n_modes` modes with Fock cutoff `cutoff` in GPU VRAM.
+    pub fn vacuum(ctx: &Arc<GpuContext>, n_modes: usize, cutoff: usize) -> Result<Self, Error> {
+        let st = Self::allocate(ctx, n_modes, cutoff)?;
+        let one = [C64::new(1.0, 0.0)];
+        let one_bytes = slice_as_bytes(&one);
+        ctx.submit(|cmd| {
+            // SAFETY: recording transfers into `st.state` (`TRANSFER_DST`, size >= 16 bytes);
+            // the barrier orders the zero fill before writing amplitude 0.
+            unsafe {
+                ctx.device
+                    .cmd_fill_buffer(cmd, st.state.buffer(), 0, vk::WHOLE_SIZE, 0);
+                ctx.barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+                ctx.device
+                    .cmd_update_buffer(cmd, st.state.buffer(), 0, one_bytes);
+            }
+        })?;
+        Ok(st)
+    }
+
+    /// Upload a host slice of `cutoff^n_modes` amplitudes into GPU VRAM.
+    pub fn from_amplitudes(
+        ctx: &Arc<GpuContext>,
+        n_modes: usize,
+        cutoff: usize,
+        amps: &[C64],
+    ) -> Result<Self, Error> {
+        ctx.require_cv()?;
+        let total_len = checked_dim(cutoff, n_modes)?;
+        if amps.len() != total_len {
+            return Err(Error::InvalidArgument(format!(
+                "expected {total_len} amplitudes for {n_modes} modes at cutoff {cutoff}, got {}",
+                amps.len()
+            )));
+        }
+        let st = Self::allocate(ctx, n_modes, cutoff)?;
+        let bytes = (total_len * 16) as u64;
+
+        let src_bytes = slice_as_bytes(amps);
+        let mut staging = ctx.upload_staging(bytes)?;
+        let chunk_cap = (staging.capacity() & !15).max(16);
+        let mut offset = 0u64;
+        while offset < bytes {
+            let chunk = (bytes - offset).min(chunk_cap);
+            let start = offset as usize;
+            let len = chunk as usize;
+            staging
+                .as_mut_slice(len)
+                .copy_from_slice(&src_bytes[start..start + len]);
+            let staging_buf = staging.buffer();
+            ctx.submit(|cmd| {
+                ctx.cmd_copy_buffer_at(cmd, (staging_buf, 0), (st.state.buffer(), offset), chunk);
+            })?;
+            offset += chunk;
+        }
+        drop(staging);
+
+        Ok(st)
     }
 
     /// Run a bound, measurement-free `ModeCircuit` completely on the GPU in a
@@ -403,16 +385,8 @@ impl GpuFockState {
         while offset < total_bytes {
             let chunk = (total_bytes - offset).min(chunk_cap);
             self.ctx.submit(|cmd| {
-                let region = [vk::BufferCopy::default()
-                    .src_offset(offset)
-                    .dst_offset(0)
-                    .size(chunk)];
-                // SAFETY: valid buffers of sufficient size.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, self.state.buffer, dl_buf, &region);
-                }
+                self.ctx
+                    .cmd_copy_buffer_at(cmd, (self.state.buffer(), offset), (dl_buf, 0), chunk);
             })?;
             let src = dl.mapped(chunk as usize)?;
             let dst_start = (offset / 16) as usize;
@@ -467,44 +441,23 @@ impl GpuFockState {
         // concurrent `&self` reductions serialize cleanly on `self.reduce_buf`.
         let dl = self.ctx.download_staging(out_bytes)?;
         let dl_buf = dl.buffer();
-        #[repr(C)]
-        struct ReducePush {
-            state_addr: [u32; 2],
-            out_addr: [u32; 2],
-            total_len: u32,
-            d: u32,
-            stride: u32,
-            _pad: u32,
-        }
-        let push = ReducePush {
-            state_addr: addr_uvec2(self.state.device_address()),
-            out_addr: addr_uvec2(self.reduce_buf.device_address()),
-            total_len: total_u32,
-            d: self.cutoff as u32,
-            stride,
-            _pad: 0,
-        };
-        let push_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                &push as *const ReducePush as *const u8,
-                size_of::<ReducePush>(),
-            )
-        };
+        let push = PushBuf::new()
+            .u64(self.state.device_address())
+            .u64(self.reduce_buf.device_address())
+            .u32(total_u32)
+            .u32(self.cutoff as u32)
+            .u32(stride)
+            .u32(0);
         self.ctx.submit(|cmd| {
             self.ctx
-                .cv_dispatch(cmd, CvKernel::FockReduce, push_bytes, [groups, 1, 1]);
+                .cv_dispatch(cmd, CvKernel::FockReduce, push.bytes(), [groups, 1, 1]);
             self.ctx.barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            let region = [vk::BufferCopy::default().size(out_bytes)];
-            // SAFETY: valid buffers of at least `out_bytes`.
-            unsafe {
-                self.ctx
-                    .device
-                    .cmd_copy_buffer(cmd, self.reduce_buf.buffer, dl_buf, &region);
-            }
+            self.ctx
+                .cmd_copy_buffer(cmd, self.reduce_buf.buffer(), dl_buf, out_bytes);
         })?;
         Ok(sum_f64_bytes(dl.mapped(out_bytes as usize)?))
     }
@@ -645,11 +598,11 @@ impl GpuFockState {
         let needs_grow = !self
             .gate_upload
             .as_ref()
-            .is_some_and(|b| b.size >= min_bytes)
+            .is_some_and(|b| b.size() >= min_bytes)
             || !self
                 .gate_device
                 .as_ref()
-                .is_some_and(|b| b.size >= min_bytes);
+                .is_some_and(|b| b.size() >= min_bytes);
         if needs_grow {
             let cap = min_bytes.max(4096).next_power_of_two();
             // Drop old buffers before allocating new ones to reduce peak VRAM.
@@ -685,9 +638,9 @@ impl GpuFockState {
         if pool_len > 0 {
             upload.write(&self.host_pool);
         }
-        let upload_buf = upload.buffer;
+        let upload_buf = upload.buffer();
         let device = self.gate_device.as_ref().expect("gate_device allocated");
-        let device_buf = device.buffer;
+        let device_buf = device.buffer();
         let gate_base = device.device_address();
 
         let mut cur_addr = self.state.device_address();
@@ -701,13 +654,8 @@ impl GpuFockState {
 
         self.ctx.submit(|cmd| {
             if pool_len > 0 {
-                let region = [vk::BufferCopy::default().size(pool_len as u64)];
-                // SAFETY: `upload_buf` and `device_buf` are valid buffers of size >= `pool_len`.
-                unsafe {
-                    self.ctx
-                        .device
-                        .cmd_copy_buffer(cmd, upload_buf, device_buf, &region);
-                }
+                self.ctx
+                    .cmd_copy_buffer(cmd, upload_buf, device_buf, pool_len as u64);
                 self.ctx.barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
@@ -729,63 +677,34 @@ impl GpuFockState {
                         stride_a,
                         stride_b,
                     } => {
-                        #[repr(C)]
-                        struct DiagPush {
-                            state_addr: [u32; 2],
-                            phase_addr: [u32; 2],
-                            total_len: u32,
-                            d: u32,
-                            stride_a: u32,
-                            stride_b: u32,
-                        }
-                        let push = DiagPush {
-                            state_addr: addr_uvec2(cur_addr),
-                            phase_addr: addr_uvec2(gate_base + offset_bytes),
-                            total_len: total_u32,
-                            d: d_u32,
-                            stride_a,
-                            stride_b,
-                        };
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(
-                                &push as *const DiagPush as *const u8,
-                                size_of::<DiagPush>(),
-                            )
-                        };
+                        let push = PushBuf::new()
+                            .u64(cur_addr)
+                            .u64(gate_base + offset_bytes)
+                            .u32(total_u32)
+                            .u32(d_u32)
+                            .u32(stride_a)
+                            .u32(stride_b);
                         self.ctx
-                            .cv_dispatch(cmd, CvKernel::FockDiag, bytes, [groups, 1, 1]);
+                            .cv_dispatch(cmd, CvKernel::FockDiag, push.bytes(), [groups, 1, 1]);
                     }
                     PreparedGate::Dense1 {
                         offset_bytes,
                         stride,
                     } => {
-                        #[repr(C)]
-                        struct Push1 {
-                            in_addr: [u32; 2],
-                            out_addr: [u32; 2],
-                            gate_addr: [u32; 2],
-                            total_len: u32,
-                            d: u32,
-                            stride: u32,
-                            _pad: u32,
-                        }
-                        let push = Push1 {
-                            in_addr: addr_uvec2(cur_addr),
-                            out_addr: addr_uvec2(alt_addr),
-                            gate_addr: addr_uvec2(gate_base + offset_bytes),
-                            total_len: total_u32,
-                            d: d_u32,
-                            stride,
-                            _pad: 0,
-                        };
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(
-                                &push as *const Push1 as *const u8,
-                                size_of::<Push1>(),
-                            )
-                        };
-                        self.ctx
-                            .cv_dispatch(cmd, CvKernel::Fock1Mode, bytes, [groups, 1, 1]);
+                        let push = PushBuf::new()
+                            .u64(cur_addr)
+                            .u64(alt_addr)
+                            .u64(gate_base + offset_bytes)
+                            .u32(total_u32)
+                            .u32(d_u32)
+                            .u32(stride)
+                            .u32(0);
+                        self.ctx.cv_dispatch(
+                            cmd,
+                            CvKernel::Fock1Mode,
+                            push.bytes(),
+                            [groups, 1, 1],
+                        );
                         std::mem::swap(&mut cur_addr, &mut alt_addr);
                         swapped = !swapped;
                     }
@@ -801,47 +720,27 @@ impl GpuFockState {
                         let s_hi = stride_a.max(stride_b);
                         let mid_len = s_hi / (s_lo * d_u32);
                         let n_fibers = total_u32 / dd_u32;
-                        #[repr(C)]
-                        struct Push2 {
-                            in_addr: [u32; 2],
-                            out_addr: [u32; 2],
-                            gate_addr: [u32; 2],
-                            offset_addr: [u32; 2],
-                            total_len: u32,
-                            d: u32,
-                            stride_a: u32,
-                            stride_b: u32,
-                            s_lo: u32,
-                            s_hi: u32,
-                            mid_len: u32,
-                            n_fibers: u32,
-                            kind: u32,
-                            total_gate_elems: u32,
-                        }
-                        let push = Push2 {
-                            in_addr: addr_uvec2(cur_addr),
-                            out_addr: addr_uvec2(alt_addr),
-                            gate_addr: addr_uvec2(gate_base + gate_offset_bytes),
-                            offset_addr: addr_uvec2(gate_base + table_offset_bytes),
-                            total_len: total_u32,
-                            d: d_u32,
-                            stride_a,
-                            stride_b,
-                            s_lo,
-                            s_hi,
-                            mid_len,
-                            n_fibers,
-                            kind,
-                            total_gate_elems,
-                        };
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(
-                                &push as *const Push2 as *const u8,
-                                size_of::<Push2>(),
-                            )
-                        };
-                        self.ctx
-                            .cv_dispatch(cmd, CvKernel::Fock2Mode, bytes, [groups, 1, 1]);
+                        let push = PushBuf::new()
+                            .u64(cur_addr)
+                            .u64(alt_addr)
+                            .u64(gate_base + gate_offset_bytes)
+                            .u64(gate_base + table_offset_bytes)
+                            .u32(total_u32)
+                            .u32(d_u32)
+                            .u32(stride_a)
+                            .u32(stride_b)
+                            .u32(s_lo)
+                            .u32(s_hi)
+                            .u32(mid_len)
+                            .u32(n_fibers)
+                            .u32(kind)
+                            .u32(total_gate_elems);
+                        self.ctx.cv_dispatch(
+                            cmd,
+                            CvKernel::Fock2Mode,
+                            push.bytes(),
+                            [groups, 1, 1],
+                        );
                         std::mem::swap(&mut cur_addr, &mut alt_addr);
                         swapped = !swapped;
                     }
@@ -901,14 +800,14 @@ fn build_product_input(
 fn push_c64_pool(pool: &mut Vec<u8>, data: &[C64]) -> u64 {
     debug_assert_eq!(pool.len() % 16, 0);
     let off = pool.len() as u64;
-    pool.extend_from_slice(c64_as_bytes(data));
+    pool.extend_from_slice(slice_as_bytes(data));
     off
 }
 
 fn push_u32_table(pool: &mut Vec<u8>, data: &[u32]) -> u64 {
     debug_assert_eq!(pool.len() % 16, 0);
     let off = pool.len() as u64;
-    pool.extend_from_slice(u32_as_bytes(data));
+    pool.extend_from_slice(slice_as_bytes(data));
     let rem = pool.len() % 16;
     if rem != 0 {
         pool.resize(pool.len() + (16 - rem), 0);
@@ -945,7 +844,7 @@ fn push_sum_conserving_blocks(
         for r in k_lo..=k_hi {
             let row_start = r * dim_s + k_lo;
             let row_end = r * dim_s + k_hi + 1;
-            pool.extend_from_slice(c64_as_bytes(&blk[row_start..row_end]));
+            pool.extend_from_slice(slice_as_bytes(&blk[row_start..row_end]));
         }
     }
     (table_off, gate_off, total_elems)
@@ -970,7 +869,7 @@ fn push_diff_conserving_blocks(
     let table_off = push_u32_table(pool, &offsets);
     let gate_off = pool.len() as u64;
     for blk in blocks {
-        pool.extend_from_slice(c64_as_bytes(blk));
+        pool.extend_from_slice(slice_as_bytes(blk));
     }
     (table_off, gate_off, total_elems)
 }
@@ -1354,7 +1253,7 @@ mod tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(12345);
-        // Exercise all compiled MAX_N variants (16, 20, 24) directly on the GPU
+        // Exercise compiled MAX_N variants (20, 24) directly on the GPU
         // as well as the public `permanent_gpu` threshold dispatch.
         for n in [4, 8, 12, 16, 17, 18, 20, 21] {
             let mat: Vec<C64> = (0..n * n)

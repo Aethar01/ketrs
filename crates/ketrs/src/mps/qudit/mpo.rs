@@ -7,8 +7,8 @@
 //! `(b, p_out)` (`by_right`) and `(a, p_out)` (`by_left`) so effective
 //! Hamiltonian matvecs and environment updates skip all zero MPO blocks.
 
+use super::scalar::QuditScalar;
 use crate::error::Error;
-use crate::mps::linalg::{matmul, matmul_f64, thin_qr, thin_qr_f64, thin_svd, thin_svd_f64};
 use faer::{Mat, MatRef};
 use num_complex::Complex64 as C64;
 use std::collections::BTreeMap;
@@ -650,9 +650,11 @@ impl QuditMpo {
             return Ok(self.clone());
         }
         if self.is_real {
-            Ok(compress_real(self, tol, max_bond))
+            let data = self.sites.iter().map(|s| s.to_dense_real()).collect();
+            Ok(compress_sites::<f64>(self, data, tol, max_bond))
         } else {
-            Ok(compress_complex(self, tol, max_bond))
+            let data = self.sites.iter().map(|s| s.to_dense_complex()).collect();
+            Ok(compress_sites::<C64>(self, data, tol, max_bond))
         }
     }
 
@@ -838,13 +840,18 @@ fn mpo_keep_count(s: &[f64], tol: f64, max_bond: Option<usize>) -> usize {
     keep
 }
 
-/// Norm-balanced left-to-right QR + right-to-left SVD compression (real `f64`).
-fn compress_real(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo {
+/// Norm-balanced left-to-right QR + right-to-left SVD compression over any
+/// [`QuditScalar`] (`f64` or `C64`).
+fn compress_sites<T: QuditScalar>(
+    mpo: &QuditMpo,
+    mut data: Vec<Vec<T>>,
+    tol: f64,
+    max_bond: Option<usize>,
+) -> QuditMpo {
     let n = mpo.sites.len();
     let dims: Vec<usize> = mpo.site_dims();
     let mut left_dims: Vec<usize> = mpo.sites.iter().map(|s| s.left).collect();
     let mut right_dims: Vec<usize> = mpo.sites.iter().map(|s| s.right).collect();
-    let mut data: Vec<Vec<f64>> = mpo.sites.iter().map(|s| s.to_dense_real()).collect();
     let mut log_norm = 0.0f64;
 
     // Left-to-right QR sweep.
@@ -852,27 +859,27 @@ fn compress_real(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo 
         let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
         let dd = d * d;
         // Reshape (wL, wR, d, d) -> (wL * d * d, wR).
-        let mat = Mat::<f64>::from_fn(wl * dd, wr, |row, col| {
+        let mat = Mat::<T>::from_fn(wl * dd, wr, |row, col| {
             let a = row / dd;
             let pp = row % dd;
             data[i][(a * wr + col) * dd + pp]
         });
-        let (q, mut r) = thin_qr_f64(mat.as_ref());
+        let (q, mut r) = T::q_thin_qr(mat.as_ref());
         let k = q.ncols();
-        let norm_r = mat_frobenius_f64(r.as_ref());
+        let norm_r = mat_frobenius(r.as_ref());
         if norm_r == 0.0 {
-            return zero_mpo(&dims, true);
+            return zero_mpo(&dims, T::IS_REAL);
         }
         let inv = 1.0 / norm_r;
         for row in 0..k {
             for col in 0..wr {
-                r[(row, col)] *= inv;
+                r[(row, col)] = r[(row, col)].scale_real(inv);
             }
         }
         log_norm += norm_r.ln();
 
         // Store Q back into site i as (wL, k, d, d).
-        let mut new_i = vec![0.0; wl * k * dd];
+        let mut new_i = vec![T::ZERO; wl * k * dd];
         for a in 0..wl {
             for b in 0..k {
                 let dst = (a * k + b) * dd;
@@ -888,53 +895,53 @@ fn compress_real(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo 
         // Absorb R (k × wr) into site i + 1 (wr × (wr_next * d_next^2)).
         let cols_next = right_dims[i + 1] * dims[i + 1] * dims[i + 1];
         let next_mat = MatRef::from_row_major_slice(&data[i + 1], wr, cols_next);
-        let prod = matmul_f64(r.as_ref(), next_mat);
-        data[i + 1] = mat_to_row_major_f64(prod.as_ref());
+        let prod = T::q_matmul(r.as_ref(), next_mat);
+        data[i + 1] = T::mat_to_row_major(prod.as_ref());
         left_dims[i + 1] = k;
     }
 
-    let norm_last = slice_frobenius_f64(&data[n - 1]);
+    let norm_last = slice_frobenius(&data[n - 1]);
     if norm_last == 0.0 {
-        return zero_mpo(&dims, true);
+        return zero_mpo(&dims, T::IS_REAL);
     }
     let inv = 1.0 / norm_last;
-    data[n - 1].iter_mut().for_each(|v| *v *= inv);
+    data[n - 1].iter_mut().for_each(|v| *v = v.scale_real(inv));
     log_norm += norm_last.ln();
 
     // Right-to-left SVD sweep.
     for i in (1..n).rev() {
         let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
         let dd = d * d;
-        // (wL, wR * d * d) is already row-major!
+        // (wL, wR * d * d) is already row-major.
         let mat = MatRef::from_row_major_slice(&data[i], wl, wr * dd);
-        let (u, s, v) = thin_svd_f64(mat);
+        let (u, s, v) = T::q_thin_svd(mat);
         let keep = mpo_keep_count(&s, tol, max_bond);
         if keep == 0 {
-            return zero_mpo(&dims, true);
+            return zero_mpo(&dims, T::IS_REAL);
         }
 
-        // Store V[:, :keep]^T into site i as (keep, wR, d, d).
+        // Store V[:, :keep]† into site i as (keep, wR, d, d).
         let cols = wr * dd;
-        let mut new_i = vec![0.0; keep * cols];
+        let mut new_i = vec![T::ZERO; keep * cols];
         for a in 0..keep {
             let row = a * cols;
             for c in 0..cols {
-                new_i[row + c] = v[(c, a)];
+                new_i[row + c] = v[(c, a)].conj();
             }
         }
         data[i] = new_i;
         left_dims[i] = keep;
 
         // L = U[:, :keep] * diag(s[:keep]) of shape (wL, keep).
-        let mut lmat = Mat::<f64>::from_fn(wl, keep, |row, col| u[(row, col)] * s[col]);
-        let norm_l = mat_frobenius_f64(lmat.as_ref());
+        let mut lmat = Mat::<T>::from_fn(wl, keep, |row, col| u[(row, col)].scale_real(s[col]));
+        let norm_l = mat_frobenius(lmat.as_ref());
         if norm_l == 0.0 {
-            return zero_mpo(&dims, true);
+            return zero_mpo(&dims, T::IS_REAL);
         }
         let inv = 1.0 / norm_l;
         for row in 0..wl {
             for col in 0..keep {
-                lmat[(row, col)] *= inv;
+                lmat[(row, col)] = lmat[(row, col)].scale_real(inv);
             }
         }
         log_norm += norm_l.ln();
@@ -942,13 +949,13 @@ fn compress_real(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo 
         // Absorb L (wl × keep) into site i - 1's right bond (wL_prev, wl, d_prev, d_prev).
         let (wl_p, d_p) = (left_dims[i - 1], dims[i - 1]);
         let dd_p = d_p * d_p;
-        let prev_mat = Mat::<f64>::from_fn(wl_p * dd_p, wl, |row, col| {
+        let prev_mat = Mat::<T>::from_fn(wl_p * dd_p, wl, |row, col| {
             let a = row / dd_p;
             let pp = row % dd_p;
             data[i - 1][(a * wl + col) * dd_p + pp]
         });
-        let prod = matmul_f64(prev_mat.as_ref(), lmat.as_ref());
-        let mut new_prev = vec![0.0; wl_p * keep * dd_p];
+        let prod = T::q_matmul(prev_mat.as_ref(), lmat.as_ref());
+        let mut new_prev = vec![T::ZERO; wl_p * keep * dd_p];
         for a in 0..wl_p {
             for b in 0..keep {
                 let dst = (a * keep + b) * dd_p;
@@ -964,173 +971,12 @@ fn compress_real(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo 
 
     // Balance Frobenius norms identically across all `n` sites.
     for site_data in &mut data {
-        let s = slice_frobenius_f64(site_data);
+        let s = slice_frobenius(site_data);
         if s == 0.0 {
-            return zero_mpo(&dims, true);
+            return zero_mpo(&dims, T::IS_REAL);
         }
         let inv = 1.0 / s;
-        site_data.iter_mut().for_each(|v| *v *= inv);
-        log_norm += s.ln();
-    }
-    let per_site = (log_norm / n as f64).exp();
-
-    let mut sites = Vec::with_capacity(n);
-    for i in 0..n {
-        let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
-        let max_abs = data[i].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-        let drop_tol = 1e-15 * max_abs;
-        let mut entries = Vec::new();
-        for a in 0..wl {
-            for b in 0..wr {
-                for p_out in 0..d {
-                    let base = ((a * wr + b) * d + p_out) * d;
-                    for p_in in 0..d {
-                        let v = data[i][base + p_in];
-                        if v.abs() > drop_tol {
-                            entries.push(QuditMpoEntry {
-                                left: a,
-                                right: b,
-                                p_out,
-                                p_in,
-                                coeff: C64::new(v * per_site, 0.0),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        sites.push(QuditMpoSite::from_entries(wl, wr, d, entries));
-    }
-    QuditMpo {
-        sites,
-        is_real: true,
-    }
-}
-
-/// Norm-balanced left-to-right QR + right-to-left SVD compression (complex `C64`).
-fn compress_complex(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditMpo {
-    let n = mpo.sites.len();
-    let dims: Vec<usize> = mpo.site_dims();
-    let mut left_dims: Vec<usize> = mpo.sites.iter().map(|s| s.left).collect();
-    let mut right_dims: Vec<usize> = mpo.sites.iter().map(|s| s.right).collect();
-    let mut data: Vec<Vec<C64>> = mpo.sites.iter().map(|s| s.to_dense_complex()).collect();
-    let mut log_norm = 0.0f64;
-
-    // Left-to-right QR sweep.
-    for i in 0..n - 1 {
-        let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
-        let dd = d * d;
-        let mat = Mat::<C64>::from_fn(wl * dd, wr, |row, col| {
-            let a = row / dd;
-            let pp = row % dd;
-            data[i][(a * wr + col) * dd + pp]
-        });
-        let (q, mut r) = thin_qr(mat.as_ref());
-        let k = q.ncols();
-        let norm_r = mat_frobenius_c64(r.as_ref());
-        if norm_r == 0.0 {
-            return zero_mpo(&dims, false);
-        }
-        let inv = 1.0 / norm_r;
-        for row in 0..k {
-            for col in 0..wr {
-                r[(row, col)] *= inv;
-            }
-        }
-        log_norm += norm_r.ln();
-
-        let mut new_i = vec![ZERO; wl * k * dd];
-        for a in 0..wl {
-            for b in 0..k {
-                let dst = (a * k + b) * dd;
-                let row0 = a * dd;
-                for pp in 0..dd {
-                    new_i[dst + pp] = q[(row0 + pp, b)];
-                }
-            }
-        }
-        data[i] = new_i;
-        right_dims[i] = k;
-
-        let cols_next = right_dims[i + 1] * dims[i + 1] * dims[i + 1];
-        let next_mat = MatRef::from_row_major_slice(&data[i + 1], wr, cols_next);
-        let prod = matmul(r.as_ref(), next_mat);
-        data[i + 1] = mat_to_row_major_c64(prod.as_ref());
-        left_dims[i + 1] = k;
-    }
-
-    let norm_last = slice_frobenius_c64(&data[n - 1]);
-    if norm_last == 0.0 {
-        return zero_mpo(&dims, false);
-    }
-    let inv = 1.0 / norm_last;
-    data[n - 1].iter_mut().for_each(|v| *v *= inv);
-    log_norm += norm_last.ln();
-
-    // Right-to-left SVD sweep.
-    for i in (1..n).rev() {
-        let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
-        let dd = d * d;
-        let mat = MatRef::from_row_major_slice(&data[i], wl, wr * dd);
-        let (u, s, v) = thin_svd(mat);
-        let keep = mpo_keep_count(&s, tol, max_bond);
-        if keep == 0 {
-            return zero_mpo(&dims, false);
-        }
-
-        let cols = wr * dd;
-        let mut new_i = vec![ZERO; keep * cols];
-        for a in 0..keep {
-            let row = a * cols;
-            for c in 0..cols {
-                new_i[row + c] = v[(c, a)].conj();
-            }
-        }
-        data[i] = new_i;
-        left_dims[i] = keep;
-
-        let mut lmat = Mat::<C64>::from_fn(wl, keep, |row, col| u[(row, col)] * s[col]);
-        let norm_l = mat_frobenius_c64(lmat.as_ref());
-        if norm_l == 0.0 {
-            return zero_mpo(&dims, false);
-        }
-        let inv = 1.0 / norm_l;
-        for row in 0..wl {
-            for col in 0..keep {
-                lmat[(row, col)] *= inv;
-            }
-        }
-        log_norm += norm_l.ln();
-
-        let (wl_p, d_p) = (left_dims[i - 1], dims[i - 1]);
-        let dd_p = d_p * d_p;
-        let prev_mat = Mat::<C64>::from_fn(wl_p * dd_p, wl, |row, col| {
-            let a = row / dd_p;
-            let pp = row % dd_p;
-            data[i - 1][(a * wl + col) * dd_p + pp]
-        });
-        let prod = matmul(prev_mat.as_ref(), lmat.as_ref());
-        let mut new_prev = vec![ZERO; wl_p * keep * dd_p];
-        for a in 0..wl_p {
-            for b in 0..keep {
-                let dst = (a * keep + b) * dd_p;
-                let row0 = a * dd_p;
-                for pp in 0..dd_p {
-                    new_prev[dst + pp] = prod[(row0 + pp, b)];
-                }
-            }
-        }
-        data[i - 1] = new_prev;
-        right_dims[i - 1] = keep;
-    }
-
-    for site_data in &mut data {
-        let s = slice_frobenius_c64(site_data);
-        if s == 0.0 {
-            return zero_mpo(&dims, false);
-        }
-        let inv = 1.0 / s;
-        site_data.iter_mut().for_each(|v| *v *= inv);
+        site_data.iter_mut().for_each(|v| *v = v.scale_real(inv));
         log_norm += s.ln();
     }
     let per_site = (log_norm / n as f64).exp();
@@ -1139,8 +985,12 @@ fn compress_complex(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditM
     let mut sites = Vec::with_capacity(n);
     for i in 0..n {
         let (wl, wr, d) = (left_dims[i], right_dims[i], dims[i]);
-        let max_abs = data[i].iter().map(|v| v.norm()).fold(0.0f64, f64::max);
-        let drop_tol = 1e-15 * max_abs;
+        let max_abs = data[i]
+            .iter()
+            .map(|v| v.norm_sqr())
+            .fold(0.0f64, f64::max)
+            .sqrt();
+        let drop_tol_sq = (1e-15 * max_abs).powi(2);
         let mut entries = Vec::new();
         for a in 0..wl {
             for b in 0..wr {
@@ -1148,9 +998,9 @@ fn compress_complex(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditM
                     let base = ((a * wr + b) * d + p_out) * d;
                     for p_in in 0..d {
                         let v = data[i][base + p_in];
-                        if v.norm() > drop_tol {
-                            let scaled = v * per_site;
-                            if scaled.im.abs() > 1e-15 * max_abs * per_site {
+                        if v.norm_sqr() > drop_tol_sq {
+                            let scaled = v.scale_real(per_site).to_complex();
+                            if !T::IS_REAL && scaled.im.abs() > 1e-15 * max_abs * per_site {
                                 all_real = false;
                             }
                             entries.push(QuditMpoEntry {
@@ -1167,7 +1017,7 @@ fn compress_complex(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditM
         }
         sites.push(QuditMpoSite::from_entries(wl, wr, d, entries));
     }
-    if all_real {
+    if !T::IS_REAL && all_real {
         for site in &mut sites {
             for e in &mut site.entries {
                 e.coeff = C64::new(e.coeff.re, 0.0);
@@ -1182,36 +1032,11 @@ fn compress_complex(mpo: &QuditMpo, tol: f64, max_bond: Option<usize>) -> QuditM
     }
     QuditMpo {
         sites,
-        is_real: all_real,
+        is_real: T::IS_REAL || all_real,
     }
 }
 
-fn mat_frobenius_f64(m: MatRef<'_, f64>) -> f64 {
-    let mut sum = 0.0;
-    for j in 0..m.ncols() {
-        for i in 0..m.nrows() {
-            let v = m[(i, j)];
-            sum += v * v;
-        }
-    }
-    sum.sqrt()
-}
-
-fn slice_frobenius_f64(s: &[f64]) -> f64 {
-    s.iter().map(|v| v * v).sum::<f64>().sqrt()
-}
-
-fn mat_to_row_major_f64(m: MatRef<'_, f64>) -> Vec<f64> {
-    let mut out = Vec::with_capacity(m.nrows() * m.ncols());
-    for i in 0..m.nrows() {
-        for j in 0..m.ncols() {
-            out.push(m[(i, j)]);
-        }
-    }
-    out
-}
-
-fn mat_frobenius_c64(m: MatRef<'_, C64>) -> f64 {
+fn mat_frobenius<T: QuditScalar>(m: MatRef<'_, T>) -> f64 {
     let mut sum = 0.0;
     for j in 0..m.ncols() {
         for i in 0..m.nrows() {
@@ -1221,16 +1046,6 @@ fn mat_frobenius_c64(m: MatRef<'_, C64>) -> f64 {
     sum.sqrt()
 }
 
-fn slice_frobenius_c64(s: &[C64]) -> f64 {
+fn slice_frobenius<T: QuditScalar>(s: &[T]) -> f64 {
     s.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt()
-}
-
-fn mat_to_row_major_c64(m: MatRef<'_, C64>) -> Vec<C64> {
-    let mut out = Vec::with_capacity(m.nrows() * m.ncols());
-    for i in 0..m.nrows() {
-        for j in 0..m.ncols() {
-            out.push(m[(i, j)]);
-        }
-    }
-    out
 }

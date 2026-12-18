@@ -18,13 +18,13 @@
 //!   unitary blocks computed by recurrence; mid-circuit `Passive` blocks via
 //!   exact Clements/Reck Givens decomposition into beam splitters + rotations.
 
-use super::circuit::{Measurement, ModeCircuit, ModeOp};
+use super::circuit::{Measurement, ModeCircuit, ModeOp, terminal_pnr_plan};
 use super::gate::{ModeGate, TwoModeGate};
 use super::state::ModeState;
 use crate::error::Error;
+use crate::util::try_run_shots;
 use num_complex::Complex64 as C64;
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::Rng;
 use rayon::prelude::*;
 
 /// Minimum output dimension to fork rayon tasks inside the recursive SLOS pass.
@@ -332,28 +332,12 @@ impl FixedNFockState {
 
         // General mid-circuit feed-forward path.
         let n_res = circuit.n_results();
-        if shots >= SAMPLE_PAR_MIN_SHOTS {
-            let seeds: Vec<u64> = (0..shots).map(|_| rng.random()).collect();
-            seeds
-                .into_par_iter()
-                .map(|seed| {
-                    let mut local_rng = StdRng::seed_from_u64(seed);
-                    let mut st = prefix.clone();
-                    let mut res = Vec::with_capacity(n_res);
-                    st.run_ops(suffix, &mut res, &mut local_rng)?;
-                    Ok(res)
-                })
-                .collect()
-        } else {
-            let mut out = Vec::with_capacity(shots);
-            for _ in 0..shots {
-                let mut st = prefix.clone();
-                let mut res = Vec::with_capacity(n_res);
-                st.run_ops(suffix, &mut res, rng)?;
-                out.push(res);
-            }
-            Ok(out)
-        }
+        try_run_shots(shots, SAMPLE_PAR_MIN_SHOTS, rng, |local_rng| {
+            let mut st = prefix.clone();
+            let mut res = Vec::with_capacity(n_res);
+            st.run_ops(suffix, &mut res, local_rng)?;
+            Ok(res)
+        })
     }
 
     /// Execute a sequence of unitary number-conserving ops starting from Fock
@@ -461,13 +445,14 @@ impl FixedNFockState {
                 }
                 let next_dim = dims.dim(m, step);
                 slos_step(
-                    m,
-                    step,
+                    &SlosTables {
+                        dims: &dims,
+                        sqrt_table: &sqrt_table,
+                    },
                     &scaled_col,
+                    step,
                     &buf_a[..cur_dim],
                     &mut buf_b[..next_dim],
-                    &dims,
-                    &sqrt_table,
                     false,
                 );
                 std::mem::swap(&mut buf_a, &mut buf_b);
@@ -711,15 +696,14 @@ impl FixedNFockState {
         if kappa == 0.0 || self.n_photons < 2 {
             return Ok(());
         }
-        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         apply_cross_kerr_rec(
-            self.n_modes,
-            self.n_photons,
-            lo,
-            hi,
-            0,
+            FixedNSector {
+                m: self.n_modes,
+                n: self.n_photons,
+                dims: &self.dims,
+            },
+            [a, b],
             kappa,
-            &self.dims,
             &mut self.amps,
         );
         Ok(())
@@ -795,11 +779,12 @@ impl FixedNFockState {
     fn apply_two_mode_unitary(&mut self, u2: &[C64; 4], a: usize, b: usize) {
         let blocks = build_two_mode_blocks(u2, self.n_photons);
         apply_two_mode_blocks_incremental(
-            self.n_modes,
-            self.n_photons,
-            a,
-            b,
-            &self.dims,
+            FixedNSector {
+                m: self.n_modes,
+                n: self.n_photons,
+                dims: &self.dims,
+            },
+            [a, b],
             &blocks,
             &mut self.amps,
             true,
@@ -850,17 +835,14 @@ impl FixedNFockState {
         let new_n = n - outcome;
         let new_dims = DimTable::new(self.n_modes, new_n)?;
         let mut new_amps = vec![C64::new(0.0, 0.0); new_dims.dim(self.n_modes, new_n)];
-        project_and_reset_mode(
-            self.n_modes,
-            n,
-            mode,
+        let reset_ctx = ProjectResetCtx {
+            target: mode,
             outcome,
             inv_norm,
-            &self.dims,
-            &new_dims,
-            &self.amps,
-            &mut new_amps,
-        );
+            old_dims: &self.dims,
+            new_dims: &new_dims,
+        };
+        project_and_reset_mode(&reset_ctx, self.n_modes, n, &self.amps, &mut new_amps);
         self.n_photons = new_n;
         self.dims = new_dims;
         self.amps = new_amps;
@@ -922,19 +904,25 @@ impl FixedNFockState {
 // Recursive cache-optimal SLOS kernel
 // ---------------------------------------------------------------------------
 
+/// Precomputed dimension and square-root tables for [`slos_step`].
+struct SlosTables<'a> {
+    dims: &'a DimTable,
+    sqrt_table: &'a [f64],
+}
+
 /// Compute `dst += (Σ_{i=0}^{m-1} col[i] a_i†) src` (or `dst = ...` when
-/// `!accumulate`) in the recursive colexicographic basis.
-#[allow(clippy::too_many_arguments)]
+/// `!accumulate`) in the recursive colexicographic basis, where `m = col.len()`.
 fn slos_step(
-    m: usize,
-    k: usize,
+    tables: &SlosTables<'_>,
     col: &[C64],
+    k: usize,
     src: &[C64],
     dst: &mut [C64],
-    dims: &DimTable,
-    sqrt_table: &[f64],
     accumulate: bool,
 ) {
+    let m = col.len();
+    let dims = tables.dims;
+    let sqrt_table = tables.sqrt_table;
     debug_assert_eq!(src.len(), dims.dim(m, k - 1));
     debug_assert_eq!(dst.len(), dims.dim(m, k));
 
@@ -1018,40 +1006,22 @@ fn slos_step(
                     }
                 }
                 if p < k {
-                    slos_step(
-                        m - 1,
-                        k - p,
-                        sub_col,
-                        src_slices[p],
-                        d_blk,
-                        dims,
-                        sqrt_table,
-                        true,
-                    );
+                    slos_step(tables, sub_col, k - p, src_slices[p], d_blk, true);
                 }
             } else {
                 // p == 0: only contribution from modes 0..m-1.
-                slos_step(
-                    m - 1,
-                    k,
-                    sub_col,
-                    src_slices[0],
-                    d_blk,
-                    dims,
-                    sqrt_table,
-                    accumulate,
-                );
+                slos_step(tables, sub_col, k, src_slices[0], d_blk, accumulate);
             }
         });
     } else {
         let mut dst_off = 0usize;
         let mut src_off = 0usize;
         let mut prev_src_off = 0usize;
-        for p in 0..=k {
+        for (p, &sqrt_p) in sqrt_table.iter().enumerate().take(k + 1) {
             let d_len = dims.dim(m - 1, k - p);
             let d_blk = &mut dst[dst_off..dst_off + d_len];
             if p > 0 {
-                let scale = u_last * sqrt_table[p];
+                let scale = u_last * sqrt_p;
                 let s_prev = &src[prev_src_off..prev_src_off + d_len];
                 if accumulate {
                     for (d, &s) in d_blk.iter_mut().zip(s_prev) {
@@ -1065,23 +1035,14 @@ fn slos_step(
                 if p < k {
                     let s_len = dims.dim(m - 1, k - 1 - p);
                     let s_cur = &src[src_off..src_off + s_len];
-                    slos_step(m - 1, k - p, sub_col, s_cur, d_blk, dims, sqrt_table, true);
+                    slos_step(tables, sub_col, k - p, s_cur, d_blk, true);
                     prev_src_off = src_off;
                     src_off += s_len;
                 }
             } else {
                 let s_len = dims.dim(m - 1, k - 1);
                 let s_cur = &src[0..s_len];
-                slos_step(
-                    m - 1,
-                    k,
-                    sub_col,
-                    s_cur,
-                    d_blk,
-                    dims,
-                    sqrt_table,
-                    accumulate,
-                );
+                slos_step(tables, sub_col, k, s_cur, d_blk, accumulate);
                 prev_src_off = 0;
                 src_off = s_len;
             }
@@ -1095,7 +1056,7 @@ fn slos_step(
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(crate) fn pattern_index(dims: &DimTable, pattern: &[usize]) -> usize {
+fn pattern_index(dims: &DimTable, pattern: &[usize]) -> usize {
     let m = pattern.len();
     let mut rem: usize = pattern.iter().sum();
     let mut idx = 0usize;
@@ -1307,7 +1268,7 @@ pub(crate) fn build_two_mode_blocks(u2: &[C64; 4], max_n: usize) -> Vec<Vec<C64>
 }
 
 /// A Givens two-mode rotation `(mode_a, mode_b, u2_row_major)`.
-pub(crate) type GivensOp = (usize, usize, [C64; 4]);
+type GivensOp = (usize, usize, [C64; 4]);
 
 /// Exact Givens decomposition of a `k × k` row-major unitary `U`:
 /// returns `(gates, diag_phases)` such that applying `diag_phases` first and
@@ -1372,43 +1333,60 @@ pub(crate) fn visit_mode_occ(
     }
 }
 
-/// Apply precomputed `(s + 1) × (s + 1)` two-mode blocks on `(a, b)` in the
-/// recursive colexicographic basis using incremental offset tracking (zero
+/// Active fixed-`N` Fock sector descriptor passed to recursive kernels.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedNSector<'a> {
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) dims: &'a DimTable,
+}
+
+/// Apply precomputed `(s + 1) × (s + 1)` two-mode blocks on `modes = [a, b]` in
+/// the recursive colexicographic basis using incremental offset tracking (zero
 /// `pattern_index` calls), contiguous inner-slice tiling for modes `< min(a, b)`,
 /// and optional top-level rayon parallelism above `GATE_PAR_MIN_DIM`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_two_mode_blocks_incremental(
-    m: usize,
-    n: usize,
-    a: usize,
-    b: usize,
-    dims: &DimTable,
+    sector: FixedNSector<'_>,
+    modes: [usize; 2],
     blocks: &[Vec<C64>],
     amps: &mut [C64],
     allow_par: bool,
 ) {
     const LOW_TILE: usize = 64;
+    let FixedNSector { m, n, dims } = sector;
     if n == 0 || m < 2 {
         return;
     }
+    let [a, b] = modes;
     let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
 
-    #[allow(clippy::too_many_arguments)]
+    struct TwoModeCtx<'a> {
+        lo: usize,
+        hi: usize,
+        swapped: bool,
+        dims: &'a DimTable,
+        blocks: &'a [Vec<C64>],
+    }
+
+    struct TwoModeScratch {
+        starts: Vec<usize>,
+        buf_in: Vec<C64>,
+    }
+
     fn walk_mid(
+        ctx: &TwoModeCtx<'_>,
         above_mode: usize,
         rem_mid: usize,
-        lo: usize,
-        swapped: bool,
-        dims: &DimTable,
-        blocks: &[Vec<C64>],
         blk: &mut [C64],
         offs: &[usize],
-        starts: &mut [usize],
-        buf_in: &mut Vec<C64>,
+        scratch: &mut TwoModeScratch,
     ) {
         if rem_mid == 0 {
             return;
         }
+        let dims = ctx.dims;
+        let lo = ctx.lo;
+        let swapped = ctx.swapped;
         let mid = above_mode - 1;
         if mid > lo {
             let mut next_offs = vec![0usize; rem_mid + 1];
@@ -1421,18 +1399,7 @@ pub(crate) fn apply_two_mode_blocks_incremental(
                     let r = rem_mid - k;
                     next_offs[k] = offs[k] + (dims.dim(mid + 1, r) - dims.dim(mid + 1, r - p));
                 }
-                walk_mid(
-                    mid,
-                    next_rem,
-                    lo,
-                    swapped,
-                    dims,
-                    blocks,
-                    blk,
-                    &next_offs[..=next_rem],
-                    starts,
-                    buf_in,
-                );
+                walk_mid(ctx, mid, next_rem, blk, &next_offs[..=next_rem], scratch);
             }
             return;
         }
@@ -1441,7 +1408,15 @@ pub(crate) fn apply_two_mode_blocks_incremental(
         // with `rem_mid - k` remaining photons.
         let s_start = if lo == 0 { rem_mid } else { 1 };
         let zero = C64::new(0.0, 0.0);
-        for (s, block) in blocks.iter().enumerate().take(rem_mid + 1).skip(s_start) {
+        let starts = &mut scratch.starts;
+        let buf_in = &mut scratch.buf_in;
+        for (s, block) in ctx
+            .blocks
+            .iter()
+            .enumerate()
+            .take(rem_mid + 1)
+            .skip(s_start)
+        {
             let n_below = rem_mid - s;
             let low_len = dims.dim(lo, n_below);
             let s1 = s + 1;
@@ -1509,23 +1484,19 @@ pub(crate) fn apply_two_mode_blocks_incremental(
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_above_hi(
+        ctx: &TwoModeCtx<'_>,
         cur_m: usize,
         rem: usize,
-        lo: usize,
-        hi: usize,
-        swapped: bool,
-        dims: &DimTable,
-        blocks: &[Vec<C64>],
         blk: &mut [C64],
         allow_par: bool,
     ) {
         if rem == 0 {
             return;
         }
+        let dims = ctx.dims;
         let cur_mode = cur_m - 1;
-        if cur_mode > hi {
+        if cur_mode > ctx.hi {
             if allow_par && blk.len() >= GATE_PAR_MIN_DIM {
                 let mut slices: Vec<(usize, &mut [C64])> = Vec::with_capacity(rem + 1);
                 let mut rest = blk;
@@ -1538,34 +1509,14 @@ pub(crate) fn apply_two_mode_blocks_incremental(
                     rest = tail;
                 }
                 slices.into_par_iter().for_each(|(sub_rem, sub_blk)| {
-                    walk_above_hi(
-                        cur_m - 1,
-                        sub_rem,
-                        lo,
-                        hi,
-                        swapped,
-                        dims,
-                        blocks,
-                        sub_blk,
-                        true,
-                    );
+                    walk_above_hi(ctx, cur_m - 1, sub_rem, sub_blk, true);
                 });
             } else {
                 let mut off = 0usize;
                 for p in 0..=rem {
                     let len = dims.dim(cur_m - 1, rem - p);
                     if rem - p > 0 {
-                        walk_above_hi(
-                            cur_m - 1,
-                            rem - p,
-                            lo,
-                            hi,
-                            swapped,
-                            dims,
-                            blocks,
-                            &mut blk[off..off + len],
-                            allow_par,
-                        );
+                        walk_above_hi(ctx, cur_m - 1, rem - p, &mut blk[off..off + len], allow_par);
                     }
                     off += len;
                 }
@@ -1574,28 +1525,26 @@ pub(crate) fn apply_two_mode_blocks_incremental(
         }
 
         // `cur_mode == hi`: initialize offsets for each `n_hi = k in 0..=rem`.
-        let total = dims.dim(hi + 1, rem);
+        let total = dims.dim(ctx.hi + 1, rem);
         let mut offs = vec![0usize; rem + 1];
         for (k, slot) in offs.iter_mut().enumerate() {
-            *slot = total - dims.dim(hi + 1, rem - k);
+            *slot = total - dims.dim(ctx.hi + 1, rem - k);
         }
-        let mut starts = vec![0usize; rem + 1];
-        let mut buf_in = Vec::with_capacity((rem + 1) * 4);
-        walk_mid(
-            hi,
-            rem,
-            lo,
-            swapped,
-            dims,
-            blocks,
-            blk,
-            &offs,
-            &mut starts,
-            &mut buf_in,
-        );
+        let mut scratch = TwoModeScratch {
+            starts: vec![0usize; rem + 1],
+            buf_in: Vec::with_capacity((rem + 1) * 4),
+        };
+        walk_mid(ctx, ctx.hi, rem, blk, &offs, &mut scratch);
     }
 
-    walk_above_hi(m, n, lo, hi, swapped, dims, blocks, amps, allow_par);
+    let ctx = TwoModeCtx {
+        lo,
+        hi,
+        swapped,
+        dims,
+        blocks,
+    };
+    walk_above_hi(&ctx, m, n, amps, allow_par);
 }
 
 pub(crate) fn apply_diagonal_one_mode(
@@ -1670,49 +1619,59 @@ pub(crate) fn apply_diagonal_one_mode(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_cross_kerr_rec(
-    m: usize,
-    n: usize,
+struct CrossKerrCtx<'a> {
     lo: usize,
     hi: usize,
-    hi_occ: usize,
+    stride: usize,
+    table: &'a [C64],
+    dims: &'a DimTable,
+}
+
+pub(crate) fn apply_cross_kerr_rec(
+    sector: FixedNSector<'_>,
+    modes: [usize; 2],
     kappa: f64,
-    dims: &DimTable,
     amps: &mut [C64],
 ) {
-    if kappa == 0.0 || (hi_occ == 0 && n < 2) {
+    let FixedNSector { m, n, dims } = sector;
+    if kappa == 0.0 || n < 2 {
         return;
     }
+    let (lo, hi) = if modes[0] < modes[1] {
+        (modes[0], modes[1])
+    } else {
+        (modes[1], modes[0])
+    };
     let stride = n + 1;
-    let max_hi = if hi_occ > 0 { hi_occ.max(n) } else { n };
-    let mut table = vec![C64::new(1.0, 0.0); (max_hi + 1) * stride];
-    for h in 1..=max_hi {
+    let mut table = vec![C64::new(1.0, 0.0); stride * stride];
+    for h in 1..=n {
         let row = h * stride;
         let hk = kappa * (h as f64);
         for l in 1..=n {
             table[row + l] = C64::from_polar(1.0, hk * (l as f64));
         }
     }
-    apply_cross_kerr_table(m, n, lo, hi, hi_occ, stride, &table, dims, amps);
+    let ctx = CrossKerrCtx {
+        lo,
+        hi,
+        stride,
+        table: &table,
+        dims,
+    };
+    apply_cross_kerr_table(&ctx, m, n, 0, amps);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_cross_kerr_table(
+    ctx: &CrossKerrCtx<'_>,
     m: usize,
     n: usize,
-    lo: usize,
-    hi: usize,
     hi_occ: usize,
-    stride: usize,
-    table: &[C64],
-    dims: &DimTable,
     amps: &mut [C64],
 ) {
     if m == 1 {
         // Must be lo == 0.
         if hi_occ > 0 && n > 0 {
-            amps[0] *= table[hi_occ * stride + n];
+            amps[0] *= ctx.table[hi_occ * ctx.stride + n];
         }
         return;
     }
@@ -1721,25 +1680,25 @@ fn apply_cross_kerr_table(
         let mut slices: Vec<(usize, &mut [C64])> = Vec::with_capacity(n + 1);
         let mut rest = amps;
         for p in 0..=n {
-            let len = dims.dim(m - 1, n - p);
+            let len = ctx.dims.dim(m - 1, n - p);
             let (head, tail) = rest.split_at_mut(len);
             slices.push((p, head));
             rest = tail;
         }
         slices.into_par_iter().for_each(|(p, blk)| {
-            if cur_mode == hi {
+            if cur_mode == ctx.hi {
                 if p > 0 && n - p > 0 {
-                    apply_cross_kerr_table(m - 1, n - p, lo, hi, p, stride, table, dims, blk);
+                    apply_cross_kerr_table(ctx, m - 1, n - p, p, blk);
                 }
-            } else if cur_mode == lo {
+            } else if cur_mode == ctx.lo {
                 if p > 0 && hi_occ > 0 {
-                    let ph = table[hi_occ * stride + p];
+                    let ph = ctx.table[hi_occ * ctx.stride + p];
                     for z in blk.iter_mut() {
                         *z *= ph;
                     }
                 }
             } else {
-                apply_cross_kerr_table(m - 1, n - p, lo, hi, hi_occ, stride, table, dims, blk);
+                apply_cross_kerr_table(ctx, m - 1, n - p, hi_occ, blk);
             }
         });
         return;
@@ -1747,90 +1706,85 @@ fn apply_cross_kerr_table(
 
     let mut off = 0usize;
     for p in 0..=n {
-        let len = dims.dim(m - 1, n - p);
+        let len = ctx.dims.dim(m - 1, n - p);
         let blk = &mut amps[off..off + len];
-        if cur_mode == hi {
+        if cur_mode == ctx.hi {
             if p > 0 && n - p > 0 {
-                apply_cross_kerr_table(m - 1, n - p, lo, hi, p, stride, table, dims, blk);
+                apply_cross_kerr_table(ctx, m - 1, n - p, p, blk);
             }
-        } else if cur_mode == lo {
+        } else if cur_mode == ctx.lo {
             if p > 0 && hi_occ > 0 {
-                let ph = table[hi_occ * stride + p];
+                let ph = ctx.table[hi_occ * ctx.stride + p];
                 for z in blk.iter_mut() {
                     *z *= ph;
                 }
             }
         } else {
-            apply_cross_kerr_table(m - 1, n - p, lo, hi, hi_occ, stride, table, dims, blk);
+            apply_cross_kerr_table(ctx, m - 1, n - p, hi_occ, blk);
         }
         off += len;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn project_and_reset_mode(
-    m: usize,
-    n: usize,
+struct ProjectResetCtx<'a> {
     target: usize,
     outcome: usize,
     inv_norm: f64,
-    old_dims: &DimTable,
-    new_dims: &DimTable,
+    old_dims: &'a DimTable,
+    new_dims: &'a DimTable,
+}
+
+fn project_and_reset_mode(
+    ctx: &ProjectResetCtx<'_>,
+    m: usize,
+    n: usize,
     old_amps: &[C64],
     new_amps: &mut [C64],
 ) {
     // Incremental dual-offset walk: at `cur == target`, all modes `0..target`
     // have identical remaining photon counts in old and new states, reducing to
     // a single contiguous scaled copy (zero `pattern_index` calls).
-    #[allow(clippy::too_many_arguments)]
     fn walk(
+        ctx: &ProjectResetCtx<'_>,
         mode_count: usize,
         old_rem: usize,
         new_rem: usize,
-        target: usize,
-        outcome: usize,
-        inv_norm: f64,
-        old_dims: &DimTable,
-        new_dims: &DimTable,
         old_slice: &[C64],
         new_slice: &mut [C64],
     ) {
         if mode_count == 1 {
-            if target == 0 {
-                if old_rem == outcome {
-                    new_slice[0] = old_slice[0] * inv_norm;
+            if ctx.target == 0 {
+                if old_rem == ctx.outcome {
+                    new_slice[0] = old_slice[0] * ctx.inv_norm;
                 }
             } else {
-                new_slice[0] = old_slice[0] * inv_norm;
+                new_slice[0] = old_slice[0] * ctx.inv_norm;
             }
             return;
         }
         let cur = mode_count - 1;
-        if cur == target {
-            debug_assert_eq!(old_rem - outcome, new_rem);
-            let old_off = old_dims.dim(mode_count, old_rem) - old_dims.dim(mode_count, new_rem);
-            let len = old_dims.dim(cur, new_rem);
+        if cur == ctx.target {
+            debug_assert_eq!(old_rem - ctx.outcome, new_rem);
+            let old_off =
+                ctx.old_dims.dim(mode_count, old_rem) - ctx.old_dims.dim(mode_count, new_rem);
+            let len = ctx.old_dims.dim(cur, new_rem);
             let src = &old_slice[old_off..old_off + len];
             let dst = &mut new_slice[..len];
             for (y, &x) in dst.iter_mut().zip(src) {
-                *y = x * inv_norm;
+                *y = x * ctx.inv_norm;
             }
             return;
         }
         let mut old_off = 0usize;
         let mut new_off = 0usize;
         for p in 0..=new_rem {
-            let old_len = old_dims.dim(cur, old_rem - p);
-            let new_len = new_dims.dim(cur, new_rem - p);
+            let old_len = ctx.old_dims.dim(cur, old_rem - p);
+            let new_len = ctx.new_dims.dim(cur, new_rem - p);
             walk(
+                ctx,
                 cur,
                 old_rem - p,
                 new_rem - p,
-                target,
-                outcome,
-                inv_norm,
-                old_dims,
-                new_dims,
                 &old_slice[old_off..old_off + old_len],
                 &mut new_slice[new_off..new_off + new_len],
             );
@@ -1838,47 +1792,15 @@ fn project_and_reset_mode(
             new_off += new_len;
         }
     }
-    walk(
-        m,
-        n,
-        n - outcome,
-        target,
-        outcome,
-        inv_norm,
-        old_dims,
-        new_dims,
-        old_amps,
-        new_amps,
-    );
-}
-
-fn terminal_pnr_plan(suffix: &[ModeOp], n_modes: usize) -> Option<Vec<(usize, bool)>> {
-    let mut seen = vec![false; n_modes];
-    let mut spec = Vec::with_capacity(suffix.len());
-    for op in suffix {
-        let ModeOp::Measure {
-            mode, measurement, ..
-        } = op
-        else {
-            return None;
-        };
-        if seen[*mode] {
-            return None;
-        }
-        seen[*mode] = true;
-        match measurement {
-            Measurement::PhotonCount => spec.push((*mode, false)),
-            Measurement::Threshold => spec.push((*mode, true)),
-            _ => return None,
-        }
-    }
-    Some(spec)
+    walk(ctx, m, n, n - ctx.outcome, old_amps, new_amps);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cv::reference::FockReference;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
     use std::f64::consts::{FRAC_PI_4, PI};
 
     fn close(a: f64, b: f64, tol: f64) {

@@ -11,10 +11,19 @@
 //! channels themselves.
 
 use super::qr::{QrScratch, qr_r};
-use super::*;
+use super::{
+    COMPLEX, Gemm, GpuSweep, Mix, Operand, compute_barrier, ensure, gemm, mix, read_complex, upload,
+};
+use crate::error::Error;
+use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel, PushBuf, slice_as_bytes};
+use crate::mps::Tensor;
 use crate::mps::expand::{Chain, complement, directions};
 use crate::mps::linalg::complement_rows;
-use faer::MatRef;
+use crate::mps::mpo::Mpo;
+use ash::vk;
+use faer::{Mat, MatRef};
+use num_complex::Complex64 as C64;
+use std::sync::Arc;
 
 /// Below this many entries in the channels' part outside the basis, the
 /// CPU factorises it: the GPU's column steps would cost more than they save.
@@ -66,7 +75,7 @@ impl GpuSweep {
     /// A chain starting from the boundary.
     pub(in crate::mps) fn chain(&self) -> Result<GpuChain<'_>, Error> {
         let mut s = ChainScratch::default();
-        s.env[0] = Some(upload(&self.ctx, bytes_of(&[C64::new(1.0, 0.0)]))?);
+        s.env[0] = Some(upload(&self.ctx, slice_as_bytes(&[C64::new(1.0, 0.0)]))?);
         Ok(GpuChain {
             sweep: self,
             s,
@@ -89,7 +98,7 @@ fn stage(
     data: &[C64],
 ) -> Result<u64, Error> {
     let bytes = (data.len().max(1) as u64) * COMPLEX;
-    ensure(ctx, up, bytes, Memory::Upload)?.write(bytes_of(data));
+    ensure(ctx, up, bytes, Memory::Upload)?.write(slice_as_bytes(data));
     Ok(ensure(ctx, device, bytes, Memory::Device)?.device_address())
 }
 
@@ -121,7 +130,7 @@ impl GpuChain<'_> {
     }
 
     fn buffer(slot: &Option<Buffer>) -> vk::Buffer {
-        slot.as_ref().expect("allocated").buffer
+        slot.as_ref().expect("allocated").buffer()
     }
 
     /// The complement of `basis`, if there is room, and where to factorise
@@ -142,19 +151,19 @@ impl GpuChain<'_> {
     fn record_norm(&self, cmd: vk::CommandBuffer, z: u64, len: usize, partials: u64) {
         let ctx = self.ctx();
         let sums = len.div_ceil(256).clamp(1, 256);
-        let push = PushBytes::default()
-            .addr(z)
-            .addr(partials)
-            .addr(partials)
-            .addr(partials)
+        let push = PushBuf::new()
+            .u64(z)
+            .u64(partials)
+            .u64(partials)
+            .u64(partials)
             .u32s(&[len, 0, 0, 0, 7, sums]);
-        ctx.mps_dispatch(cmd, MpsKernel::Qr, &push.0, [sums as u32, 1, 1]);
+        ctx.mps_dispatch(cmd, MpsKernel::Qr, push.bytes(), [sums as u32, 1, 1]);
         compute_barrier(ctx, cmd);
         let (from, to) = (
             Self::buffer(&self.s.partials),
             Self::buffer(&self.s.partials_down),
         );
-        copy(ctx, cmd, from, to, sums as u64 * COMPLEX);
+        ctx.cmd_copy_buffer(cmd, from, to, sums as u64 * COMPLEX);
     }
 
     fn read_norm(&self, len: usize) -> Result<f64, Error> {
@@ -172,20 +181,20 @@ impl GpuChain<'_> {
             .sqrt())
     }
 
-    /// The new directions, given the channels at `z` (`len` entries) and
-    /// their factorisation set up by `outside`. `rows` turns the downloaded
-    /// channels into the `m × cols` matrix for the CPU's factorisation.
-    #[allow(clippy::too_many_arguments)]
+    /// The new directions, given the channels at `z` (`m * basis.ncols()`
+    /// entries) and their factorisation set up by `outside`. `rows` turns the
+    /// downloaded channels into the `m × cols` matrix for the CPU's
+    /// factorisation.
     fn finish(
         &mut self,
         basis: MatRef<'_, C64>,
         room: usize,
         outside: Option<Outside>,
         m: usize,
-        len: usize,
         rows: impl Fn(&[C64]) -> Mat<C64>,
     ) -> Result<Mat<C64>, Error> {
         let cols = basis.ncols();
+        let len = m * cols;
         let scale = self.read_norm(len)?;
         let Some(outside) = outside else {
             return Ok(Mat::zeros(0, cols));
@@ -239,8 +248,7 @@ impl GpuChain<'_> {
     fn copies(&self, cmd: vk::CommandBuffer, staged: &[(&Option<Buffer>, &Option<Buffer>, usize)]) {
         let ctx = self.ctx();
         for &(up, device, len) in staged {
-            copy(
-                ctx,
+            ctx.cmd_copy_buffer(
                 cmd,
                 Self::buffer(up),
                 Self::buffer(device),
@@ -343,8 +351,7 @@ impl Chain for GpuChain<'_> {
             compute_barrier(&ctx, cmd);
             self.record_norm(cmd, z, len, partials);
             if download_z {
-                copy(
-                    &ctx,
+                ctx.cmd_copy_buffer(
                     cmd,
                     Self::buffer(&self.s.z),
                     Self::buffer(&self.s.z_down),
@@ -374,7 +381,7 @@ impl Chain for GpuChain<'_> {
             }
         })?;
         self.last = (l, dl);
-        self.finish(basis, room, outside, m, len, |values| {
+        self.finish(basis, room, outside, m, |values| {
             Mat::from_fn(m, cols, |r, c| values[r * cols + c])
         })
     }
@@ -514,8 +521,7 @@ impl Chain for GpuChain<'_> {
             compute_barrier(&ctx, cmd);
             self.record_norm(cmd, z, len, partials);
             if download_z {
-                copy(
-                    &ctx,
+                ctx.cmd_copy_buffer(
                     cmd,
                     Self::buffer(&self.s.z),
                     Self::buffer(&self.s.z_down),
@@ -545,7 +551,7 @@ impl Chain for GpuChain<'_> {
             }
         })?;
         self.last = (r, dr);
-        self.finish(basis, room, outside, m, len, |values| {
+        self.finish(basis, room, outside, m, |values| {
             Mat::from_fn(m, cols, |row, c| values[c * m + row])
         })
     }

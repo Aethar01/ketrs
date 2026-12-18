@@ -22,6 +22,7 @@ use crate::observable::PauliMasks;
 use crate::scalar::{Scalar, convert_matrix};
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
+use std::collections::VecDeque;
 
 /// States with at least this many amplitudes are processed in parallel.
 pub(super) const PARALLEL_THRESHOLD: usize = 1 << 16;
@@ -770,7 +771,7 @@ impl<T: Scalar> PairOp<T> {
 /// A 4×4 matrix, with diagonal ones (fused phase gates) kept cheap.
 #[derive(Clone)]
 pub(super) enum QuadOp<T> {
-    General([[T; 4]; 4]),
+    General(Box<[[T; 4]; 4]>),
     Diagonal([T; 4]),
 }
 
@@ -781,7 +782,7 @@ impl<T: Scalar> QuadOp<T> {
         Some(if diagonal {
             QuadOp::Diagonal(std::array::from_fn(|i| m[i][i]))
         } else {
-            QuadOp::General(m)
+            QuadOp::General(Box::new(m))
         })
     }
 }
@@ -827,13 +828,20 @@ pub(super) fn run<T: Scalar>(amps: &mut [T], ops: &[Prepared<T>]) {
         .iter()
         .map(|op| (op.active_mask(), op.qubit_mask()))
         .collect();
-    let mut pending: Vec<usize> = (0..ops.len()).collect();
-    while let Some(&first) = pending.first() {
+    let mut pending: VecDeque<usize> = (0..ops.len()).collect();
+    let mut win_idx = Vec::with_capacity(LOOKAHEAD);
+    let mut is_taken = [false; LOOKAHEAD];
+    while let Some(&first) = pending.front() {
         let window = pending.len().min(LOOKAHEAD);
-        let candidates = pending[..window].iter().map(|&i| masks[i]);
-        let Some((tile, taken)) =
-            Tile::cover(n_qubits, cache_block_qubits::<T>(), candidates, true)
-        else {
+        win_idx.clear();
+        win_idx.extend(pending.iter().take(window).copied());
+        let candidates = win_idx.iter().map(|&i| masks[i]);
+        let Some((tile, taken)) = Tile::cover(
+            n_qubits,
+            cache_block_qubits::<T>(),
+            candidates,
+            TileOrder::Reorder,
+        ) else {
             // Too small to tile: every operation on the whole state.
             pending.iter().for_each(|&i| ops[i].apply(amps));
             return;
@@ -841,7 +849,7 @@ pub(super) fn run<T: Scalar>(amps: &mut [T], ops: &[Prepared<T>]) {
         if taken.len() >= 2 {
             let local: Vec<_> = taken
                 .iter()
-                .map(|&t| ops[pending[t]].localize(&tile))
+                .map(|&t| ops[win_idx[t]].localize(&tile))
                 .collect();
             let plan = plan_in_tile(local);
             tile.for_each([amps], |base, [block]| {
@@ -849,16 +857,17 @@ pub(super) fn run<T: Scalar>(amps: &mut [T], ops: &[Prepared<T>]) {
                     group.apply(base, block);
                 }
             });
-            let mut is_taken = vec![false; window];
+            is_taken[..window].fill(false);
             taken.iter().for_each(|&t| is_taken[t] = true);
-            let kept: Vec<_> = (0..window)
-                .filter(|&j| !is_taken[j])
-                .map(|j| pending[j])
-                .collect();
-            pending.splice(0..window, kept);
+            pending.drain(..window);
+            for j in (0..window).rev() {
+                if !is_taken[j] {
+                    pending.push_front(win_idx[j]);
+                }
+            }
         } else {
             ops[first].apply(amps);
-            pending.remove(0);
+            pending.pop_front();
         }
     }
 }
@@ -899,9 +908,9 @@ fn plan_in_tile<T: Scalar>(ops: Vec<Local<T>>) -> Vec<Group<T>> {
         .collect();
     let mut ops: Vec<_> = ops.into_iter().map(Some).collect();
     let mut phases: Vec<_> = phases.into_iter().map(Some).collect();
-    let mut pending: Vec<usize> = (0..ops.len()).collect();
+    let mut pending: VecDeque<usize> = (0..ops.len()).collect();
     let mut plan = Vec::new();
-    while let Some(&first) = pending.first() {
+    while let Some(&first) = pending.front() {
         // A diagonal operation commutes with everything it passes over that
         // is diagonal on the qubits they share.
         let mut passed_active = 0;
@@ -927,7 +936,7 @@ fn plan_in_tile<T: Scalar>(ops: Vec<Local<T>>) -> Vec<Group<T>> {
             pending.retain(|&i| ops[i].is_some());
         } else {
             plan.push(Group::One(ops[first].take().expect("planned once")));
-            pending.remove(0);
+            pending.pop_front();
         }
     }
     plan
@@ -1098,13 +1107,23 @@ pub(super) const SPLIT_QUBITS: usize = 4;
 /// ...from this many qubits; smaller states are cheaper on one thread.
 const SPLIT_MIN_QUBITS: usize = 13;
 
+/// Whether [`Tile::cover`] may pull commuting operations ahead of earlier ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TileOrder {
+    /// Take only the longest prefix that fits in the tile.
+    #[allow(dead_code)]
+    Keep,
+    /// Also pull later operations that commute with every skipped operation.
+    Reorder,
+}
+
 impl Tile {
     /// A tile for operations given by their `(active, qubits)` masks (see
     /// [`Prepared::active_mask`]), and the indices of those it takes, in
-    /// order: the tile must include each one's active qubits. Without
-    /// `reorder` they are the longest prefix that fits; with it, later
-    /// operations join too if they commute with every one passed over.
-    /// Unused places go to the lowest remaining qubits.
+    /// order: the tile must include each one's active qubits. With
+    /// [`TileOrder::Keep`] they are the longest prefix that fits; with
+    /// [`TileOrder::Reorder`], later operations join too if they commute with
+    /// every one passed over. Unused places go to the lowest remaining qubits.
     ///
     /// Large states use tiles of `cache_qubits`, sized so a tile of every
     /// vector involved fits in cache; below `GATHER_MIN_QUBITS` these are
@@ -1116,7 +1135,7 @@ impl Tile {
         n_qubits: usize,
         cache_qubits: usize,
         ops: impl IntoIterator<Item = (usize, usize)>,
-        reorder: bool,
+        order: TileOrder,
     ) -> Option<(Tile, Vec<usize>)> {
         let large = 1 << n_qubits >= PARALLEL_THRESHOLD;
         let k = cache_qubits.min(n_qubits.saturating_sub(SPLIT_QUBITS));
@@ -1141,7 +1160,7 @@ impl Tile {
                 taken.push(i);
                 continue;
             }
-            if !reorder {
+            if order == TileOrder::Keep {
                 break;
             }
             passed_active |= active;
@@ -1225,19 +1244,19 @@ impl Tile {
                 },
                 |buffers, o| {
                     let base = deposit(o, outside);
-                    // SAFETY: tiles are disjoint (their indices differ in
-                    // the bits outside the tile, set only by `base`), each
-                    // is handled by one task, and every index is below the
-                    // length asserted above. The vectors are borrowed
-                    // mutably for the whole call.
                     if contiguous {
-                        let tiles = std::array::from_fn(|v| unsafe {
-                            std::slice::from_raw_parts_mut(pointers[v].0.add(base), 1 << k)
+                        let tiles = std::array::from_fn(|v| {
+                            // SAFETY: tiles are disjoint (outside bits set by `base`), each is
+                            // handled by one task, and `base + (1 << k)` is within the asserted length.
+                            unsafe {
+                                std::slice::from_raw_parts_mut(pointers[v].0.add(base), 1 << k)
+                            }
                         });
                         return f(base, tiles);
                     }
                     for (buffer, pointer) in buffers.iter_mut().zip(&pointers) {
                         for (chunk, &offset) in buffer.chunks_exact_mut(run).zip(&self.runs) {
+                            // SAFETY: `base + offset..base + offset + run` is disjoint per task and in bounds.
                             let src = unsafe {
                                 std::slice::from_raw_parts(pointer.0.add(base + offset), run)
                             };
@@ -1249,6 +1268,7 @@ impl Tile {
                     let result = f(base, tiles);
                     for (buffer, pointer) in buffers.iter().zip(&pointers) {
                         for (chunk, &offset) in buffer.chunks_exact(run).zip(&self.runs) {
+                            // SAFETY: `base + offset..base + offset + run` is disjoint per task and in bounds.
                             let dst = unsafe {
                                 std::slice::from_raw_parts_mut(pointer.0.add(base + offset), run)
                             };
@@ -1326,11 +1346,12 @@ impl Tile {
                             .collect();
                         return f(base, psi_tile, &mut lam_tiles);
                     }
-                    // SAFETY: for every `o`, `base` sets only bits outside `self.qubits`
-                    // and `offset` sets only bits inside `self.qubits` (in steps of `run`),
-                    // so all `(base + offset)..(base + offset + run)` ranges are disjoint
-                    // across `o` and in bounds of `len = 1 << self.n_qubits`.
                     for (chunk, &offset) in psi_buf.chunks_exact_mut(run).zip(&self.runs) {
+                        // SAFETY: for every `o`, `base` sets only bits outside
+                        // `self.qubits` and `offset` sets only bits inside
+                        // `self.qubits` (in steps of `run`), so all
+                        // `(base + offset)..(base + offset + run)` ranges are
+                        // disjoint across `o` and within `1 << self.n_qubits`.
                         let src = unsafe {
                             std::slice::from_raw_parts(psi_ptr.0.add(base + offset), run)
                         };
@@ -1338,6 +1359,8 @@ impl Tile {
                     }
                     for (buf, ptr) in lam_bufs.iter_mut().zip(&lam_ptrs) {
                         for (chunk, &offset) in buf.chunks_exact_mut(run).zip(&self.runs) {
+                            // SAFETY: same disjointness and bounds guarantee as above;
+                            // each `lambdas[i]` has length `1 << self.n_qubits`.
                             let src = unsafe {
                                 std::slice::from_raw_parts(ptr.0.add(base + offset), run)
                             };
@@ -1355,8 +1378,8 @@ impl Tile {
                             lam_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
                         f(base, psi_buf.as_mut_slice(), &mut lam_tiles)
                     };
-                    // SAFETY: same disjointness and bounds guarantee as the gather above.
                     for (chunk, &offset) in psi_buf.chunks_exact(run).zip(&self.runs) {
+                        // SAFETY: same disjointness and bounds guarantee as the gather above.
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut(psi_ptr.0.add(base + offset), run)
                         };
@@ -1364,6 +1387,7 @@ impl Tile {
                     }
                     for (buf, ptr) in lam_bufs.iter().zip(&lam_ptrs) {
                         for (chunk, &offset) in buf.chunks_exact(run).zip(&self.runs) {
+                            // SAFETY: same disjointness and bounds guarantee as the gather above.
                             let dst = unsafe {
                                 std::slice::from_raw_parts_mut(ptr.0.add(base + offset), run)
                             };
@@ -1506,9 +1530,11 @@ impl<T> SharedMut<T> {
     }
 }
 
-// SAFETY: only used by `Tile::map_reduce` and `apply_dense`, whose tasks
-// touch disjoint elements.
+// SAFETY: only used by `Tile::map_reduce`, `Tile::map_reduce_multi`,
+// `apply_dense`, and `for_each_fixed_pair`, whose tasks touch disjoint
+// elements.
 unsafe impl<T: Send> Sync for SharedMut<T> {}
+// SAFETY: same disjointness invariant across worker threads.
 unsafe impl<T: Send> Send for SharedMut<T> {}
 
 /// Scatter the low bits of `value` into the set bits of `mask`, in order
@@ -1688,12 +1714,24 @@ fn scale_quad_low<T: Scalar>(amps: &mut [T], d: [T; 4], low: usize, high: usize)
     });
 }
 
-/// Swap `lo[i]` and `hi[j]` for every `i` with bit `low` equal to
-/// `lo_bit` and `j = i` with that bit set to `hi_bit`. Lengths are
+/// Which halves of each `2^(low+1)` chunk [`swap_low`] exchanges between `lo`
+/// (`high = 0`) and `hi` (`high = 1`).
+#[derive(Clone, Copy)]
+enum LowSwap {
+    /// Exchange `(high=0, low=1)` with `(high=1, low=1)` (CNOT controlled on `low`).
+    ControlledFlip,
+    /// Exchange `(high=0, low=1)` with `(high=1, low=0)` (SWAP of `low` and `high`).
+    Swap,
+}
+
+/// Swap half-chunks of `lo` and `hi` selected by `mode`. Lengths are
 /// multiples of `2^(low+1)`.
-fn swap_low<T>(lo: &mut [T], hi: &mut [T], low: usize, lo_bit: bool, hi_bit: bool) {
+fn swap_low<T>(lo: &mut [T], hi: &mut [T], low: usize, mode: LowSwap) {
     let half = 1 << low;
-    let (a, b) = (if lo_bit { half } else { 0 }, if hi_bit { half } else { 0 });
+    let (a, b) = match mode {
+        LowSwap::ControlledFlip => (half, half),
+        LowSwap::Swap => (half, 0),
+    };
     for (l, h) in lo
         .chunks_exact_mut(2 * half)
         .zip(hi.chunks_exact_mut(2 * half))
@@ -1721,7 +1759,7 @@ fn apply_controlled<T: Scalar>(amps: &mut [T], op: &PairOp<T>, control: usize, t
             }
             PairOp::Flip if !control_is_high => {
                 return for_each_pair(amps, high, 2 << low, |_, lo, hi| {
-                    swap_low(lo, hi, low, true, true)
+                    swap_low(lo, hi, low, LowSwap::ControlledFlip)
                 });
             }
             _ if control_is_high => {
@@ -1747,7 +1785,7 @@ fn apply_swap<T: Scalar>(amps: &mut [T], a: usize, b: usize) {
     let (low, high) = (a.min(b), a.max(b));
     if low < LOW_QUBITS {
         return for_each_pair(amps, high, 2 << low, |_, lo, hi| {
-            swap_low(lo, hi, low, true, false)
+            swap_low(lo, hi, low, LowSwap::Swap)
         });
     }
     for_each_quad(amps, low, high, |_, s01, s10, _| s01.swap_with_slice(s10));
@@ -1767,7 +1805,7 @@ fn apply_quad<T: Scalar>(amps: &mut [T], op: &QuadOp<T>, q0: usize, q1: usize) {
                 return scale_quad_low(amps, d, low, high);
             }
             QuadOp::General(m) => {
-                let m = if q0_is_low { *m } else { swap_middle(m) };
+                let m = if q0_is_low { **m } else { swap_middle::<T>(m) };
                 return for_each_pair(amps, high, 2 * half, |_, lo, hi| {
                     T::apply_quad_strided(&m, lo, hi, half)
                 });

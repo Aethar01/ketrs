@@ -11,14 +11,15 @@
 use super::circuit::{QuditExecutor, dispatch_operation, qudit_rotation_deriv_generator};
 use super::mpo::QuditMpo;
 use super::scalar::QuditScalar;
-use super::tdvp::krylov_expm;
 use crate::circuit::{Binding, Circuit, Operation};
 use crate::classical::{Instruction, Piece};
 use crate::error::Error;
 use crate::gate::Gate;
 use crate::observable::Pauli;
 use crate::statevector::eigen::{EigenOptions, lanczos_lowest_from};
-use crate::statevector::krylov::{LinearOperator, dot, norm};
+use crate::statevector::evolve::STEP_TOLERANCE;
+use crate::statevector::krylov::{LinearOperator, dot, krylov_expm_stored, norm};
+use crate::util::splitmix64;
 use num_complex::Complex64 as C64;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -74,7 +75,7 @@ impl QuditStatevector {
         })
     }
 
-    /// Construct from complex amplitudes of length `∏ dims` (site 0 most
+    /// Construct from complex amplitudes of length `∏ dims` (site 0 least
     /// significant). Uses real `f64` storage automatically if all imaginary
     /// parts are zero.
     pub fn from_amplitudes(dims: &[usize], amplitudes: Vec<C64>) -> Result<Self, Error> {
@@ -275,12 +276,9 @@ impl QuditStatevector {
         if time == 0.0 {
             return Ok(());
         }
-        self.promote_to_complex();
-        let SvStorage::Complex(amps) = &mut self.storage else {
-            unreachable!();
-        };
+        let amps = self.promote_to_complex();
         let op = StatevectorMpoOp { mpo };
-        krylov_expm(&op, amps, time, 24)
+        krylov_expm_stored(&op, amps, time, 24, STEP_TOLERANCE)
     }
 
     /// Exact matrix-free `H |ψ⟩` returning a new `QuditStatevector`.
@@ -426,14 +424,9 @@ impl QuditStatevector {
         Ok((0..n_shots)
             .into_par_iter()
             .map(|shot_idx| {
-                let mut st = seed
-                    .wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                let st = seed.wrapping_add((shot_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     ^ 0xBF58_476D_1CE4_E5B9;
-                st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = st;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                let u = (((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64) * total;
+                let u = ((splitmix64(st) >> 11) as f64 / (1u64 << 53) as f64) * total;
                 let flat = cdf
                     .partition_point(|&c| c <= u)
                     .min(cdf.len().saturating_sub(1));
@@ -496,10 +489,14 @@ impl QuditStatevector {
         Ok(())
     }
 
-    fn promote_to_complex(&mut self) {
+    fn promote_to_complex(&mut self) -> &mut Vec<C64> {
         if let SvStorage::Real(v) = &self.storage {
             self.storage = SvStorage::Complex(v.iter().map(|&x| C64::new(x, 0.0)).collect());
         }
+        let SvStorage::Complex(amps) = &mut self.storage else {
+            unreachable!("just promoted to complex");
+        };
+        amps
     }
 
     fn apply_one_site(&mut self, site: usize, matrix: &[C64]) {
@@ -737,13 +734,12 @@ impl QuditStatevector {
 
     /// Evaluate [`expectations_gradient`](Self::expectations_gradient) over a
     /// batch of parameter vectors in parallel.
-    #[allow(clippy::type_complexity)]
     pub fn expectations_gradient_batch(
         &self,
         circuit: &Circuit,
         values_batch: &[&[f64]],
         mpos: &[&QuditMpo],
-    ) -> Result<(Vec<Vec<f64>>, Vec<Vec<Vec<f64>>>), Error> {
+    ) -> Result<crate::mps::ExpectationsGradientBatch, Error> {
         use rayon::prelude::*;
         if circuit.has_repeats() {
             let flat = circuit.flatten()?;
@@ -757,11 +753,10 @@ impl QuditStatevector {
             )));
         }
         circuit.check_unitary()?;
-        let results: Result<Vec<(Vec<f64>, Vec<Vec<f64>>)>, Error> = values_batch
+        let results = values_batch
             .par_iter()
             .map(|&vals| self.expectations_gradient(circuit, vals, mpos))
-            .collect();
-        let results = results?;
+            .collect::<Result<Vec<_>, Error>>()?;
         let mut energies = Vec::with_capacity(results.len());
         let mut grads = Vec::with_capacity(results.len());
         for (e, g) in results {
@@ -1022,11 +1017,9 @@ fn apply_deriv_generator(
                 };
                 state.apply_one_site(q, &m);
             }
-            state.promote_to_complex();
-            if let SvStorage::Complex(v) = &mut state.storage {
-                let factor = -0.5 * i_unit;
-                v.iter_mut().for_each(|x| *x *= factor);
-            }
+            let v = state.promote_to_complex();
+            let factor = -0.5 * i_unit;
+            v.iter_mut().for_each(|x| *x *= factor);
         }
         Operation::QuditRotation { kind, sites, .. } => {
             let mat = qudit_rotation_deriv_generator(*kind, dims, sites);
@@ -1326,11 +1319,9 @@ fn random_unit_real(dim: usize, seed: u64) -> Vec<f64> {
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
     let mut v: Vec<f64> = (0..dim)
         .map(|_| {
+            let z = splitmix64(state);
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+            (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
         })
         .collect();
     let nrm = norm(&v);
@@ -1347,11 +1338,9 @@ fn random_unit_real(dim: usize, seed: u64) -> Vec<f64> {
 fn random_unit_complex(dim: usize, seed: u64) -> Vec<C64> {
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
     let mut next = || {
+        let z = splitmix64(state);
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
     };
     let mut v: Vec<C64> = (0..dim).map(|_| C64::new(next(), next())).collect();
     let nrm = norm(&v);

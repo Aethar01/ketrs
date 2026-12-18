@@ -8,7 +8,6 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 const ZERO: C64 = C64::new(0.0, 0.0);
 const ONE: C64 = C64::new(1.0, 0.0);
-const I: C64 = C64::new(0.0, 1.0);
 
 /// Identity 2×2 matrix.
 pub(crate) const I2: Matrix2 = [[ONE, ZERO], [ZERO, ONE]];
@@ -280,7 +279,12 @@ pub(crate) fn zyz_decompose(m: &Matrix2, tol: f64) -> (f64, f64, f64, f64) {
         // U(π, φ, λ) = [[0, -e^{iλ}], [e^{iφ}, 0]]; choose λ = 0.
         let gamma = wrap_pi((-m[0][1]).arg());
         let phi = wrap_pi(m[1][0].arg() - gamma);
-        return (PI, phi, 0.0, if gamma.abs() <= tol { 0.0 } else { gamma });
+        return (
+            PI,
+            if phi.abs() <= tol { 0.0 } else { phi },
+            0.0,
+            if gamma.abs() <= tol { 0.0 } else { gamma },
+        );
     }
     if s <= eps {
         let gamma = wrap_pi(m[0][0].arg());
@@ -288,7 +292,7 @@ pub(crate) fn zyz_decompose(m: &Matrix2, tol: f64) -> (f64, f64, f64, f64) {
         return (
             0.0,
             0.0,
-            lambda,
+            if lambda.abs() <= tol { 0.0 } else { lambda },
             if gamma.abs() <= tol { 0.0 } else { gamma },
         );
     }
@@ -391,16 +395,6 @@ pub(crate) fn simplify_trivial_1q(gate: &Gate, tol: f64) -> Option<(Option<Gate>
         }
         Gate::Unitary(m) => Some(synthesize_1q(&m, tol)),
         _ => None,
-    }
-}
-
-/// Standard `I`, `X`, `Y`, `Z` matrices for convenience.
-pub(crate) fn pauli_mat2(p: Pauli) -> Matrix2 {
-    match p {
-        Pauli::I => I2,
-        Pauli::X => [[ZERO, ONE], [ONE, ZERO]],
-        Pauli::Y => [[ZERO, -I], [I, ZERO]],
-        Pauli::Z => [[ONE, ZERO], [ZERO, -ONE]],
     }
 }
 

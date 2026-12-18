@@ -18,7 +18,9 @@
 //! stall from a product state).
 
 use super::PeriodicMps;
-use super::symmetric::{qr_left_symmetric, qr_right_symmetric, split_metric_symmetric};
+use super::symmetric::{
+    MetricSplit, qr_left_symmetric, qr_right_symmetric, split_metric_symmetric,
+};
 use super::window::{WindowEnvs, split_hamiltonian_on_window};
 use crate::error::Error;
 use crate::mps::dmrg::{DmrgOptions, DmrgResult, noise_room};
@@ -33,6 +35,17 @@ use num_complex::Complex64 as C64;
 
 /// Relative eigenvalue cutoff for single-bond gauge preconditioning `G_L, G_R`.
 const GAUGE_TOL: f64 = 1e-11;
+
+/// Inputs to [`PeriodicMps::split_window_pair_perturbed`].
+#[derive(Clone, Copy)]
+struct PerturbedSplit<'a> {
+    prob: &'a super::window::LocalProblem,
+    theta_tilde: MatRef<'a, C64>,
+    theta_full: &'a [C64],
+    perturbation: &'a [Mat<C64>],
+    noise: f64,
+    absorb: Absorb,
+}
 
 impl PeriodicMps {
     /// Find the ground state of `hamiltonian` on a periodic ring by two-site
@@ -475,12 +488,14 @@ impl PeriodicMps {
             self.split_window_pair_perturbed(
                 q1,
                 q2,
-                &prob,
-                theta_tilde,
-                &theta_full,
-                &pert,
-                noise,
-                absorb,
+                &PerturbedSplit {
+                    prob: &prob,
+                    theta_tilde,
+                    theta_full: &theta_full,
+                    perturbation: &pert,
+                    noise,
+                    absorb,
+                },
             );
         } else {
             self.split_window_pair(q1, q2, &prob, theta_tilde, absorb);
@@ -604,18 +619,18 @@ impl PeriodicMps {
     ) -> f64 {
         if let Some(sym) = &self.symmetry {
             let (a_new, b_new, mid_sec, disc) = split_metric_symmetric(
-                theta_tilde,
-                prob.g_l.as_ref(),
-                prob.g_r.as_ref(),
-                sym.left_bond(q1),
-                prob.left_eff_sec.as_ref().unwrap(),
-                prob.right_eff_sec.as_ref().unwrap(),
-                sym.right_bond(q2),
                 sym,
-                q1,
-                q2,
+                &MetricSplit {
+                    theta_tilde,
+                    g_left: prob.g_l.as_ref(),
+                    g_right: prob.g_r.as_ref(),
+                    left_eff: prob.left_eff_sec.as_ref().unwrap(),
+                    right_eff: prob.right_eff_sec.as_ref().unwrap(),
+                    q1,
+                    q2,
+                    absorb,
+                },
                 &self.options,
-                absorb,
             );
             self.tensors[q1] = a_new;
             self.tensors[q2] = b_new;
@@ -691,18 +706,15 @@ impl PeriodicMps {
     /// exact truncated basis of `theta_full` and widens the bond (at zero
     /// weight) with leading perturbation directions so 3/4/6-qubit lattice
     /// gauge terms act even from a product state.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn split_window_pair_perturbed(
-        &mut self,
-        q1: usize,
-        q2: usize,
-        prob: &super::window::LocalProblem,
-        theta_tilde: MatRef<'_, C64>,
-        theta_full: &[C64],
-        perturbation: &[Mat<C64>],
-        noise: f64,
-        absorb: Absorb,
-    ) {
+    fn split_window_pair_perturbed(&mut self, q1: usize, q2: usize, split: &PerturbedSplit<'_>) {
+        let PerturbedSplit {
+            prob,
+            theta_tilde,
+            theta_full,
+            perturbation,
+            noise,
+            absorb,
+        } = *split;
         // First perform the exact metric-weighted split to get the state's own basis.
         self.split_window_pair(q1, q2, prob, theta_tilde, absorb);
         let keep = self.tensors[q1].right;

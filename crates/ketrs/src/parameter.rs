@@ -98,6 +98,9 @@ impl Angle {
     }
 
     /// The angle for the given parameter values.
+    ///
+    /// # Panics
+    /// Panics if any referenced [`Parameter`] has an index `>= values.len()`.
     pub fn evaluate(&self, values: &[f64]) -> f64 {
         match self {
             Angle::Value(v) => *v,
@@ -105,16 +108,43 @@ impl Angle {
                 parameter,
                 scale,
                 offset,
-            } => scale * values[parameter.0] + offset,
+            } => {
+                assert!(
+                    parameter.0 < values.len(),
+                    "parameter index {} out of range for {} values",
+                    parameter.0,
+                    values.len()
+                );
+                scale * values[parameter.0] + offset
+            }
             Angle::LinearSum { terms, offset } => {
-                terms.iter().map(|&(p, s)| s * values[p.0]).sum::<f64>() + offset
+                terms
+                    .iter()
+                    .map(|&(p, s)| {
+                        assert!(
+                            p.0 < values.len(),
+                            "parameter index {} out of range for {} values",
+                            p.0,
+                            values.len()
+                        );
+                        s * values[p.0]
+                    })
+                    .sum::<f64>()
+                    + offset
             }
         }
     }
 
     fn scale_by(self, k: f64) -> Angle {
         if k == 0.0 {
-            return Angle::Value(0.0);
+            let all_finite = match &self {
+                Angle::Value(v) => v.is_finite(),
+                Angle::Linear { scale, offset, .. } => scale.is_finite() && offset.is_finite(),
+                Angle::LinearSum { terms, offset } => {
+                    offset.is_finite() && terms.iter().all(|&(_, s)| s.is_finite())
+                }
+            };
+            return Angle::Value(if all_finite { 0.0 } else { f64::NAN });
         }
         match self {
             Angle::Value(v) => Angle::Value(v * k),

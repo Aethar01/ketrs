@@ -41,6 +41,7 @@ use crate::error::Error;
 use crate::mps::linalg::matmul;
 use crate::mps::{MIN_PROJECTION, Mps, MpsOptions, ONE, Tensor, ZERO};
 use crate::observable::PauliSum;
+use crate::util::splitmix64;
 use num_complex::Complex64 as C64;
 use rand::Rng;
 use std::collections::BTreeMap;
@@ -51,7 +52,7 @@ use transfer::{
 
 /// Default singular value cutoff for Pippan–White–Evertz transfer-matrix
 /// compression.
-pub const DEFAULT_TRANSFER_CUTOFF: f64 = 1e-12;
+pub(crate) const DEFAULT_TRANSFER_CUTOFF: f64 = 1e-12;
 
 /// A pure state of `n` qubits on a periodic ring as a periodic-trace matrix
 /// product state.
@@ -112,11 +113,9 @@ impl PeriodicMps {
         assert!(options.max_bond > 0, "max_bond must be at least 1");
         let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
         let mut uniform = move || {
+            let z = splitmix64(state);
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+            (z >> 11) as f64 / (1u64 << 52) as f64 - 1.0
         };
         let b = if n_qubits == 1 { 1 } else { bond };
         let tensors = (0..n_qubits)
@@ -325,7 +324,7 @@ impl PeriodicMps {
         let slice_of = |q: usize, b: bool| -> faer::Mat<C64> {
             let t = &self.tensors[q];
             let p = usize::from(b);
-            faer::Mat::from_fn(t.left, t.right, |l, r| t.data[(2 * l + p) * t.right + r])
+            faer::Mat::from_fn(t.left, t.right, |l, r| t.entry(l, p, r))
         };
         let mut prod = slice_of(0, bits[0]);
         for (q, &bit) in bits.iter().enumerate().take(n).skip(1) {
@@ -340,30 +339,15 @@ impl PeriodicMps {
     pub fn to_amplitudes(&self) -> Vec<C64> {
         let n = self.n_qubits();
         assert!(n <= 24, "too many qubits to expand");
+        let Some((last, init)) = self.tensors.split_last() else {
+            return vec![ONE];
+        };
         let chi0 = self.tensors[0].left;
         // Start with identity matrix `chi0 × chi0` for index 0.
         let mut mats: Vec<faer::Mat<C64>> = vec![faer::Mat::identity(chi0, chi0)];
-        for (q, t) in self.tensors.iter().enumerate() {
-            let a0 = faer::Mat::from_fn(t.left, t.right, |l, r| t.data[(2 * l) * t.right + r]);
-            let a1 = faer::Mat::from_fn(t.left, t.right, |l, r| t.data[(2 * l + 1) * t.right + r]);
-            if q + 1 == n {
-                // Final step: only need diagonal trace Tr(M * A_p).
-                let mut amps = vec![ZERO; 1usize << n];
-                for (idx, m) in mats.iter().enumerate() {
-                    let mut tr0 = ZERO;
-                    let mut tr1 = ZERO;
-                    for a in 0..chi0 {
-                        for b in 0..t.left {
-                            let mab = m[(a, b)];
-                            tr0 += mab * a0[(b, a)];
-                            tr1 += mab * a1[(b, a)];
-                        }
-                    }
-                    amps[idx] = tr0;
-                    amps[idx | (1 << q)] = tr1;
-                }
-                return amps;
-            }
+        for (q, t) in init.iter().enumerate() {
+            let a0 = faer::Mat::from_fn(t.left, t.right, |l, r| t.entry(l, 0, r));
+            let a1 = faer::Mat::from_fn(t.left, t.right, |l, r| t.entry(l, 1, r));
             let mut next = Vec::with_capacity(mats.len() * 2);
             next.resize_with(mats.len() * 2, || faer::Mat::zeros(0, 0));
             for (idx, m) in mats.into_iter().enumerate() {
@@ -372,7 +356,25 @@ impl PeriodicMps {
             }
             mats = next;
         }
-        unreachable!()
+        // Final step: only need diagonal trace Tr(M * A_p).
+        let a0 = faer::Mat::from_fn(last.left, last.right, |l, r| last.entry(l, 0, r));
+        let a1 = faer::Mat::from_fn(last.left, last.right, |l, r| last.entry(l, 1, r));
+        let last_q = n - 1;
+        let mut amps = vec![ZERO; 1usize << n];
+        for (idx, m) in mats.iter().enumerate() {
+            let mut tr0 = ZERO;
+            let mut tr1 = ZERO;
+            for a in 0..chi0 {
+                for b in 0..last.left {
+                    let mab = m[(a, b)];
+                    tr0 += mab * a0[(b, a)];
+                    tr1 += mab * a1[(b, a)];
+                }
+            }
+            amps[idx] = tr0;
+            amps[idx | (1 << last_q)] = tr1;
+        }
+        amps
     }
 
     /// Exact expectation value `⟨ψ|H|ψ⟩ / ⟨ψ|ψ⟩`, supporting terms spanning
@@ -474,7 +476,17 @@ impl PeriodicMps {
                 let mut state = self.clone();
                 let mut bits = Vec::with_capacity(n);
                 for q in 0..n {
-                    let b = state.measure(q, rng).unwrap_or(false);
+                    let p1 = state
+                        .probability_one(q)
+                        .expect("qubit index in bounds during sampling");
+                    let outcome = rng.random::<f64>() < p1;
+                    let b = if state.project(q, outcome).is_ok() {
+                        outcome
+                    } else if state.project(q, !outcome).is_ok() {
+                        !outcome
+                    } else {
+                        false
+                    };
                     bits.push(b);
                 }
                 bits
@@ -548,7 +560,7 @@ mod tests {
         for (win, opp) in ring_windows(n) {
             let mut st = pmps.clone();
             st.canonicalise_window_left(&win);
-            let wh = split_hamiltonian_on_window(&h, win.clone(), opp.clone(), n, None).unwrap();
+            let wh = split_hamiltonian_on_window(&h, win.clone(), opp, n, None).unwrap();
             let shift = wh.shift;
             let mut envs = WindowEnvs::new(&st.tensors, &wh, st.transfer_compression(), None);
             envs.build_all_right(&st.tensors);

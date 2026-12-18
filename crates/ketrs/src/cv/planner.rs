@@ -40,6 +40,7 @@ const MAX_AUTO_MIXTURE_TERMS: usize = 65_536;
 
 /// Continuous-variable simulation backend selectable by the planner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CvBackend {
     /// Exact covariance-matrix Gaussian simulator (`GaussianState`).
     Gaussian,
@@ -79,6 +80,20 @@ impl CvBackend {
 
     /// Parse a backend name (case-insensitive).
     pub fn parse(name: &str) -> Result<Self, Error> {
+        name.parse()
+    }
+}
+
+impl std::fmt::Display for CvBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CvBackend {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name.to_ascii_lowercase().as_str() {
             "gaussian" => Ok(CvBackend::Gaussian),
             "gaussian_mixture" | "mixture" | "lcg" => Ok(CvBackend::GaussianMixture),
@@ -150,6 +165,7 @@ pub struct CvPlan {
 
 /// Polymorphic CV state produced by [`CvPlan::run`] and [`run_cv`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum CvState {
     /// Exact covariance-matrix Gaussian state.
     Gaussian(GaussianState),
@@ -191,7 +207,7 @@ impl CvPlan {
     ///
     /// Sampling-only plans (`BosonSampler`, `GbsSampler`, `WindowSampler`)
     /// cannot return a state object; use [`CvPlan::sample`] or re-plan with
-    /// `sampling=False` (`sampling: false`).
+    /// [`PlanOptions`] having `sampling: false`.
     pub fn run(&self, circuit: &ModeCircuit) -> Result<CvState, Error> {
         let cutoff = self.resolved_cutoff(circuit);
         let max_bond = self.max_bond.unwrap_or(64);
@@ -215,9 +231,9 @@ impl CvPlan {
             )?)),
             CvBackend::BosonSampler | CvBackend::GbsSampler | CvBackend::WindowSampler => {
                 Err(Error::InvalidArgument(format!(
-                    "planned backend {:?} is a sampling-only backend; call plan.sample(circuit, shots) \
+                    "planned backend {} is a sampling-only backend; call plan.sample(circuit, shots) \
                      or re-plan without sampling",
-                    self.backend.as_str()
+                    self.backend
                 )))
             }
         }
@@ -560,7 +576,7 @@ pub fn plan_circuit(circuit: &ModeCircuit, options: &PlanOptions) -> CvPlan {
     if let Some(backend) = options.prefer_backend {
         return make_plan(
             backend,
-            format!("explicitly overridden to {}", backend.as_str()),
+            format!("explicitly overridden to {backend}"),
             matches!(
                 backend,
                 CvBackend::Fock

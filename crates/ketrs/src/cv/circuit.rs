@@ -620,6 +620,31 @@ fn check_unitary(k: usize, u: &[C64]) -> Result<(), Error> {
     Ok(())
 }
 
+/// If `suffix` consists solely of terminal photon-count or threshold
+/// measurements on distinct modes, return the `(mode, is_threshold)` plan.
+pub(crate) fn terminal_pnr_plan(suffix: &[ModeOp], n_modes: usize) -> Option<Vec<(usize, bool)>> {
+    let mut seen = vec![false; n_modes];
+    let mut spec = Vec::with_capacity(suffix.len());
+    for op in suffix {
+        let ModeOp::Measure {
+            mode, measurement, ..
+        } = op
+        else {
+            return None;
+        };
+        if seen[*mode] {
+            return None;
+        }
+        seen[*mode] = true;
+        match measurement {
+            Measurement::PhotonCount => spec.push((*mode, false)),
+            Measurement::Threshold => spec.push((*mode, true)),
+            _ => return None,
+        }
+    }
+    Some(spec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

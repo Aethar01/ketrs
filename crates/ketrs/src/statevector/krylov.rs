@@ -5,9 +5,14 @@
 //! the recurrence from the same start vector reproduces it exactly. Callers
 //! use that to rebuild a Krylov basis instead of storing it.
 
+use super::evolve::{krylov_covers, krylov_partial_step};
 use super::hamiltonian::chunked_sum;
 use super::kernels::{BLOCK, PARALLEL_THRESHOLD};
+use crate::error::Error;
+use crate::mps::linalg::symmetric_evd_f64;
 use crate::scalar::Scalar;
+use faer::Mat;
+use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 use std::ops::ControlFlow;
 
@@ -268,4 +273,235 @@ pub(crate) fn axpy<T: Scalar>(y: &mut [T], c: T, x: &[T]) {
     } else {
         y.iter_mut().zip(x).for_each(|(y, &x)| *y += c * x);
     }
+}
+
+/// Two-pass Modified Gram-Schmidt orthogonalisation of `w` against `basis`.
+pub(crate) fn mgs_reorth_two_pass<T: Scalar>(w: &mut [T], basis: &[Vec<T>]) {
+    for _ in 0..2 {
+        for q in basis {
+            let c = dot(q, w);
+            if w.len() >= PARALLEL_THRESHOLD {
+                w.par_iter_mut()
+                    .zip(q)
+                    .for_each(|(wj, &qj)| *wj = *wj - c * qj);
+            } else {
+                for (wj, &qj) in w.iter_mut().zip(q) {
+                    *wj = *wj - c * qj;
+                }
+            }
+        }
+    }
+}
+
+/// Result of [`lanczos_lowest_stored`].
+pub(crate) struct StoredLanczosGround<T> {
+    /// Lowest Ritz eigenvalue found.
+    pub(crate) energy: f64,
+    /// Normalised Ritz eigenvector.
+    pub(crate) vector: Vec<T>,
+    /// Whether the residual reached `tol` (or the Krylov subspace closed).
+    pub(crate) converged: bool,
+    /// Initial Rayleigh quotient `⟨v₀|A|v₀⟩` on the normalised start vector.
+    pub(crate) initial_energy: f64,
+}
+
+/// Lowest Ritz pair of a Hermitian operator via 1-pass stored-basis Lanczos
+/// with two-pass full Modified Gram-Schmidt reorthogonalisation.
+pub(crate) fn lanczos_lowest_stored<T: Scalar>(
+    op: &impl LinearOperator<T>,
+    v0: &[T],
+    krylov_dim: usize,
+    tol: f64,
+) -> StoredLanczosGround<T> {
+    let dim = v0.len();
+    debug_assert!(dim > 0);
+    let mut v = v0.to_vec();
+    let n0 = norm(&v);
+    if n0 == 0.0 {
+        v[0] = T::ONE;
+    } else if (n0 - 1.0).abs() > 1e-14 {
+        scale(&mut v, T::from_real(1.0 / n0));
+    }
+    let mut w = vec![T::ZERO; dim];
+    if dim == 1 || krylov_dim <= 1 {
+        op.apply(&v, &mut w);
+        let e = dot(&v, &w).to_complex().re;
+        return StoredLanczosGround {
+            energy: e,
+            vector: v,
+            converged: dim == 1,
+            initial_energy: e,
+        };
+    }
+
+    let max_m = krylov_dim.min(dim);
+    let mut basis: Vec<Vec<T>> = Vec::with_capacity(max_m);
+    basis.push(v);
+    let mut alphas: Vec<f64> = Vec::with_capacity(max_m);
+    let mut betas: Vec<f64> = Vec::with_capacity(max_m);
+
+    let mut best_eval = f64::INFINITY;
+    let mut best_evec: Vec<f64> = vec![1.0];
+    let mut best_res = f64::INFINITY;
+    let mut converged = false;
+
+    for k in 0..max_m {
+        op.apply(&basis[k], &mut w);
+        let alpha = dot(&basis[k], &w).to_complex().re;
+        alphas.push(alpha);
+
+        mgs_reorth_two_pass(&mut w, &basis);
+        let beta = norm(&w);
+
+        let (eval, evec) = tridiag_ground_evd(&alphas, &betas);
+        let floor = breakdown(&alphas);
+        let residual = beta * evec[k].abs();
+        if residual < best_res {
+            best_res = residual;
+            best_eval = eval;
+            best_evec = evec;
+        }
+        if residual <= tol.max(floor) || beta <= floor || k + 1 == dim {
+            converged = true;
+            break;
+        }
+        if k + 1 == max_m {
+            break;
+        }
+
+        betas.push(beta);
+        scale(&mut w, T::from_real(1.0 / beta));
+        basis.push(w);
+        w = vec![T::ZERO; dim];
+    }
+
+    let mut out = vec![T::ZERO; dim];
+    for (q, &c) in basis.iter().zip(&best_evec) {
+        axpy(&mut out, T::from_real(c), q);
+    }
+    let nrm = norm(&out);
+    if nrm > 0.0 {
+        for a in &mut out {
+            *a = T::from_complex(a.to_complex() / nrm).unwrap_or(*a * T::from_real(1.0 / nrm));
+        }
+    }
+    StoredLanczosGround {
+        energy: best_eval,
+        vector: out,
+        converged,
+        initial_energy: alphas[0],
+    }
+}
+
+fn tridiag_ground_evd(alphas: &[f64], betas: &[f64]) -> (f64, Vec<f64>) {
+    let m = alphas.len();
+    if m == 1 {
+        return (alphas[0], vec![1.0]);
+    }
+    let mut t = Mat::<f64>::zeros(m, m);
+    for i in 0..m {
+        t[(i, i)] = alphas[i];
+        if i + 1 < m {
+            t[(i, i + 1)] = betas[i];
+            t[(i + 1, i)] = betas[i];
+        }
+    }
+    let (vals, vecs) = symmetric_evd_f64(t.as_ref());
+    let evec = (0..m).map(|i| vecs[(i, 0)]).collect();
+    (vals[0], evec)
+}
+
+/// Apply `vec ← exp(-i op dt) vec` using a stored, two-pass fully
+/// reorthogonalised Lanczos basis of size up to `krylov_dim` with automatic
+/// adaptive substepping.
+pub(crate) fn krylov_expm_stored(
+    op: &impl LinearOperator<C64>,
+    vec: &mut [C64],
+    dt: f64,
+    krylov_dim: usize,
+    tolerance: f64,
+) -> Result<(), Error> {
+    let dim = vec.len();
+    if dt == 0.0 || dim == 0 {
+        return Ok(());
+    }
+    let zero = C64::new(0.0, 0.0);
+    let mut remaining = dt;
+    let max_m = krylov_dim.max(2).min(dim);
+    let mut w = vec![zero; dim];
+
+    while remaining != 0.0 {
+        let beta0 = norm(vec);
+        if beta0 == 0.0 {
+            break;
+        }
+        let mut v0 = vec.to_vec();
+        scale(&mut v0, C64::new(1.0 / beta0, 0.0));
+
+        if dim == 1 {
+            op.apply(&v0, &mut w);
+            let e = dot(&v0, &w).re;
+            vec[0] *= C64::cis(-e * remaining);
+            break;
+        }
+
+        let mut basis: Vec<Vec<C64>> = Vec::with_capacity(max_m);
+        basis.push(v0);
+        let mut alphas: Vec<f64> = Vec::with_capacity(max_m);
+        let mut betas: Vec<f64> = Vec::with_capacity(max_m);
+        let mut covered: Option<Vec<C64>> = None;
+
+        for k in 0..max_m {
+            op.apply(&basis[k], &mut w);
+            let alpha = dot(&basis[k], &w).re;
+            alphas.push(alpha);
+
+            axpy(&mut w, C64::new(-alpha, 0.0), &basis[k]);
+            if k > 0 {
+                axpy(&mut w, C64::new(-betas[k - 1], 0.0), &basis[k - 1]);
+            }
+            mgs_reorth_two_pass(&mut w, &basis);
+            let beta = norm(&w);
+            let m = k + 1;
+            let closed = beta <= breakdown(&alphas) || m == dim;
+            if closed || m >= 3 || m == max_m {
+                let residual = if closed { 0.0 } else { beta };
+                covered = krylov_covers(&alphas, &betas, residual, remaining, tolerance);
+                if covered.is_some() || closed || m == max_m {
+                    if covered.is_none() {
+                        betas.push(beta);
+                    }
+                    break;
+                }
+            }
+            betas.push(beta);
+            scale(&mut w, C64::new(1.0 / beta, 0.0));
+            basis.push(w);
+            w = vec![zero; dim];
+        }
+
+        let m = alphas.len();
+        let (step_dt, y) = match covered {
+            Some(y) => (remaining, y),
+            None => krylov_partial_step(
+                &alphas,
+                &betas[..m - 1],
+                betas[m - 1],
+                remaining,
+                dt,
+                tolerance,
+            )?,
+        };
+
+        scale(vec, zero);
+        for (k, q) in basis.iter().enumerate() {
+            axpy(vec, y[k] * beta0, q);
+        }
+        remaining = if step_dt == remaining {
+            0.0
+        } else {
+            remaining - step_dt
+        };
+    }
+    Ok(())
 }

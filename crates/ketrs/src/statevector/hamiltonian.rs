@@ -216,28 +216,40 @@ pub(crate) enum Imaginary {
     Skip,
 }
 
+/// How [`CompiledPauliSum`] and sector Pauli sums store diagonal terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagonalStorage {
+    /// Evaluate diagonal terms on the fly (cheaper for single-pass products).
+    Inline,
+    /// Precompute a diagonal lookup table when within the memory budget.
+    Tabulated,
+}
+
 impl<T: Scalar> CompiledPauliSum<T> {
     pub(super) fn new(
         hamiltonian: &PauliSum,
         n_qubits: usize,
         imaginary: Imaginary,
-        tabulate: bool,
+        storage: DiagonalStorage,
     ) -> Result<Self, Error> {
         let grouped = GroupedPauliSum::new(hamiltonian, n_qubits, imaginary)?;
-        Ok(Self::from_grouped(grouped, n_qubits, tabulate))
+        Ok(Self::from_grouped(grouped, n_qubits, storage))
     }
 
     pub(super) fn from_grouped(
         grouped: GroupedPauliSum<T>,
         n_qubits: usize,
-        tabulate: bool,
+        storage: DiagonalStorage,
     ) -> Self {
         let GroupedPauliSum { diagonal, groups } = grouped;
         let groups: Vec<CompiledGroup<T>> =
             groups.into_iter().map(CompiledGroup::from_group).collect();
         let dim = 1usize << n_qubits;
         let diag_bytes = dim.saturating_mul(std::mem::size_of::<f64>());
-        let diagonal = if tabulate && diagonal.len() > 1 && diag_bytes <= DIAGONAL_TABLE_BYTES {
+        let diagonal = if storage == DiagonalStorage::Tabulated
+            && diagonal.len() > 1
+            && diag_bytes <= DIAGONAL_TABLE_BYTES
+        {
             let mut table = vec![0.0; dim];
             if dim >= ROW_PARALLEL_THRESHOLD {
                 table
@@ -692,7 +704,12 @@ impl<T: Scalar> DenseState<T> {
     /// Terms sharing an X-mask are evaluated in one pass, so this costs a
     /// pass per distinct X-mask rather than per term.
     pub fn expectation(&self, observable: &PauliSum) -> Result<f64, Error> {
-        let op = CompiledPauliSum::<T>::new(observable, self.n_qubits, Imaginary::Skip, false)?;
+        let op = CompiledPauliSum::<T>::new(
+            observable,
+            self.n_qubits,
+            Imaginary::Skip,
+            DiagonalStorage::Inline,
+        )?;
         Ok(op.expectation(&self.amps))
     }
 
@@ -715,7 +732,12 @@ impl<T: Scalar> DenseState<T> {
     /// `H|ψ⟩`, computed without forming a matrix. The result is generally
     /// not normalised.
     pub fn apply_pauli_sum(&self, hamiltonian: &PauliSum) -> Result<Self, Error> {
-        let op = CompiledPauliSum::<T>::new(hamiltonian, self.n_qubits, Imaginary::Reject, false)?;
+        let op = CompiledPauliSum::<T>::new(
+            hamiltonian,
+            self.n_qubits,
+            Imaginary::Reject,
+            DiagonalStorage::Inline,
+        )?;
         let mut out = vec![T::ZERO; self.amps.len()];
         op.apply(&self.amps, &mut out);
         Ok(DenseState {
@@ -815,8 +837,13 @@ mod tests {
             circ.cx(q, q + 1);
         }
         let psi = Statevector::from_circuit(&circ);
-        let op = CompiledPauliSum::<num_complex::Complex64>::new(&h, n, Imaginary::Reject, true)
-            .unwrap();
+        let op = CompiledPauliSum::<num_complex::Complex64>::new(
+            &h,
+            n,
+            Imaginary::Reject,
+            DiagonalStorage::Tabulated,
+        )
+        .unwrap();
         let mut h_psi = vec![num_complex::Complex64::new(0.0, 0.0); 1 << n];
         op.apply(psi.amplitudes(), &mut h_psi);
 

@@ -18,8 +18,6 @@ struct Block {
     /// keeps its specialised kernel.
     first: Operation,
     len: usize,
-    /// Left as it is: nothing may join it.
-    frozen: bool,
     /// The parameter bindings of a frozen parametric operation.
     bindings: Vec<Binding>,
 }
@@ -32,7 +30,7 @@ enum BlockKind {
     /// Matrix basis index is `2·b(qubits[1]) + b(qubits[0])`.
     Two {
         qubits: [usize; 2],
-        matrix: Matrix4,
+        matrix: Box<Matrix4>,
     },
     /// Kept as is; no matrix is formed.
     Frozen,
@@ -45,7 +43,10 @@ impl Block {
         } else {
             match local_matrix_stack(op) {
                 Some(LocalMatrix::One(qubit, matrix)) => BlockKind::One { qubit, matrix },
-                Some(LocalMatrix::Two(qubits, matrix)) => BlockKind::Two { qubits, matrix },
+                Some(LocalMatrix::Two(qubits, matrix)) => BlockKind::Two {
+                    qubits,
+                    matrix: Box::new(matrix),
+                },
                 None => unreachable!("only one- and two-qubit operations are fused"),
             }
         };
@@ -53,16 +54,19 @@ impl Block {
             kind,
             first: op.clone(),
             len: 1,
-            frozen,
             bindings: Vec::new(),
         }
+    }
+
+    fn is_frozen(&self) -> bool {
+        matches!(self.kind, BlockKind::Frozen)
     }
 
     /// Append `op`, which acts only on this block's qubits.
     fn push(&mut self, op: &Operation) {
         match &mut self.kind {
             BlockKind::One { matrix, .. } => *matrix = mul(&matrix2(op), matrix),
-            BlockKind::Two { qubits, matrix } => *matrix = mul(&matrix4(op, *qubits), matrix),
+            BlockKind::Two { qubits, matrix } => **matrix = mul::<4>(&matrix4(op, *qubits), matrix),
             BlockKind::Frozen => unreachable!("nothing joins a frozen block"),
         }
         self.len += 1;
@@ -75,7 +79,7 @@ impl Block {
         else {
             unreachable!("only two-qubit blocks absorb one-qubit blocks")
         };
-        *matrix = mul(matrix, &embed(m, *qubit == qubits[1]));
+        **matrix = mul::<4>(matrix, &embed(m, *qubit == qubits[1]));
         self.len += earlier.len;
     }
 
@@ -101,6 +105,7 @@ impl Circuit {
     /// A gate joins the latest block on its qubits when nothing after that
     /// block touches them, so it commutes with everything in between. Blocks
     /// never grow beyond two qubits.
+    #[must_use]
     pub fn fused(&self) -> Circuit {
         self.fused_where(|_| true)
     }
@@ -109,6 +114,7 @@ impl Circuit {
     /// returns true are merged. Others are kept as they are and block
     /// fusion across their qubits. Parameter-dependent operations are never
     /// merged, so the result keeps the circuit's parameters.
+    #[must_use]
     pub fn fused_where(&self, eligible: impl Fn(&Operation) -> bool) -> Circuit {
         self.fused_with(&eligible)
     }
@@ -137,7 +143,7 @@ impl Circuit {
         // The latest block touching each qubit.
         let mut last: Vec<Option<usize>> = vec![None; self.n_qubits()];
         let open = |blocks: &[Option<Block>], i: Option<usize>| {
-            i.filter(|&i| blocks[i].as_ref().is_some_and(|b| !b.frozen))
+            i.filter(|&i| blocks[i].as_ref().is_some_and(|b| !b.is_frozen()))
         };
 
         let mut bindings_of: Vec<Vec<Binding>> = vec![Vec::new(); self.len()];
@@ -159,7 +165,7 @@ impl Circuit {
             let fuse = !matches!(span, QubitSpan::Other) && !is_parametric && eligible(op);
             match span {
                 QubitSpan::Other => {
-                    for q in op.qubits() {
+                    for q in op.qubits_iter() {
                         last[q] = Some(blocks.len());
                     }
                     blocks.push(Some(make_block(true)));
@@ -259,7 +265,7 @@ pub(crate) fn local_matrix_stack(op: &Operation) -> Option<LocalMatrix> {
             controlled(&gate.matrix()),
         )),
         Operation::Swap(a, b) => Some(LocalMatrix::Two([a, b], swap())),
-        Operation::Unitary2 { matrix, qubits } => Some(LocalMatrix::Two(qubits, matrix)),
+        Operation::Unitary2 { ref matrix, qubits } => Some(LocalMatrix::Two(qubits, **matrix)),
         Operation::PauliRotation { ref pauli, theta } => match *pauli.ops() {
             [(q, p)] => {
                 let pm = pauli_matrix(p);
@@ -278,17 +284,6 @@ pub(crate) fn local_matrix_stack(op: &Operation) -> Option<LocalMatrix> {
         | Operation::QuditRotation { .. }
         | Operation::Evolve { .. }
         | Operation::Repeat { .. } => None,
-    }
-}
-
-/// The matrix of an operation on one or two qubits, indexed so that bit `t`
-/// of a row or column is the value of `qubits[t]`, with
-/// `qubits = op.qubits()`. `None` for larger operations and for
-/// multi-controlled ones, which engines apply directly.
-pub(crate) fn local_matrix(op: &Operation) -> Option<(Vec<usize>, Vec<Vec<C64>>)> {
-    match local_matrix_stack(op)? {
-        LocalMatrix::One(q, m) => Some((vec![q], m.iter().map(|row| row.to_vec()).collect())),
-        LocalMatrix::Two(qs, m) => Some((qs.to_vec(), m.iter().map(|row| row.to_vec()).collect())),
     }
 }
 
@@ -326,7 +321,7 @@ fn matrix4(op: &Operation, qubits: [usize; 2]) -> Matrix4 {
             target,
         } => (controlled(&gate.matrix()), [control, target]),
         Operation::Swap(a, b) => (swap(), [a, b]),
-        Operation::Unitary2 { matrix, qubits } => (matrix, qubits),
+        Operation::Unitary2 { ref matrix, qubits } => (**matrix, qubits),
     };
     if order == qubits {
         matrix

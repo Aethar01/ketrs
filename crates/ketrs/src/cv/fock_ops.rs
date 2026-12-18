@@ -5,8 +5,10 @@
 //! `x̂ = a + a†`, `p̂ = −i(a − a†)`.
 
 use super::fixed_n::{build_two_mode_blocks, build_two_mode_blocks_into};
+use super::state::coherent_amplitudes_into_with_inv_sqrt;
 use faer::{Mat, Side};
 use num_complex::Complex64 as C64;
+use rand::{Rng, RngCore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -337,12 +339,8 @@ pub(crate) fn cached_quad_eigen(d: usize) -> Arc<QuadEigen> {
     let evals: Vec<f64> = (0..big).map(|k| s[k]).collect();
     let mut vx = vec![0.0; d * big];
     let mut vp = vec![C64::new(0.0, 0.0); d * big];
-    // Since R(π/2) x̂ R(-π/2) = p̂ (check: R(φ)† x̂ R(φ) = x̂ cos φ - p̂ sin φ,
-    // wait: R(φ)|n⟩ = e^{iφn}|n⟩ => R(π/2) x̂ R(-π/2) has matrix element
-    // ⟨n|R(π/2) x̂ R(-π/2)|k⟩ = i^{n - k} ⟨n|x̂|k⟩:
-    // for k = n + 1: i^{-1} √(n+1) = -i √(n+1) = ⟨n|-i(a - a†)|n+1⟩ = ⟨n|p̂|n+1⟩!
-    // EXACT! So if x̂ v = λ v, then p̂ (R(π/2) v) = λ (R(π/2) v),
-    // i.e., vp[n, k] = i^n * vx[n, k]!).
+    // Since R(π/2) x̂ R(-π/2) = p̂ with R(φ)|n⟩ = e^{iφn}|n⟩,
+    // each x̂ eigenvector maps to a p̂ eigenvector via vp[n, k] = i^n * vx[n, k].
     let i_pows = [
         C64::new(1.0, 0.0),
         C64::new(0.0, 1.0),
@@ -410,7 +408,7 @@ pub(crate) fn cubic_phase_matrix(gamma: f64, d: usize) -> Vec<C64> {
     out
 }
 
-pub(crate) fn x_diagonal_gate_into(qe: &QuadEigen, d: usize, phases: &[C64], out: &mut [C64]) {
+fn x_diagonal_gate_into(qe: &QuadEigen, d: usize, phases: &[C64], out: &mut [C64]) {
     let big = qe.big;
     for i in 0..d {
         let ri = &qe.vx[i * big..(i + 1) * big];
@@ -470,6 +468,181 @@ pub(crate) fn hermite_fock_wavefunctions(q: f64, d: usize, out: &mut [f64]) {
         let np1 = (n + 1) as f64;
         out[n + 1] = (q * out[n] - nf.sqrt() * out[n - 1]) / np1.sqrt();
     }
+}
+
+/// Homodyne quadrature grid parameters `(q_max, n_grid, dq)` for cutoff `d`
+/// (`ħ = 2`). Classical turning point of level `d` is `√(4d)`; margin `5.0`.
+#[inline]
+pub(crate) fn homodyne_grid_params(d: usize) -> (f64, usize, f64) {
+    let q_max = (4.0 * (d as f64)).sqrt() + 5.0;
+    let n_grid = (200 + 24 * d).min(2048);
+    let dq = 2.0 * q_max / (n_grid as f64);
+    (q_max, n_grid, dq)
+}
+
+#[inline]
+fn homodyne_pdf_at(rho: &[C64], d: usize, psi: &[f64]) -> f64 {
+    let mut pdf = 0.0;
+    for n1 in 0..d {
+        let p1 = psi[n1];
+        let row = n1 * d;
+        pdf += p1 * p1 * rho[row + n1].re;
+        for n2 in (n1 + 1)..d {
+            pdf += 2.0 * p1 * psi[n2] * rho[row + n2].re;
+        }
+    }
+    pdf
+}
+
+/// Sample a homodyne quadrature outcome from a pre-rotated `d × d` reduced
+/// density matrix `rho` using a precomputed `n_grid × d` Hermite-Gauss
+/// wavefunction grid `psi_grid` and caller-owned `cdf` scratch.
+pub(crate) fn sample_homodyne_from_rho_with_grid<R: RngCore + ?Sized>(
+    rho: &[C64],
+    d: usize,
+    psi_grid: &[f64],
+    cdf: &mut Vec<f64>,
+    rng: &mut R,
+) -> f64 {
+    if d == 0 {
+        return 0.0;
+    }
+    let (q_max, n_grid, dq) = homodyne_grid_params(d);
+    cdf.clear();
+    cdf.reserve(n_grid);
+    let mut cum = 0.0;
+    for g in 0..n_grid {
+        let psi = &psi_grid[g * d..(g + 1) * d];
+        cum += homodyne_pdf_at(rho, d, psi).max(0.0) * dq;
+        cdf.push(cum);
+    }
+    let u = rng.random::<f64>() * cum;
+    let idx = cdf.partition_point(|&c| c < u).min(n_grid - 1);
+    let frac = rng.random::<f64>();
+    -q_max + (idx as f64 + frac) * dq
+}
+
+/// Sample a homodyne outcome of `x̂ cos φ + p̂ sin φ` (`ħ = 2`) from a `d × d`
+/// reduced density matrix `rho` on the unified `(200 + 24 * d).min(2048)` grid.
+///
+/// Pass `phi = 0.0` when the caller has already applied `R(−φ)` to the state
+/// before tracing out `rho`.
+pub(crate) fn sample_homodyne_from_rho<R: RngCore + ?Sized>(
+    rho: &[C64],
+    d: usize,
+    phi: f64,
+    rng: &mut R,
+) -> f64 {
+    if d == 0 {
+        return 0.0;
+    }
+    let rotated;
+    let rho_eff: &[C64] = if phi != 0.0 {
+        let phases: Vec<C64> = (0..d)
+            .map(|n| C64::from_polar(1.0, -phi * (n as f64)))
+            .collect();
+        let mut r = vec![C64::new(0.0, 0.0); d * d];
+        for n1 in 0..d {
+            let p1 = phases[n1];
+            let row = n1 * d;
+            r[row + n1] = rho[row + n1];
+            for n2 in (n1 + 1)..d {
+                let v = p1 * rho[row + n2] * phases[n2].conj();
+                r[row + n2] = v;
+                r[n2 * d + n1] = v.conj();
+            }
+        }
+        rotated = r;
+        &rotated
+    } else {
+        rho
+    };
+
+    let (q_max, n_grid, dq) = homodyne_grid_params(d);
+    let (sqrt_t, inv_sqrt) = fock_sqrt_tables(d);
+    let mut psi = vec![0.0f64; d];
+    let mut cdf = Vec::with_capacity(n_grid);
+    let mut cum = 0.0;
+    for g in 0..n_grid {
+        let q = -q_max + (g as f64 + 0.5) * dq;
+        hermite_fock_wavefunctions_with_tables(q, d, &mut psi, &sqrt_t, &inv_sqrt);
+        cum += homodyne_pdf_at(rho_eff, d, &psi).max(0.0) * dq;
+        cdf.push(cum);
+    }
+    let u = rng.random::<f64>() * cum;
+    let idx = cdf.partition_point(|&c| c < u).min(n_grid - 1);
+    let frac = rng.random::<f64>();
+    -q_max + (idx as f64 + frac) * dq
+}
+
+/// Sample a heterodyne outcome `α` from a `d × d` reduced density matrix `rho`
+/// on the `80 × 80` Husimi Q-function grid centred at `⟨a⟩`, reusing
+/// caller-owned `coh` / `cdf` scratch and precomputed `inv_sqrt` table.
+pub(crate) fn sample_heterodyne_from_rho_with_scratch<R: RngCore + ?Sized>(
+    rho: &[C64],
+    d: usize,
+    inv_sqrt: &[f64],
+    coh: &mut Vec<C64>,
+    cdf: &mut Vec<f64>,
+    rng: &mut R,
+) -> C64 {
+    if d == 0 {
+        return C64::new(0.0, 0.0);
+    }
+    let mean_n: f64 = (0..d).map(|n| (n as f64) * rho[n * d + n].re).sum();
+    let mean_a: C64 = (1..d)
+        .map(|n| rho[n * d + (n - 1)] * (n as f64).sqrt())
+        .sum();
+    let rad = (mean_n + (d as f64)).sqrt() + 4.0;
+    let n_side = 80usize;
+    let step = 2.0 * rad / (n_side as f64);
+
+    coh.resize(d, C64::new(0.0, 0.0));
+    cdf.clear();
+    cdf.reserve(n_side * n_side);
+    let mut cum = 0.0;
+    for ix in 0..n_side {
+        let re = mean_a.re - rad + (ix as f64 + 0.5) * step;
+        for iy in 0..n_side {
+            let im = mean_a.im - rad + (iy as f64 + 0.5) * step;
+            let alpha = C64::new(re, im);
+            coherent_amplitudes_into_with_inv_sqrt(alpha, coh, inv_sqrt);
+            let mut val = 0.0;
+            for n1 in 0..d {
+                let c1 = coh[n1].conj();
+                let row = n1 * d;
+                val += (c1 * coh[n1]).re * rho[row + n1].re;
+                for n2 in (n1 + 1)..d {
+                    val += 2.0 * (c1 * rho[row + n2] * coh[n2]).re;
+                }
+            }
+            cum += val.max(0.0);
+            cdf.push(cum);
+        }
+    }
+    let u = rng.random::<f64>() * cum;
+    let cell = cdf.partition_point(|&c| c < u).min(n_side * n_side - 1);
+    let ix = cell / n_side;
+    let iy = cell % n_side;
+    let re = mean_a.re - rad + (ix as f64 + rng.random::<f64>()) * step;
+    let im = mean_a.im - rad + (iy as f64 + rng.random::<f64>()) * step;
+    C64::new(re, im)
+}
+
+/// Sample a heterodyne outcome `α` from a `d × d` reduced density matrix `rho`
+/// on the `80 × 80` Husimi Q-function grid centred at `⟨a⟩`.
+pub(crate) fn sample_heterodyne_from_rho<R: RngCore + ?Sized>(
+    rho: &[C64],
+    d: usize,
+    rng: &mut R,
+) -> C64 {
+    if d == 0 {
+        return C64::new(0.0, 0.0);
+    }
+    let (_, inv_sqrt) = fock_sqrt_tables(d);
+    let mut coh = vec![C64::new(0.0, 0.0); d];
+    let mut cdf = Vec::new();
+    sample_heterodyne_from_rho_with_scratch(rho, d, &inv_sqrt, &mut coh, &mut cdf, rng)
 }
 
 #[cfg(test)]

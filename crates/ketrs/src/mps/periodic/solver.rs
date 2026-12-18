@@ -21,8 +21,8 @@ use crate::error::Error;
 use crate::mps::linalg::{hermitian_evd, matmul};
 use crate::statevector::eigen::{EigenOptions, Ritz, lanczos_lowest_from};
 use crate::statevector::evolve::krylov_evolve;
-use crate::statevector::krylov::{LinearOperator, dot, norm};
-use faer::Mat;
+use crate::statevector::krylov::{LinearOperator, dot, mgs_reorth_two_pass, norm};
+use faer::{Mat, MatRef};
 use num_complex::Complex64 as C64;
 
 const ZERO: C64 = C64::new(0.0, 0.0);
@@ -77,14 +77,13 @@ pub(super) fn solve_generalized_lowest(
     solve_davidson(h_op, n_op, v0, n_diag, options, null_tol)
 }
 
-/// Exact dense generalized eigensolver via canonical orthogonalization of `N`.
-fn solve_direct(
+/// Assemble dense Hermitian matrices `(H, N)` of size `dim × dim` by applying
+/// `h_op` and `n_op` to standard basis vectors and symmetrising.
+fn assemble_hermitian_pair(
     h_op: &impl LinearOperator<C64>,
     n_op: &impl LinearOperator<C64>,
-    v0: &[C64],
-    null_tol: f64,
-) -> Result<(Ritz<C64>, Option<f64>), Error> {
-    let dim = v0.len();
+    dim: usize,
+) -> (Mat<C64>, Mat<C64>) {
     let mut h_mat = Mat::<C64>::zeros(dim, dim);
     let mut n_mat = Mat::<C64>::zeros(dim, dim);
     let mut e = vec![ZERO; dim];
@@ -101,7 +100,6 @@ fn solve_direct(
         }
         e[j] = ZERO;
     }
-    // Symmetrise H and N.
     for i in 0..dim {
         for j in 0..=i {
             let hij = (h_mat[(i, j)] + h_mat[(j, i)].conj()) * 0.5;
@@ -112,20 +110,36 @@ fn solve_direct(
             n_mat[(j, i)] = nij.conj();
         }
     }
+    (h_mat, n_mat)
+}
 
-    let (n_vals, n_u) = hermitian_evd(n_mat.as_ref());
+/// Result of canonical `N`-orthogonalisation and projected `H` eigendecomposition.
+struct CanonicalProjection {
+    max_n: f64,
+    thresh: f64,
+    kept: Vec<usize>,
+    n_vals: Vec<f64>,
+    n_u: Mat<C64>,
+    x_mat: Mat<C64>,
+    h_vals: Vec<f64>,
+    h_u: Mat<C64>,
+}
+
+/// Project `(h_view, n_view)` onto the positive range of `n_view`
+/// (`λ > thresh_fn(max_n, min_n)`) and diagonalise `X† H X`.
+fn canonical_project(
+    h_view: MatRef<'_, C64>,
+    n_view: MatRef<'_, C64>,
+    thresh_fn: impl FnOnce(f64, f64) -> f64,
+) -> Option<CanonicalProjection> {
+    let m = n_view.nrows();
+    let (n_vals, n_u) = hermitian_evd(n_view);
     let max_n = n_vals.iter().copied().fold(0.0f64, f64::max);
     if max_n <= 0.0 {
-        return Ok((
-            Ritz {
-                value: 0.0,
-                vector: v0.to_vec(),
-                converged: true,
-            },
-            None,
-        ));
+        return None;
     }
-    let thresh = null_tol.max(NULL_TOL) * max_n;
+    let min_n = n_vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let thresh = thresh_fn(max_n, min_n);
     let kept: Vec<usize> = n_vals
         .iter()
         .enumerate()
@@ -133,6 +147,117 @@ fn solve_direct(
         .map(|(k, _)| k)
         .collect();
     if kept.is_empty() {
+        return None;
+    }
+    let r = kept.len();
+    let x_mat = Mat::<C64>::from_fn(m, r, |i, c| {
+        let k = kept[c];
+        n_u[(i, k)] / n_vals[k].sqrt()
+    });
+    let h_proj = matmul(x_mat.adjoint(), matmul(h_view, x_mat.as_ref()).as_ref());
+    let h_proj = Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
+    let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());
+    Some(CanonicalProjection {
+        max_n,
+        thresh,
+        kept,
+        n_vals,
+        n_u,
+        x_mat,
+        h_vals,
+        h_u,
+    })
+}
+
+/// Orthonormal subspace basis plus cached `(H V, N V)` images for Davidson thick restart.
+struct RestartBasis {
+    basis: Vec<Vec<C64>>,
+    h_basis: Vec<Vec<C64>>,
+    n_basis: Vec<Vec<C64>>,
+}
+
+impl RestartBasis {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            basis: Vec::with_capacity(cap),
+            h_basis: Vec::with_capacity(cap),
+            n_basis: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Two-pass MGS orthogonalisation of `(v, hv, nv)` against stored restart
+    /// vectors, re-applying `h_op`/`n_op` on severe cancellation, then pushing
+    /// the normalised triplet if non-degenerate.
+    fn push_orthonormal(
+        &mut self,
+        mut v: Vec<C64>,
+        mut hv: Vec<C64>,
+        mut nv: Vec<C64>,
+        h_op: &impl LinearOperator<C64>,
+        n_op: &impl LinearOperator<C64>,
+    ) {
+        let dim = v.len();
+        let raw_norm = norm(&v);
+        for _ in 0..2 {
+            for idx in 0..self.basis.len() {
+                let proj = dot(&self.basis[idx], &v);
+                for j in 0..dim {
+                    v[j] -= proj * self.basis[idx][j];
+                    hv[j] -= proj * self.h_basis[idx][j];
+                    nv[j] -= proj * self.n_basis[idx][j];
+                }
+            }
+        }
+        let nrm = norm(&v);
+        if nrm > 1e-13 {
+            let inv = 1.0 / nrm;
+            v.iter_mut().for_each(|a| *a *= inv);
+            if nrm < 1e-4 * raw_norm {
+                h_op.apply(&v, &mut hv);
+                n_op.apply(&v, &mut nv);
+            } else {
+                for j in 0..dim {
+                    hv[j] *= inv;
+                    nv[j] *= inv;
+                }
+            }
+            self.basis.push(v);
+            self.h_basis.push(hv);
+            self.n_basis.push(nv);
+        }
+    }
+}
+
+/// Relative `N_sub`-norm difference `‖a - [b; 0]‖_{N_sub} / max(scale, 1e-30)`.
+fn n_sub_rel_diff(n_sub: &Mat<C64>, a: &[C64], b: &[C64], scale: f64) -> f64 {
+    let m = a.len();
+    let mut diff = a.to_vec();
+    for (d, &bi) in diff.iter_mut().zip(b) {
+        *d -= bi;
+    }
+    let mut err_sq = 0.0f64;
+    for i in 0..m {
+        let mut acc = ZERO;
+        for j in 0..m {
+            acc += n_sub[(i, j)] * diff[j];
+        }
+        err_sq += (diff[i].conj() * acc).re;
+    }
+    err_sq.max(0.0).sqrt() / scale.max(1e-30)
+}
+
+/// Exact dense generalized eigensolver via canonical orthogonalization of `N`.
+fn solve_direct(
+    h_op: &impl LinearOperator<C64>,
+    n_op: &impl LinearOperator<C64>,
+    v0: &[C64],
+    null_tol: f64,
+) -> Result<(Ritz<C64>, Option<f64>), Error> {
+    let dim = v0.len();
+    let (h_mat, n_mat) = assemble_hermitian_pair(h_op, n_op, dim);
+    let Some(proj) = canonical_project(h_mat.as_ref(), n_mat.as_ref(), |max_n, _| {
+        null_tol.max(NULL_TOL) * max_n
+    }) else {
         return Ok((
             Ritz {
                 value: 0.0,
@@ -141,24 +266,14 @@ fn solve_direct(
             },
             None,
         ));
-    }
-    let r = kept.len();
-    let x_mat = Mat::<C64>::from_fn(dim, r, |i, c| {
-        let k = kept[c];
-        n_u[(i, k)] / n_vals[k].sqrt()
-    });
-    let h_proj = matmul(
-        x_mat.adjoint(),
-        matmul(h_mat.as_ref(), x_mat.as_ref()).as_ref(),
-    );
-    let h_proj = Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
-    let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());
-    let e0 = h_vals[0];
+    };
+    let r = proj.kept.len();
+    let e0 = proj.h_vals[0];
     let mut vec = vec![ZERO; dim];
     for i in 0..dim {
         let mut acc = ZERO;
         for c in 0..r {
-            acc += x_mat[(i, c)] * h_u[(c, 0)];
+            acc += proj.x_mat[(i, c)] * proj.h_u[(c, 0)];
         }
         vec[i] = acc;
     }
@@ -178,7 +293,7 @@ fn solve_direct(
         n0 += (vi_conj * n_acc).re;
     }
     let mut init_e = None;
-    if n0 > thresh * norm(v0).powi(2) {
+    if n0 > proj.thresh * norm(v0).powi(2) {
         let e_v0 = h0 / n0;
         init_e = Some(e_v0);
         if e0 > e_v0 + 1e-11 {
@@ -274,36 +389,17 @@ fn solve_davidson(
         let h_view = h_sub.as_ref().submatrix(0, 0, m, m);
         let n_view = n_sub.as_ref().submatrix(0, 0, m, m);
 
-        let (n_vals, n_u) = hermitian_evd(n_view);
-        let max_n = n_vals.iter().copied().fold(0.0f64, f64::max);
-        if max_n <= 0.0 {
+        let Some(proj) = canonical_project(h_view, n_view, |max_n, _| thresh_rel * max_n) else {
             break;
-        }
-        let kept: Vec<usize> = n_vals
-            .iter()
-            .enumerate()
-            .filter(|&(_, &v)| v > thresh_rel * max_n)
-            .map(|(k, _)| k)
-            .collect();
-        if kept.is_empty() {
-            break;
-        }
-        let r = kept.len();
-        let x_sub = Mat::<C64>::from_fn(m, r, |i, c| {
-            let k = kept[c];
-            n_u[(i, k)] / n_vals[k].sqrt()
-        });
-        let h_proj = matmul(x_sub.adjoint(), matmul(h_view, x_sub.as_ref()).as_ref());
-        let h_proj =
-            Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
-        let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());
-
-        let e_ritz = h_vals[0];
+        };
+        let max_n = proj.max_n;
+        let r = proj.kept.len();
+        let e_ritz = proj.h_vals[0];
         let coeff: Vec<C64> = (0..m)
             .map(|i| {
                 let mut acc = ZERO;
                 for c in 0..r {
-                    acc += x_sub[(i, c)] * h_u[(c, 0)];
+                    acc += proj.x_mat[(i, c)] * proj.h_u[(c, 0)];
                 }
                 acc
             })
@@ -348,9 +444,10 @@ fn solve_davidson(
 
         // Light Jacobi-preconditioned CG on (N + η I) w = res only when the
         // projected metric has noticeable spread; otherwise gauge-conditioned Ñ ≈ I already!
-        let min_kept_n = kept
+        let min_kept_n = proj
+            .kept
             .iter()
-            .map(|&k| n_vals[k])
+            .map(|&k| proj.n_vals[k])
             .fold(f64::INFINITY, f64::min);
         let mut w = if max_n > 10.0 * min_kept_n {
             pcg_solve_reg(
@@ -366,26 +463,12 @@ fn solve_davidson(
         };
 
         // Two-pass Modified Gram-Schmidt against `basis`.
-        for _ in 0..2 {
-            for b in &basis {
-                let proj = dot(b, &w);
-                for j in 0..dim {
-                    w[j] -= proj * b[j];
-                }
-            }
-        }
+        mgs_reorth_two_pass(&mut w, &basis);
         let w_norm = norm(&w);
         if w_norm <= 1e-13 * res_norm.max(1e-15) {
             // Try unpreconditioned residual if preconditioner collapsed.
             w = res;
-            for _ in 0..2 {
-                for b in &basis {
-                    let proj = dot(b, &w);
-                    for j in 0..dim {
-                        w[j] -= proj * b[j];
-                    }
-                }
-            }
+            mgs_reorth_two_pass(&mut w, &basis);
             let w_norm2 = norm(&w);
             if w_norm2 <= 1e-13 {
                 converged = true;
@@ -416,9 +499,7 @@ fn solve_davidson(
             // combining existing `h_basis`/`n_basis` linearly without re-applying
             // `h_op` or `n_op` unless MGS suffers severe cancellation.
             let keep_ritz = DAVIDSON_RESTART_KEEP.min(r);
-            let mut new_basis: Vec<Vec<C64>> = Vec::with_capacity(keep_ritz + 1);
-            let mut new_h_basis: Vec<Vec<C64>> = Vec::with_capacity(keep_ritz + 1);
-            let mut new_n_basis: Vec<Vec<C64>> = Vec::with_capacity(keep_ritz + 1);
+            let mut restart = RestartBasis::with_capacity(keep_ritz + 1);
             for mode in 0..keep_ritz {
                 let mut rv = vec![ZERO; dim];
                 let mut hrv = vec![ZERO; dim];
@@ -426,7 +507,7 @@ fn solve_davidson(
                 for i in 0..m {
                     let mut ci = ZERO;
                     for c in 0..r {
-                        ci += x_sub[(i, c)] * h_u[(c, mode)];
+                        ci += proj.x_mat[(i, c)] * proj.h_u[(c, mode)];
                     }
                     if ci == ZERO {
                         continue;
@@ -437,68 +518,12 @@ fn solve_davidson(
                         nrv[j] += ci * n_basis[i][j];
                     }
                 }
-                let raw_norm = norm(&rv);
-                // Orthonormalise against previously added restart vectors,
-                // carrying `hrv` and `nrv` along linearly.
-                for _ in 0..2 {
-                    for idx in 0..new_basis.len() {
-                        let proj = dot(&new_basis[idx], &rv);
-                        for j in 0..dim {
-                            rv[j] -= proj * new_basis[idx][j];
-                            hrv[j] -= proj * new_h_basis[idx][j];
-                            nrv[j] -= proj * new_n_basis[idx][j];
-                        }
-                    }
-                }
-                let nrm = norm(&rv);
-                if nrm > 1e-13 {
-                    let inv = 1.0 / nrm;
-                    rv.iter_mut().for_each(|a| *a *= inv);
-                    if nrm < 1e-4 * raw_norm {
-                        h_op.apply(&rv, &mut hrv);
-                        n_op.apply(&rv, &mut nrv);
-                    } else {
-                        for j in 0..dim {
-                            hrv[j] *= inv;
-                            nrv[j] *= inv;
-                        }
-                    }
-                    new_basis.push(rv);
-                    new_h_basis.push(hrv);
-                    new_n_basis.push(nrv);
-                }
+                restart.push_orthonormal(rv, hrv, nrv, h_op, n_op);
             }
-            let raw_w_norm = norm(&w);
-            for _ in 0..2 {
-                for idx in 0..new_basis.len() {
-                    let proj = dot(&new_basis[idx], &w);
-                    for j in 0..dim {
-                        w[j] -= proj * new_basis[idx][j];
-                        hw[j] -= proj * new_h_basis[idx][j];
-                        nw[j] -= proj * new_n_basis[idx][j];
-                    }
-                }
-            }
-            let wn = norm(&w);
-            if wn > 1e-13 {
-                let inv = 1.0 / wn;
-                w.iter_mut().for_each(|a| *a *= inv);
-                if wn < 1e-4 * raw_w_norm {
-                    h_op.apply(&w, &mut hw);
-                    n_op.apply(&w, &mut nw);
-                } else {
-                    for j in 0..dim {
-                        hw[j] *= inv;
-                        nw[j] *= inv;
-                    }
-                }
-                new_basis.push(w);
-                new_h_basis.push(hw);
-                new_n_basis.push(nw);
-            }
-            basis = new_basis;
-            h_basis = new_h_basis;
-            n_basis = new_n_basis;
+            restart.push_orthonormal(w, hw, nw, h_op, n_op);
+            basis = restart.basis;
+            h_basis = restart.h_basis;
+            n_basis = restart.n_basis;
             sub_filled = 0;
         } else {
             basis.push(w);
@@ -550,93 +575,43 @@ fn evolve_direct(
     null_tol: f64,
 ) -> Result<(), Error> {
     let dim = x.len();
-    let mut h_mat = Mat::<C64>::zeros(dim, dim);
-    let mut n_mat = Mat::<C64>::zeros(dim, dim);
-    let mut e = vec![ZERO; dim];
-    let mut col = vec![ZERO; dim];
-    for j in 0..dim {
-        e[j] = ONE;
-        h_op.apply(&e, &mut col);
-        for i in 0..dim {
-            h_mat[(i, j)] = col[i];
-        }
-        n_op.apply(&e, &mut col);
-        for i in 0..dim {
-            n_mat[(i, j)] = col[i];
-        }
-        e[j] = ZERO;
-    }
-    for i in 0..dim {
-        for j in 0..=i {
-            let hij = (h_mat[(i, j)] + h_mat[(j, i)].conj()) * 0.5;
-            h_mat[(i, j)] = hij;
-            h_mat[(j, i)] = hij.conj();
-            let nij = (n_mat[(i, j)] + n_mat[(j, i)].conj()) * 0.5;
-            n_mat[(i, j)] = nij;
-            n_mat[(j, i)] = nij.conj();
-        }
-    }
-
-    let (n_vals, n_u) = hermitian_evd(n_mat.as_ref());
-    let max_n = n_vals.iter().copied().fold(0.0f64, f64::max);
-    if max_n <= 0.0 {
+    let (h_mat, n_mat) = assemble_hermitian_pair(h_op, n_op, dim);
+    let Some(proj) = canonical_project(h_mat.as_ref(), n_mat.as_ref(), |max_n, _| {
+        null_tol.max(NULL_TOL) * max_n
+    }) else {
         return Ok(());
-    }
-    let thresh = null_tol.max(NULL_TOL) * max_n;
-    let kept: Vec<usize> = n_vals
-        .iter()
-        .enumerate()
-        .filter(|&(_, &v)| v > thresh)
-        .map(|(k, _)| k)
-        .collect();
-    if kept.is_empty() {
-        return Ok(());
-    }
-    let r = kept.len();
-    // X = U_kept D_kept^{-1/2}, Y = D_kept^{1/2} U_kept†.
-    // On range(N): x_new = X exp(-i dt (X† H X)) (Y x).
-    let x_mat = Mat::<C64>::from_fn(dim, r, |i, c| {
-        let k = kept[c];
-        n_u[(i, k)] / n_vals[k].sqrt()
-    });
-    let h_proj = matmul(
-        x_mat.adjoint(),
-        matmul(h_mat.as_ref(), x_mat.as_ref()).as_ref(),
-    );
-    let h_proj = Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
-    let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());
-
-    // c_in = Y x = D_kept^{1/2} U_kept† x.
+    };
+    let r = proj.kept.len();
+    // On range(N): x_new = X exp(-i dt (X† H X)) (Y x), where Y = D_kept^{1/2} U_kept†.
     let mut c_in = vec![ZERO; r];
-    for (c, &k) in kept.iter().enumerate() {
+    for (c, &k) in proj.kept.iter().enumerate() {
         let mut acc = ZERO;
         for i in 0..dim {
-            acc += n_u[(i, k)].conj() * x[i];
+            acc += proj.n_u[(i, k)].conj() * x[i];
         }
-        c_in[c] = acc * n_vals[k].sqrt();
+        c_in[c] = acc * proj.n_vals[k].sqrt();
     }
     // Transform to H_proj eigenbasis, apply phases exp(-i E_j dt), transform back.
     let mut eig_coeff = vec![ZERO; r];
     for j in 0..r {
         let mut acc = ZERO;
         for c in 0..r {
-            acc += h_u[(c, j)].conj() * c_in[c];
+            acc += proj.h_u[(c, j)].conj() * c_in[c];
         }
-        let phase = C64::cis(-h_vals[j] * dt);
-        eig_coeff[j] = acc * phase;
+        eig_coeff[j] = acc * C64::cis(-proj.h_vals[j] * dt);
     }
     let mut c_out = vec![ZERO; r];
     for c in 0..r {
         let mut acc = ZERO;
         for j in 0..r {
-            acc += h_u[(c, j)] * eig_coeff[j];
+            acc += proj.h_u[(c, j)] * eig_coeff[j];
         }
         c_out[c] = acc;
     }
     for i in 0..dim {
         let mut acc = ZERO;
         for c in 0..r {
-            acc += x_mat[(i, c)] * c_out[c];
+            acc += proj.x_mat[(i, c)] * c_out[c];
         }
         x[i] = acc;
     }
@@ -725,20 +700,7 @@ fn evolve_n_lanczos(
             {
                 if let Some(prev) = &prev_delta {
                     // N-norm difference ‖V(delta_c - [prev; 0])‖_N / ‖z0‖.
-                    let mut diff_c = delta_c.clone();
-                    for i in 0..prev.len() {
-                        diff_c[i] -= prev[i];
-                    }
-                    let mut err_sq = 0.0f64;
-                    for i in 0..m {
-                        let mut acc = ZERO;
-                        for j in 0..m {
-                            acc += n_sub[(i, j)] * diff_c[j];
-                        }
-                        err_sq += (diff_c[i].conj() * acc).re;
-                    }
-                    let err = err_sq.max(0.0).sqrt() / z0_norm.max(1e-30);
-                    if err <= tol {
+                    if n_sub_rel_diff(&n_sub, &delta_c, prev, z0_norm) <= tol {
                         chosen_dt = remaining;
                         chosen_delta = Some(delta_c);
                         break;
@@ -763,26 +725,12 @@ fn evolve_n_lanczos(
             };
             let mut w = pcg_solve_reg(n_op, &h_basis[k], n_diag, prec_eta, pcg_iters, pcg_tol);
             // Two-pass Modified Gram-Schmidt orthogonalization against `basis`.
-            for _ in 0..2 {
-                for v in &basis {
-                    let proj = dot(v, &w);
-                    for idx in 0..dim {
-                        w[idx] -= proj * v[idx];
-                    }
-                }
-            }
+            mgs_reorth_two_pass(&mut w, &basis);
             let mut wn = norm(&w);
             if wn <= 1e-12 {
                 // Fallback: try unpreconditioned residual H v_k directly.
                 w.copy_from_slice(&h_basis[k]);
-                for _ in 0..2 {
-                    for v in &basis {
-                        let proj = dot(v, &w);
-                        for idx in 0..dim {
-                            w[idx] -= proj * v[idx];
-                        }
-                    }
-                }
+                mgs_reorth_two_pass(&mut w, &basis);
                 wn = norm(&w);
                 if wn <= 1e-12 {
                     // Krylov subspace is invariant!
@@ -848,23 +796,10 @@ fn evolve_n_lanczos(
                                 dt_try,
                                 thresh_rel,
                             ),
-                        ) {
-                            let mut diff_c = dc_full.clone();
-                            for i in 0..dc_prev.len() {
-                                diff_c[i] -= dc_prev[i];
-                            }
-                            let mut err_sq = 0.0f64;
-                            for i in 0..m {
-                                let mut acc = ZERO;
-                                for j in 0..m {
-                                    acc += n_sub[(i, j)] * diff_c[j];
-                                }
-                                err_sq += (diff_c[i].conj() * acc).re;
-                            }
-                            if err_sq.max(0.0).sqrt() / z0n.max(1e-30) <= tol {
-                                picked = Some((dt_try, dc_full));
-                                break;
-                            }
+                        ) && n_sub_rel_diff(&n_sub, &dc_full, &dc_prev, z0n) <= tol
+                        {
+                            picked = Some((dt_try, dc_full));
+                            break;
                         }
                         frac *= 0.5;
                     }
@@ -907,44 +842,20 @@ fn subspace_generalized_expm(
     dt: f64,
     thresh_rel: f64,
 ) -> Option<(Vec<C64>, f64)> {
-    let n_sub = Mat::<C64>::from_fn(m, m, |i, j| n_sub_full[(i, j)]);
-    let h_sub = Mat::<C64>::from_fn(m, m, |i, j| h_sub_full[(i, j)]);
-    let (n_vals, n_u) = hermitian_evd(n_sub.as_ref());
-    let max_n = n_vals.iter().copied().fold(0.0f64, f64::max);
-    let min_n = n_vals.iter().copied().fold(f64::INFINITY, f64::min);
-    if max_n <= 0.0 {
-        return None;
-    }
     // Project out modes below the safe PWE noise floor (capped at 0.1 * max_n
     // so an aggressive fixed `transfer_rank` still retains O(1) physical modes).
-    let neg_floor = (-min_n).max(0.0) * 5.0;
-    let thresh = (thresh_rel.min(0.1) * max_n).max(neg_floor);
-    let kept: Vec<usize> = n_vals
-        .iter()
-        .enumerate()
-        .filter(|&(_, &v)| v > thresh)
-        .map(|(idx, _)| idx)
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    let r = kept.len();
-    let x_mat = Mat::<C64>::from_fn(m, r, |i, c| {
-        let idx = kept[c];
-        n_u[(i, idx)] / n_vals[idx].sqrt()
-    });
-    let h_proj = matmul(
-        x_mat.adjoint(),
-        matmul(h_sub.as_ref(), x_mat.as_ref()).as_ref(),
-    );
-    let h_proj = Mat::<C64>::from_fn(r, r, |i, j| (h_proj[(i, j)] + h_proj[(j, i)].conj()) * 0.5);
-    let (h_vals, h_u) = hermitian_evd(h_proj.as_ref());
+    let proj = canonical_project(
+        h_sub_full.as_ref().submatrix(0, 0, m, m),
+        n_sub_full.as_ref().submatrix(0, 0, m, m),
+        |max_n, min_n| (thresh_rel.min(0.1) * max_n).max((-min_n).max(0.0) * 5.0),
+    )?;
+    let r = proj.kept.len();
 
     // z_0 = Y_sub (x_norm * e_0) = D_kept^{1/2} U_kept† (x_norm * e_0).
     let mut z0 = vec![ZERO; r];
     let mut z0_sq = 0.0f64;
-    for (c, &idx) in kept.iter().enumerate() {
-        z0[c] = n_u[(0, idx)].conj() * (n_vals[idx].sqrt() * x_norm);
+    for (c, &idx) in proj.kept.iter().enumerate() {
+        z0[c] = proj.n_u[(0, idx)].conj() * (proj.n_vals[idx].sqrt() * x_norm);
         z0_sq += z0[c].norm_sqr();
     }
     let z0_norm = z0_sq.sqrt();
@@ -957,15 +868,15 @@ fn subspace_generalized_expm(
     for j in 0..r {
         let mut acc = ZERO;
         for c in 0..r {
-            acc += h_u[(c, j)].conj() * z0[c];
+            acc += proj.h_u[(c, j)].conj() * z0[c];
         }
-        eig_coeff[j] = acc * C64::cis(-h_vals[j] * dt);
+        eig_coeff[j] = acc * C64::cis(-proj.h_vals[j] * dt);
     }
     let mut dz = vec![ZERO; r];
     for c in 0..r {
         let mut acc = ZERO;
         for j in 0..r {
-            acc += h_u[(c, j)] * eig_coeff[j];
+            acc += proj.h_u[(c, j)] * eig_coeff[j];
         }
         dz[c] = acc - z0[c];
     }
@@ -973,7 +884,7 @@ fn subspace_generalized_expm(
     for i in 0..m {
         let mut acc = ZERO;
         for c in 0..r {
-            acc += x_mat[(i, c)] * dz[c];
+            acc += proj.x_mat[(i, c)] * dz[c];
         }
         delta_c[i] = acc;
     }

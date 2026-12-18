@@ -11,7 +11,7 @@
 //! for memory.
 
 use super::DenseState;
-use super::hamiltonian::{CompiledPauliSum, GroupedPauliSum, Imaginary};
+use super::hamiltonian::{CompiledPauliSum, DiagonalStorage, GroupedPauliSum, Imaginary};
 use super::krylov::{
     LinearOperator, RecurrenceScratch, axpy, breakdown, combine_basis, copy_slice, norm,
     recurrence_with_scratch, scale,
@@ -74,7 +74,11 @@ impl<T: ComplexScalar> DenseState<T> {
             }
         });
         if !grouped.diagonal.is_empty() || !grouped.groups.is_empty() {
-            let op = CompiledPauliSum::<T>::from_grouped(grouped, self.n_qubits, true);
+            let op = CompiledPauliSum::<T>::from_grouped(
+                grouped,
+                self.n_qubits,
+                DiagonalStorage::Tabulated,
+            );
             krylov_evolve(&op, &mut self.amps, time, store)?;
         }
         apply_phase(&mut self.amps, shift * time);

@@ -113,27 +113,8 @@ impl Operator {
                 )));
             }
         }
-        let n = dims.len();
         for &(site, ref mat) in &one_site {
-            if site >= n {
-                return Err(Error::QubitOutOfRange {
-                    qubit: site,
-                    n_qubits: n,
-                });
-            }
-            let d = dims[site];
-            if mat.len() != d * d {
-                return Err(Error::InvalidArgument(format!(
-                    "1-site operator on site {site} (d={d}) expects {} entries, got {}",
-                    d * d,
-                    mat.len()
-                )));
-            }
-            if mat.iter().any(|c| !c.re.is_finite() || !c.im.is_finite()) {
-                return Err(Error::InvalidArgument(
-                    "operator matrix entries must be finite".into(),
-                ));
-            }
+            validate_site_matrix(&dims, site, mat, "1-site operator")?;
         }
         for chain in &chains {
             if !chain.coeff.re.is_finite() || !chain.coeff.im.is_finite() {
@@ -142,25 +123,7 @@ impl Operator {
                 ));
             }
             for &(site, ref mat) in &chain.ops {
-                if site >= n {
-                    return Err(Error::QubitOutOfRange {
-                        qubit: site,
-                        n_qubits: n,
-                    });
-                }
-                let d = dims[site];
-                if mat.len() != d * d {
-                    return Err(Error::InvalidArgument(format!(
-                        "chain operator on site {site} (d={d}) expects {} entries, got {}",
-                        d * d,
-                        mat.len()
-                    )));
-                }
-                if mat.iter().any(|c| !c.re.is_finite() || !c.im.is_finite()) {
-                    return Err(Error::InvalidArgument(
-                        "operator matrix entries must be finite".into(),
-                    ));
-                }
+                validate_site_matrix(&dims, site, mat, "chain operator")?;
             }
         }
         Ok(Operator {
@@ -256,7 +219,7 @@ impl Operator {
                 n_y % 2 == 0
             }),
             OperatorRepr::Mpo(mpo) => mpo.is_real(),
-            OperatorRepr::Sparse(_) => false,
+            OperatorRepr::Sparse(s) => s.is_real(),
         }
     }
 
@@ -278,14 +241,7 @@ impl Operator {
 
     /// Qubit layout assigned to each site when compiling to a qubit [`PauliSum`].
     pub fn qubit_layout(&self) -> Vec<Vec<usize>> {
-        let mut layout = Vec::with_capacity(self.n_sites());
-        let mut next = 0usize;
-        for d in self.dims() {
-            let k = qubits_for_dim(d);
-            layout.push((next..next + k).collect());
-            next += k;
-        }
-        layout
+        qubit_layout_for_dims(&self.dims())
     }
 
     /// Compile this operator to a norm-balanced, sparse [`QuditMpo`].
@@ -571,6 +527,78 @@ fn matmul_local(d: usize, a: &[C64], b: &[C64]) -> Vec<C64> {
     out
 }
 
+/// Validate a single-site matrix entry against `dims`.
+fn validate_site_matrix(
+    dims: &[usize],
+    site: usize,
+    mat: &[C64],
+    label: &str,
+) -> Result<(), Error> {
+    if site >= dims.len() {
+        return Err(Error::QubitOutOfRange {
+            qubit: site,
+            n_qubits: dims.len(),
+        });
+    }
+    let d = dims[site];
+    if mat.len() != d * d {
+        return Err(Error::InvalidArgument(format!(
+            "{label} on site {site} (d={d}) expects {} entries, got {}",
+            d * d,
+            mat.len()
+        )));
+    }
+    if mat.iter().any(|c| !c.re.is_finite() || !c.im.is_finite()) {
+        return Err(Error::InvalidArgument(
+            "operator matrix entries must be finite".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Qubit indices assigned to each site for local dimensions `dims`.
+fn qubit_layout_for_dims(dims: &[usize]) -> Vec<Vec<usize>> {
+    let mut layout = Vec::with_capacity(dims.len());
+    let mut next = 0usize;
+    for &d in dims {
+        let k = qubits_for_dim(d);
+        layout.push((next..next + k).collect());
+        next += k;
+    }
+    layout
+}
+
+/// Sum all single-site matrices acting on the same site.
+fn merge_one_site_terms(
+    dims: &[usize],
+    one_site: &[(usize, Vec<C64>)],
+) -> BTreeMap<usize, Vec<C64>> {
+    let mut by_site: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
+    for (site, mat) in one_site {
+        let d = dims[*site];
+        let entry = by_site.entry(*site).or_insert_with(|| vec![ZERO; d * d]);
+        for (dst, &src) in entry.iter_mut().zip(mat) {
+            *dst += src;
+        }
+    }
+    by_site
+}
+
+/// Collapse duplicate sites within a chain by multiplying their local matrices.
+fn collapse_chain_ops(dims: &[usize], ops: &[(usize, Vec<C64>)]) -> BTreeMap<usize, Vec<C64>> {
+    let mut by_site: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
+    for (site, mat) in ops {
+        let d = dims[*site];
+        match by_site.get_mut(site) {
+            Some(prev) => *prev = matmul_local(d, prev, mat),
+            None => {
+                by_site.insert(*site, mat.clone());
+            }
+        }
+    }
+    by_site
+}
+
 /// Compile local terms into a Hermitian qubit [`PauliSum`] using `encoding`.
 fn terms_to_pauli_sum(
     dims: &[usize],
@@ -579,27 +607,12 @@ fn terms_to_pauli_sum(
     encoding: Encoding,
     tol: f64,
 ) -> Result<PauliSum, Error> {
-    let mut layout = Vec::with_capacity(dims.len());
-    let mut next = 0usize;
-    for &d in dims {
-        let k = qubits_for_dim(d);
-        layout.push((next..next + k).collect::<Vec<usize>>());
-        next += k;
-    }
+    let layout = qubit_layout_for_dims(dims);
 
     let mut accum: BTreeMap<Vec<(usize, Pauli)>, C64> = BTreeMap::new();
 
     // Combine 1-site operators on the same site first so fewer FWHTs run.
-    let mut one_by_site: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
-    for (site, mat) in one_site {
-        let d = dims[*site];
-        let entry = one_by_site
-            .entry(*site)
-            .or_insert_with(|| vec![ZERO; d * d]);
-        for (dst, &src) in entry.iter_mut().zip(mat) {
-            *dst += src;
-        }
-    }
+    let one_by_site = merge_one_site_terms(dims, one_site);
     for (site, mat) in one_by_site {
         for (ops, c) in site_matrix_to_paulis(dims[site], &mat, &layout[site], encoding, tol) {
             *accum.entry(ops).or_insert(ZERO) += c;
@@ -612,16 +625,7 @@ fn terms_to_pauli_sum(
             continue;
         }
         // Collapse any duplicate sites within the chain by matrix multiplication.
-        let mut by_site: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
-        for (site, mat) in &chain.ops {
-            let d = dims[*site];
-            match by_site.get_mut(site) {
-                Some(prev) => *prev = matmul_local(d, prev, mat),
-                None => {
-                    by_site.insert(*site, mat.clone());
-                }
-            }
-        }
+        let by_site = collapse_chain_ops(dims, &chain.ops);
         let mut current: Vec<(Vec<(usize, Pauli)>, C64)> = vec![(Vec::new(), chain.coeff)];
         for (site, mat) in by_site {
             let local_paulis =
@@ -769,30 +773,13 @@ impl Circuit {
             Two(usize, usize, usize, Vec<C64>),
         }
         let mut local_terms: Vec<LocalTerm> = Vec::new();
-        let mut one_map: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
-        for (site, mat) in one_site {
-            let d = dims[*site];
-            let entry = one_map.entry(*site).or_insert_with(|| vec![ZERO; d * d]);
-            for (dst, &src) in entry.iter_mut().zip(mat) {
-                *dst += src;
-            }
-        }
-        for (site, mat) in one_map {
+        for (site, mat) in merge_one_site_terms(dims, one_site) {
             local_terms.push(LocalTerm::One(site, dims[site], mat));
         }
 
         let mut two_map: BTreeMap<(usize, usize), Vec<C64>> = BTreeMap::new();
         for chain in chains {
-            let mut by_site: BTreeMap<usize, Vec<C64>> = BTreeMap::new();
-            for (site, mat) in &chain.ops {
-                let d = dims[*site];
-                match by_site.get_mut(site) {
-                    Some(prev) => *prev = matmul_local(d, prev, mat),
-                    None => {
-                        by_site.insert(*site, mat.clone());
-                    }
-                }
-            }
+            let by_site = collapse_chain_ops(dims, &chain.ops);
             let sites: Vec<usize> = by_site.keys().copied().collect();
             match sites.as_slice() {
                 [] => {
@@ -1039,7 +1026,7 @@ mod tests {
         let mut sv_exact = QuditStatevector::product_state(&dims, &[0, 1, 2]).unwrap();
         sv_exact.evolve(op.mpo().unwrap(), 0.25).unwrap();
 
-        let mut circ = Circuit::from_dims(dims.clone()).unwrap();
+        let mut circ = Circuit::from_dims(dims).unwrap();
         circ.set_basis(&[0, 1, 2]).unwrap();
         circ.trotter_evolution(&op, 0.25, 10, 2).unwrap();
         let sv_trotter = QuditStatevector::from_circuit(&circ).unwrap();

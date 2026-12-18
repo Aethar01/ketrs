@@ -200,6 +200,16 @@ pub(super) struct Piece {
     pub(super) m: Mat<C64>,
 }
 
+/// Inputs to [`chain_step`].
+pub(super) struct ChainStep<'a> {
+    pub(super) bond: &'a Sectors,
+    pub(super) deltas: &'a [Label],
+    pub(super) charges: &'a Charges,
+    pub(super) cols: Vec<(Label, Vec<usize>)>,
+    pub(super) basis: MatRef<'a, C64>,
+    pub(super) room: usize,
+}
+
 /// One bond of an expansion sweep, either way. The channel rows are blocks
 /// `(channel, sector k of bond)` labelled `k − δ_channel`, given by
 /// `pieces`; `cols` groups the `width` columns of the expanded side by
@@ -207,17 +217,19 @@ pub(super) struct Piece {
 /// state `p`, and `basis` holds ψ's own rows (in `bond`'s order). Adds up
 /// to `room` directions and returns the new sectors, where the old basis
 /// went, the new basis as rows, and the next chain.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn chain_step(
-    bond: &Sectors,
-    deltas: &[Label],
-    charges: &Charges,
-    cols: Vec<(Label, Vec<usize>)>,
-    basis: MatRef<'_, C64>,
-    room: usize,
+    step: ChainStep<'_>,
     index: impl Fn(usize, usize, usize) -> usize + Sync,
     pieces: impl Fn(usize, usize) -> Vec<Piece> + Sync,
 ) -> (Sectors, Placement, Mat<C64>, Chain) {
+    let ChainStep {
+        bond,
+        deltas,
+        charges,
+        cols,
+        basis,
+        room,
+    } = step;
     let width = basis.ncols();
     let mut rows: BTreeMap<Label, Vec<(usize, usize)>> = BTreeMap::new();
     for (ch, d) in deltas.iter().enumerate() {
@@ -449,12 +461,14 @@ impl Mps {
             let cols = group_cols(bra_right, &charges, i);
             let room = caps[i].min(2 * dim).saturating_sub(ket.left);
             let (sectors, placement, grown, next) = chain_step(
-                &bond,
-                &deltas[i],
-                &charges,
-                cols,
-                padded.as_right_matrix(),
-                room,
+                ChainStep {
+                    bond: &bond,
+                    deltas: &deltas[i],
+                    charges: &charges,
+                    cols,
+                    basis: padded.as_right_matrix(),
+                    room,
+                },
                 index,
                 pieces,
             );
@@ -535,12 +549,14 @@ impl Mps {
             let room = caps[i + 1].min(width).saturating_sub(ket.right);
             // Transposed, ψ's orthonormal columns are orthonormal rows.
             let (sectors, placement, grown, next) = chain_step(
-                &bond,
-                &deltas[i + 1],
-                &charges,
-                cols,
-                padded.as_left_matrix().transpose(),
-                room,
+                ChainStep {
+                    bond: &bond,
+                    deltas: &deltas[i + 1],
+                    charges: &charges,
+                    cols,
+                    basis: padded.as_left_matrix().transpose(),
+                    room,
+                },
                 index,
                 pieces,
             );
@@ -813,7 +829,7 @@ mod tests {
             .unwrap();
         // Bond 3 holds every split of three particles: 1 + 3 + 3 + 1.
         assert_eq!(sym.sector_caps(), vec![1, 2, 4, 8, 4, 2, 1]);
-        let mut capped = sym.clone();
+        let mut capped = sym;
         capped.set_options(MpsOptions {
             max_bond: 3,
             cutoff: 0.0,

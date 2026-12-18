@@ -10,7 +10,16 @@
 //! factorisation runs in a single submission. The result is the `R` of the
 //! CPU's Householder QR up to rounding (and a unit phase per row).
 
-use super::*;
+use super::{
+    COMPLEX, Gemm, MIN_SPLIT_K, Operand, TARGET_GROUPS, compute_barrier, ensure, gemm, groups,
+    read_complex,
+};
+use crate::error::Error;
+use crate::gpu::{Buffer, GpuContext, Memory, MpsKernel, PushBuf};
+use ash::vk;
+use faer::Mat;
+use num_complex::Complex64 as C64;
+use std::sync::Arc;
 
 /// Columns per panel.
 pub(super) const PANEL: usize = 32;
@@ -74,7 +83,7 @@ pub(super) fn qr_r(
     let t_mat = device(&mut s.t_mat, (PANEL * PANEL) as u64)?;
     let r_bytes = (k_total * n) as u64 * COMPLEX;
     ensure(ctx, &mut s.r_down, r_bytes, Memory::Download)?;
-    let r_down = s.r_down.as_ref().expect("allocated").buffer;
+    let r_down = s.r_down.as_ref().expect("allocated").buffer();
 
     let step = |cmd: vk::CommandBuffer,
                 mode: usize,
@@ -83,13 +92,13 @@ pub(super) fn qr_r(
                 grid: [u32; 3],
                 sums: usize,
                 p: u64| {
-        let push = PushBytes::default()
-            .addr(a)
-            .addr(p)
-            .addr(scalars)
-            .addr(w)
+        let push = PushBuf::new()
+            .u64(a)
+            .u64(p)
+            .u64(scalars)
+            .u64(w)
             .u32s(&[m, m, k, end, mode, sums]);
-        ctx.mps_dispatch(cmd, MpsKernel::Qr, &push.0, grid);
+        ctx.mps_dispatch(cmd, MpsKernel::Qr, push.bytes(), grid);
         compute_barrier(ctx, cmd);
     };
     // Factorise columns j … j+b−1, then extract V, form V† V, and build −T†
@@ -138,12 +147,12 @@ pub(super) fn qr_r(
                 Some((parts, max_splits)),
             );
             compute_barrier(ctx, cmd);
-            let push = PushBytes::default()
-                .addr(gram)
-                .addr(t_mat)
-                .addr(scalars)
+            let push = PushBuf::new()
+                .u64(gram)
+                .u64(t_mat)
+                .u64(scalars)
                 .u32s(&[j, b]);
-            ctx.mps_dispatch(cmd, MpsKernel::QrT, &push.0, [1, 1, 1]);
+            ctx.mps_dispatch(cmd, MpsKernel::QrT, push.bytes(), [1, 1, 1]);
             compute_barrier(ctx, cmd);
         }
     };
@@ -248,8 +257,12 @@ pub(super) fn qr_r(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::upload;
+    use super::{QrScratch, qr_r};
+    use crate::gpu::{GpuContext, slice_as_bytes};
     use crate::mps::linalg::{matmul, qr_r as cpu_qr_r, thin_svd};
+    use faer::Mat;
+    use num_complex::Complex64 as C64;
 
     fn random(m: usize, n: usize, seed: u64) -> Mat<C64> {
         let mut x = seed;
@@ -289,11 +302,11 @@ mod tests {
                 .flat_map(|c| (0..m).map(move |r| (r, c)))
                 .map(|(r, c)| a[(r, c)])
                 .collect();
-            let buffer = upload(&ctx, bytes_of(&column_major)).unwrap();
+            let buffer = upload(&ctx, slice_as_bytes(&column_major)).unwrap();
             let r = qr_r(
                 &ctx,
                 buffer.device_address(),
-                buffer.buffer,
+                buffer.buffer(),
                 m,
                 n,
                 &mut scratch,

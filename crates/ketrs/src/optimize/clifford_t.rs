@@ -21,11 +21,12 @@
 //!    identical `CX` pairs.
 
 use crate::circuit::Operation;
-use crate::gate::{Gate, Matrix2};
-use crate::optimize::one_qubit::wrap_pi;
+use crate::gate::{Gate, Matrix2, Matrix4};
+use crate::observable::PauliString;
+use crate::optimize::one_qubit::{I2, mat2_mul, wrap_pi, zyz_decompose};
 use crate::optimize::passes::{Node, Segment};
 use num_complex::Complex64 as C64;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, TAU};
 use std::sync::OnceLock;
 
 /// Maximum T-count in the Matsumoto–Amano suffix base net.
@@ -245,8 +246,8 @@ impl CTGate {
 }
 
 /// Emit the shortest Z-axis Clifford+T sequence for `T^k` (`k ∈ 0..8`).
-fn push_z_power(k: u8, out: &mut Vec<CTGate>) {
-    match k % 8 {
+pub(super) fn push_z_power(k: u8, out: &mut Vec<CTGate>) {
+    match k & 7 {
         0 => {}
         1 => out.push(CTGate::T),
         2 => out.push(CTGate::S),
@@ -267,24 +268,10 @@ fn push_z_power(k: u8, out: &mut Vec<CTGate>) {
 
 /// Evaluate a gate sequence (in chronological application order: `gates[0]`
 /// applied first) to its exact 2×2 matrix.
-fn sequence_matrix(gates: &[CTGate]) -> Matrix2 {
-    let mut m: Matrix2 = [
-        [C64::new(1.0, 0.0), C64::new(0.0, 0.0)],
-        [C64::new(0.0, 0.0), C64::new(1.0, 0.0)],
-    ];
+pub(super) fn sequence_matrix(gates: &[CTGate]) -> Matrix2 {
+    let mut m = I2;
     for &g in gates {
-        let gm = g.to_gate().matrix();
-        let next = [
-            [
-                gm[0][0] * m[0][0] + gm[0][1] * m[1][0],
-                gm[0][0] * m[0][1] + gm[0][1] * m[1][1],
-            ],
-            [
-                gm[1][0] * m[0][0] + gm[1][1] * m[1][0],
-                gm[1][0] * m[0][1] + gm[1][1] * m[1][1],
-            ],
-        ];
-        m = next;
+        m = mat2_mul(&g.to_gate().matrix(), &m);
     }
     m
 }
@@ -302,10 +289,10 @@ fn sequence_quat(gates: &[CTGate]) -> Quat {
 /// phase) by cancelling inverses, merging adjacent Z-axis gates mod 8, and
 /// pushing single-qubit Paulis across `H`/`S`/`T` to expose extra T merges.
 fn simplify_ct_sequence(gates: &mut Vec<CTGate>) {
-    // Repeat until fixed point.
+    // Repeat until fixed point (capped to guarantee termination).
+    let max_passes = gates.len().saturating_add(8).min(256);
     let mut buf = Vec::with_capacity(gates.len());
-    loop {
-        let before = gates.len();
+    for _ in 0..max_passes {
         buf.clear();
         let mut i = 0;
         while i < gates.len() {
@@ -349,8 +336,9 @@ fn simplify_ct_sequence(gates: &mut Vec<CTGate>) {
             push_simplified(&mut out, buf[j]);
             j += 1;
         }
+        let changed = out != *gates;
         *gates = out;
-        if gates.len() >= before {
+        if !changed {
             break;
         }
     }
@@ -486,7 +474,7 @@ struct KdNode {
 const KD_NONE: u32 = u32::MAX;
 
 struct BaseNet {
-    cliffords: Vec<CliffordEntry>,
+    cliffords: &'static [CliffordEntry],
     suffixes: Vec<SuffixEntry>,
     kd_nodes: Vec<KdNode>,
     kd_root: u32,
@@ -494,14 +482,13 @@ struct BaseNet {
 
 impl BaseNet {
     fn build() -> Self {
-        let cliffords = build_cliffords();
+        let cliffords = cliffords_24();
 
         let q_t = Quat::from_gate(CTGate::T);
         let q_h = Quat::from_gate(CTGate::H);
         let q_s = Quat::from_gate(CTGate::S);
         let q_th = q_t.mul(q_h);
         let q_ths = q_th.mul(q_s);
-        let q_hs = q_h.mul(q_s);
 
         let total = 1 + 3 * ((1usize << BASE_NET_MAX_T) - 1);
         let mut suffixes = Vec::with_capacity(total);
@@ -553,7 +540,6 @@ impl BaseNet {
             }
             prev_level = next_level;
         }
-        let _ = q_hs;
 
         let mut indices: Vec<u32> = (0..suffixes.len() as u32).collect();
         let mut kd_nodes = Vec::with_capacity(suffixes.len());
@@ -606,29 +592,10 @@ impl BaseNet {
         }
     }
 
-    /// Check if `target` is an exact single-qubit Clifford within `tol`.
-    fn exact_clifford(&self, target: Quat, tol: f64) -> Option<(Quat, Vec<CTGate>)> {
-        let mut best_c = 0usize;
-        let mut best_d = f64::INFINITY;
-        for (i, c) in self.cliffords.iter().enumerate() {
-            let d = target.dist(c.quat);
-            if d < best_d {
-                best_d = d;
-                best_c = i;
-            }
-        }
-        if best_d <= tol {
-            let c = &self.cliffords[best_c];
-            Some((c.quat, c.gates.clone()))
-        } else {
-            None
-        }
-    }
-
     /// Nearest operator `C · S` in the entire 294,864-point base net.
     fn nearest(&self, target: Quat) -> (Quat, Vec<CTGate>) {
         // Fast path: check exact Clifford first.
-        if let Some(exact) = self.exact_clifford(target, EXACT_TOL) {
+        if let Some(exact) = exact_clifford(target, EXACT_TOL) {
             return exact;
         }
         let mut best_c = 0usize;
@@ -833,10 +800,10 @@ fn synthesize_unitary_1q(m: &Matrix2, eps: f64) -> (Vec<CTGate>, f64) {
     // 2. Ross–Selinger gridsynth via ZYZ decomposition:
     //    U = e^{iγ} Rz(phi) · (S H Rz(theta) H Sdg) · Rz(lambda)
     //    In chronological order: [Rz(lambda), Sdg, H, Rz(theta), H, S, Rz(phi)].
-    let (theta, phi, lambda) = zyz_from_mat(m);
+    let (theta, phi, lambda, _) = zyz_decompose(m, 1e-12);
     let mut non_exact = 0usize;
     for a in [lambda, theta, phi] {
-        if exact_eighth_turn(a).is_none() {
+        if exact_eighth_turn(a, EXACT_TOL).is_none() {
             non_exact += 1;
         }
     }
@@ -846,7 +813,7 @@ fn synthesize_unitary_1q(m: &Matrix2, eps: f64) -> (Vec<CTGate>, f64) {
         eps
     };
     let synth_z = |a: f64| -> Option<Vec<CTGate>> {
-        if let Some(k) = exact_eighth_turn(a) {
+        if let Some(k) = exact_eighth_turn(a, EXACT_TOL) {
             let mut g = Vec::with_capacity(2);
             push_z_power(k, &mut g);
             Some(g)
@@ -894,13 +861,18 @@ fn synthesize_unitary_1q(m: &Matrix2, eps: f64) -> (Vec<CTGate>, f64) {
     (best.1, gamma)
 }
 
-fn recover_phase(m: &Matrix2, gates: &[CTGate]) -> f64 {
-    let synth_m = sequence_matrix(gates);
-    let tr = synth_m[0][0].conj() * m[0][0]
-        + synth_m[1][0].conj() * m[1][0]
-        + synth_m[0][1].conj() * m[0][1]
-        + synth_m[1][1].conj() * m[1][1];
+/// Recover global phase `gamma ∈ (-π, π]` minimizing `||target - e^{i·gamma} synth||_F`.
+pub(super) fn recover_phase_mat(target: &Matrix2, synth: &Matrix2) -> f64 {
+    let tr = synth[0][0].conj() * target[0][0]
+        + synth[1][0].conj() * target[1][0]
+        + synth[0][1].conj() * target[0][1]
+        + synth[1][1].conj() * target[1][1];
     wrap_pi(tr.arg())
+}
+
+/// Recover global phase `gamma ∈ (-π, π]` such that `m ≈ e^{i·gamma} U(gates)`.
+pub(super) fn recover_phase(m: &Matrix2, gates: &[CTGate]) -> f64 {
+    recover_phase_mat(m, &sequence_matrix(gates))
 }
 
 /// Fast direct synthesis for single-axis rotations (`Rz`, `Phase`, `Rx`, `Ry`)
@@ -954,31 +926,24 @@ fn try_exact_1q_gate(gate: &Gate) -> Option<(Vec<CTGate>, f64)> {
         Gate::T => Some((vec![CTGate::T], 0.0)),
         Gate::Tdg => Some((vec![CTGate::Tdg], 0.0)),
         Gate::Rz(a) | Gate::Phase(a) => {
-            let k = exact_eighth_turn(a)?;
+            let k = exact_eighth_turn(a, EXACT_TOL)?;
             let mut gates = Vec::with_capacity(2);
             push_z_power(k, &mut gates);
-            let m = gate.matrix();
-            let sm = sequence_matrix(&gates);
-            let tr = sm[0][0].conj() * m[0][0] + sm[1][1].conj() * m[1][1];
-            Some((gates, wrap_pi(tr.arg())))
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
         }
         Gate::Rx(a) => {
-            let k = exact_eighth_turn(a)?;
+            let k = exact_eighth_turn(a, EXACT_TOL)?;
             let mut gates = Vec::with_capacity(4);
             gates.push(CTGate::H);
             push_z_power(k, &mut gates);
             gates.push(CTGate::H);
             simplify_ct_sequence(&mut gates);
-            let m = gate.matrix();
-            let sm = sequence_matrix(&gates);
-            let tr = sm[0][0].conj() * m[0][0]
-                + sm[1][0].conj() * m[1][0]
-                + sm[0][1].conj() * m[0][1]
-                + sm[1][1].conj() * m[1][1];
-            Some((gates, wrap_pi(tr.arg())))
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
         }
         Gate::Ry(a) => {
-            let k = exact_eighth_turn(a)?;
+            let k = exact_eighth_turn(a, EXACT_TOL)?;
             // Ry(a) = S · H · Rz(a) · H · Sdg (application order: [Sdg, H, Rz, H, S])
             let mut gates = Vec::with_capacity(6);
             gates.push(CTGate::Sdg);
@@ -987,27 +952,24 @@ fn try_exact_1q_gate(gate: &Gate) -> Option<(Vec<CTGate>, f64)> {
             gates.push(CTGate::H);
             gates.push(CTGate::S);
             simplify_ct_sequence(&mut gates);
-            let m = gate.matrix();
-            let sm = sequence_matrix(&gates);
-            let tr = sm[0][0].conj() * m[0][0]
-                + sm[1][0].conj() * m[1][0]
-                + sm[0][1].conj() * m[0][1]
-                + sm[1][1].conj() * m[1][1];
-            Some((gates, wrap_pi(tr.arg())))
+            let gamma = recover_phase(&gate.matrix(), &gates);
+            Some((gates, gamma))
         }
         Gate::U { .. } | Gate::Unitary(_) => None,
     }
 }
 
-fn exact_eighth_turn(theta: f64) -> Option<u8> {
+/// If `theta` is within `tol` of `k * π/4`, return `Some(k mod 8)` in `0..8`.
+/// Uses `sin_cos` + `atan2` range reduction so huge angles stay accurate.
+pub(crate) fn exact_eighth_turn(theta: f64, tol: f64) -> Option<u8> {
     if !theta.is_finite() {
         return None;
     }
     let (s, c) = theta.sin_cos();
-    let wrapped = s.atan2(c).rem_euclid(2.0 * PI);
+    let wrapped = s.atan2(c).rem_euclid(TAU);
     let q = wrapped / FRAC_PI_4;
     let r = q.round();
-    if (q - r).abs() * FRAC_PI_4 <= EXACT_TOL {
+    if (q - r).abs() * FRAC_PI_4 <= tol {
         Some((r as i64).rem_euclid(8) as u8)
     } else {
         None
@@ -1016,73 +978,21 @@ fn exact_eighth_turn(theta: f64) -> Option<u8> {
 
 /// Emit the exact ancilla-free 7-T Toffoli `CCX(a, b, target)` into `out`.
 fn push_toffoli_7t(a: usize, b: usize, target: usize, out: &mut Vec<Node>) {
-    let mut g = |op: Operation| out.push(Node { op, binding: None });
-    g(Operation::Gate {
-        gate: Gate::H,
-        target,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: b,
-        target,
-    });
-    g(Operation::Gate {
-        gate: Gate::Tdg,
-        target,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: a,
-        target,
-    });
-    g(Operation::Gate {
-        gate: Gate::T,
-        target,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: b,
-        target,
-    });
-    g(Operation::Gate {
-        gate: Gate::Tdg,
-        target,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: a,
-        target,
-    });
-    g(Operation::Gate {
-        gate: Gate::T,
-        target: b,
-    });
-    g(Operation::Gate {
-        gate: Gate::T,
-        target,
-    });
-    g(Operation::Gate {
-        gate: Gate::H,
-        target,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: a,
-        target: b,
-    });
-    g(Operation::Gate {
-        gate: Gate::T,
-        target: a,
-    });
-    g(Operation::Gate {
-        gate: Gate::Tdg,
-        target: b,
-    });
-    g(Operation::Controlled {
-        gate: Gate::X,
-        control: a,
-        target: b,
-    });
+    push_gate(Gate::H, target, out);
+    push_cx(b, target, out);
+    push_gate(Gate::Tdg, target, out);
+    push_cx(a, target, out);
+    push_gate(Gate::T, target, out);
+    push_cx(b, target, out);
+    push_gate(Gate::Tdg, target, out);
+    push_cx(a, target, out);
+    push_gate(Gate::T, b, out);
+    push_gate(Gate::T, target, out);
+    push_gate(Gate::H, target, out);
+    push_cx(a, b, out);
+    push_gate(Gate::T, a, out);
+    push_gate(Gate::Tdg, b, out);
+    push_cx(a, b, out);
 }
 
 /// Lower exact Toffoli (`CCX`), `CCZ`, and Fredkin (`CSWAP`) gates directly to
@@ -1091,7 +1001,7 @@ fn push_toffoli_7t(a: usize, b: usize, target: usize, out: &mut Vec<Node>) {
 /// `Unitary2`, and `MultiControlled` with `k >= 3`) into exact `{CX, 1Q}` gates
 /// without introducing KAK gauge rotations that would destroy exact Clifford+T
 /// angles.
-pub(crate) fn lower_to_cx_preserving_exact_angles(seg: &mut Segment) {
+pub(super) fn lower_to_cx_preserving_exact_angles(seg: &mut Segment) {
     let mut out = Vec::with_capacity(seg.nodes.len() * 2);
     for node in std::mem::take(&mut seg.nodes) {
         if node.binding.is_some() {
@@ -1107,6 +1017,21 @@ fn push_node(op: Operation, out: &mut Vec<Node>) {
     out.push(Node { op, binding: None });
 }
 
+fn push_gate(gate: Gate, target: usize, out: &mut Vec<Node>) {
+    push_node(Operation::Gate { gate, target }, out);
+}
+
+fn push_cx(control: usize, target: usize, out: &mut Vec<Node>) {
+    push_node(
+        Operation::Controlled {
+            gate: Gate::X,
+            control,
+            target,
+        },
+        out,
+    );
+}
+
 fn lower_op_to_cx(op: Operation, out: &mut Vec<Node>) {
     match op {
         Operation::Gate { .. } => push_node(op, out),
@@ -1114,440 +1039,126 @@ fn lower_op_to_cx(op: Operation, out: &mut Vec<Node>) {
             gate,
             control,
             target,
-        } => match gate {
-            Gate::X => push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control,
-                    target,
-                },
-                out,
-            ),
-            Gate::Z => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::H,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::H,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::Y => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Sdg,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::S,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::H => {
-                // Exact CH decomposition: (S H T) X (Tdg H Sdg) = H, and
-                // (S H T) I (Tdg H Sdg) = I. In chronological application order:
-                // [Sdg, H, Tdg, CX(c, t), T, H, S].
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Sdg,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::H,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Tdg,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::T,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::H,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::S,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::S => {
-                // CS = CPhase(π/2) = T(c) · T(t) · CX(c,t) · Tdg(t) · CX(c,t)
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::T,
-                        target: control,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::T,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Tdg,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::Sdg => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Tdg,
-                        target: control,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Tdg,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::T,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::Phase(a) => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Phase(a * 0.5),
-                        target: control,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Phase(a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Phase(-a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::T => lower_op_to_cx(
-                Operation::Controlled {
-                    gate: Gate::Phase(FRAC_PI_4),
-                    control,
-                    target,
-                },
-                out,
-            ),
-            Gate::Tdg => lower_op_to_cx(
-                Operation::Controlled {
-                    gate: Gate::Phase(-FRAC_PI_4),
-                    control,
-                    target,
-                },
-                out,
-            ),
-            Gate::Rz(a) => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Rz(a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Rz(-a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::Ry(a) => {
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Ry(a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Ry(-a * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::Rx(a) => {
-                // Since Sdg · Y · S = X, Sdg · CRy(a) · S = CRx(a).
-                // Chronological application order: [S, CRy(a), Sdg].
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::S,
-                        target,
-                    },
-                    out,
-                );
-                lower_op_to_cx(
-                    Operation::Controlled {
-                        gate: Gate::Ry(a),
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Sdg,
-                        target,
-                    },
-                    out,
-                );
-            }
-            Gate::U { .. } | Gate::Unitary(_) => {
-                // Barenco ABC decomposition for arbitrary controlled 1Q unitary.
-                let m = gate.matrix();
-                let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-                let gamma = det.arg() * 0.5;
-                let (theta, phi, lambda) = zyz_from_mat(&m);
-                // U = e^{iγ} Rz(φ) Ry(θ) Rz(λ)
-                // A = Rz(φ) Ry(θ/2), B = Ry(-θ/2) Rz(-(φ+λ)/2), C = Rz((λ-φ)/2)
-                // A B C = I, A X B X C = Rz(φ) Ry(θ) Rz(λ).
-                // Application order: [C, CX, B, CX, A, P(γ)(control)]
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Rz((lambda - phi) * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Rz(-(phi + lambda) * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Ry(-theta * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Controlled {
-                        gate: Gate::X,
-                        control,
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Ry(theta * 0.5),
-                        target,
-                    },
-                    out,
-                );
-                push_node(
-                    Operation::Gate {
-                        gate: Gate::Rz(phi),
-                        target,
-                    },
-                    out,
-                );
-                if gamma.abs() > EXACT_TOL {
-                    push_node(
-                        Operation::Gate {
-                            gate: Gate::Phase(gamma),
-                            target: control,
-                        },
-                        out,
-                    );
-                }
-            }
-        },
-        Operation::Swap(a, b) => {
-            push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control: a,
-                    target: b,
-                },
-                out,
-            );
-            push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control: b,
-                    target: a,
-                },
-                out,
-            );
-            push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control: a,
-                    target: b,
-                },
-                out,
-            );
+        } => lower_controlled_gate(gate, control, target, out),
+        Operation::Swap(a, b) => lower_swap(a, b, out),
+        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
+            lower_multi_controlled(op, out);
         }
+        Operation::Unitary2 { matrix, qubits } => lower_unitary2(&matrix, qubits, out),
+        Operation::PauliRotation { pauli, theta } => lower_pauli_rotation(&pauli, theta, out),
+        other => push_node(other, out),
+    }
+}
+
+/// Lower a single-control 2-qubit gate `C(gate)(control, target)` into `{CX, 1Q}`.
+fn lower_controlled_gate(gate: Gate, control: usize, target: usize, out: &mut Vec<Node>) {
+    match gate {
+        Gate::X => push_cx(control, target, out),
+        Gate::Z => {
+            push_gate(Gate::H, target, out);
+            push_cx(control, target, out);
+            push_gate(Gate::H, target, out);
+        }
+        Gate::Y => {
+            push_gate(Gate::Sdg, target, out);
+            push_cx(control, target, out);
+            push_gate(Gate::S, target, out);
+        }
+        Gate::H => {
+            // Exact CH decomposition: (S H T) X (Tdg H Sdg) = H, and
+            // (S H T) I (Tdg H Sdg) = I. In chronological application order:
+            // [Sdg, H, Tdg, CX(c, t), T, H, S].
+            push_gate(Gate::Sdg, target, out);
+            push_gate(Gate::H, target, out);
+            push_gate(Gate::Tdg, target, out);
+            push_cx(control, target, out);
+            push_gate(Gate::T, target, out);
+            push_gate(Gate::H, target, out);
+            push_gate(Gate::S, target, out);
+        }
+        // CS = CPhase(π/2) = T(c) · T(t) · CX(c,t) · Tdg(t) · CX(c,t)
+        Gate::S => lower_controlled_phase(Gate::T, Gate::Tdg, control, target, out),
+        Gate::Sdg => lower_controlled_phase(Gate::Tdg, Gate::T, control, target, out),
+        Gate::Phase(a) => lower_controlled_phase(
+            Gate::Phase(a * 0.5),
+            Gate::Phase(-a * 0.5),
+            control,
+            target,
+            out,
+        ),
+        Gate::T => lower_controlled_gate(Gate::Phase(FRAC_PI_4), control, target, out),
+        Gate::Tdg => lower_controlled_gate(Gate::Phase(-FRAC_PI_4), control, target, out),
+        Gate::Rz(a) => {
+            push_gate(Gate::Rz(a * 0.5), target, out);
+            push_cx(control, target, out);
+            push_gate(Gate::Rz(-a * 0.5), target, out);
+            push_cx(control, target, out);
+        }
+        Gate::Ry(a) => {
+            push_gate(Gate::Ry(a * 0.5), target, out);
+            push_cx(control, target, out);
+            push_gate(Gate::Ry(-a * 0.5), target, out);
+            push_cx(control, target, out);
+        }
+        Gate::Rx(a) => {
+            // Since Sdg · Y · S = X, Sdg · CRy(a) · S = CRx(a).
+            // Chronological application order: [S, CRy(a), Sdg].
+            push_gate(Gate::S, target, out);
+            lower_controlled_gate(Gate::Ry(a), control, target, out);
+            push_gate(Gate::Sdg, target, out);
+        }
+        Gate::U { .. } | Gate::Unitary(_) => {
+            lower_controlled_unitary(&gate, control, target, out);
+        }
+    }
+}
+
+/// Emit `pos(control) · pos(target) · CX(c, t) · neg(target) · CX(c, t)`.
+fn lower_controlled_phase(
+    pos: Gate,
+    neg: Gate,
+    control: usize,
+    target: usize,
+    out: &mut Vec<Node>,
+) {
+    push_gate(pos, control, out);
+    push_gate(pos, target, out);
+    push_cx(control, target, out);
+    push_gate(neg, target, out);
+    push_cx(control, target, out);
+}
+
+/// Barenco ABC decomposition for an arbitrary controlled 1Q unitary.
+fn lower_controlled_unitary(gate: &Gate, control: usize, target: usize, out: &mut Vec<Node>) {
+    let m = gate.matrix();
+    let (theta, phi, lambda, gamma_u) = zyz_decompose(&m, 1e-12);
+    let gamma = wrap_pi(gamma_u + (phi + lambda) * 0.5);
+    // U = e^{iγ} Rz(φ) Ry(θ) Rz(λ)
+    // A = Rz(φ) Ry(θ/2), B = Ry(-θ/2) Rz(-(φ+λ)/2), C = Rz((λ-φ)/2)
+    // A B C = I, A X B X C = Rz(φ) Ry(θ) Rz(λ).
+    // Application order: [C, CX, B, CX, A, P(γ)(control)]
+    push_gate(Gate::Rz((lambda - phi) * 0.5), target, out);
+    push_cx(control, target, out);
+    push_gate(Gate::Rz(-(phi + lambda) * 0.5), target, out);
+    push_gate(Gate::Ry(-theta * 0.5), target, out);
+    push_cx(control, target, out);
+    push_gate(Gate::Ry(theta * 0.5), target, out);
+    push_gate(Gate::Rz(phi), target, out);
+    if gamma.abs() > EXACT_TOL {
+        push_gate(Gate::Phase(gamma), control, out);
+    }
+}
+
+fn lower_swap(a: usize, b: usize, out: &mut Vec<Node>) {
+    push_cx(a, b, out);
+    push_cx(b, a, out);
+    push_cx(a, b, out);
+}
+
+/// Lower `MultiControlled` and `ControlledSwap` operations, using exact 7-T
+/// decompositions for Toffoli (`CCX`), `CCZ`, and Fredkin (`CSWAP`).
+fn lower_multi_controlled(op: Operation, out: &mut Vec<Node>) {
+    match op {
         Operation::MultiControlled {
             gate: Gate::X,
             controls,
@@ -1560,81 +1171,34 @@ fn lower_op_to_cx(op: Operation, out: &mut Vec<Node>) {
             controls,
             target,
         } if controls.len() == 2 => {
-            push_node(
-                Operation::Gate {
-                    gate: Gate::H,
-                    target,
-                },
-                out,
-            );
+            push_gate(Gate::H, target, out);
             push_toffoli_7t(controls[0], controls[1], target, out);
-            push_node(
-                Operation::Gate {
-                    gate: Gate::H,
-                    target,
-                },
-                out,
-            );
+            push_gate(Gate::H, target, out);
         }
         Operation::ControlledSwap { controls, a, b } if controls.len() == 1 => {
-            push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control: b,
-                    target: a,
-                },
-                out,
-            );
+            push_cx(b, a, out);
             push_toffoli_7t(controls[0], a, b, out);
-            push_node(
-                Operation::Controlled {
-                    gate: Gate::X,
-                    control: b,
-                    target: a,
-                },
-                out,
-            );
+            push_cx(b, a, out);
         }
-        Operation::MultiControlled { .. } | Operation::ControlledSwap { .. } => {
+        other => {
             let mut parts = Vec::new();
-            op.decompose(&mut parts);
+            other.decompose(&mut parts);
             for part in parts {
                 lower_op_to_cx(part, out);
             }
         }
-        Operation::Unitary2 { matrix, qubits } => {
-            for part in crate::circuit::decompose_unitary2(&matrix, qubits) {
-                lower_op_to_cx(part, out);
-            }
-        }
-        Operation::PauliRotation { pauli, theta } => {
-            for part in crate::circuit::decompose_pauli_rotation(&pauli, theta) {
-                lower_op_to_cx(part, out);
-            }
-        }
-        other => push_node(other, out),
     }
 }
 
-fn zyz_from_mat(m: &Matrix2) -> (f64, f64, f64) {
-    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    let inv = C64::cis(-det.arg() * 0.5);
-    let u00 = m[0][0] * inv;
-    let u10 = m[1][0] * inv;
-    let u11 = m[1][1] * inv;
-    let c = u00.norm().clamp(0.0, 1.0);
-    let s = u10.norm().clamp(0.0, 1.0);
-    let theta = 2.0 * s.atan2(c);
-    // For u ∈ SU(2), u11 = cos(θ/2) e^{i(φ+λ)/2} and u10 = sin(θ/2) e^{i(φ-λ)/2}.
-    // Using u11.arg() and u10.arg() directly avoids the negative-real-axis branch cut.
-    if s < 1e-12 {
-        (0.0, 0.0, 2.0 * u11.arg())
-    } else if c < 1e-12 {
-        (PI, 2.0 * u10.arg(), 0.0)
-    } else {
-        let half_sum = u11.arg();
-        let half_diff = u10.arg();
-        (theta, half_sum + half_diff, half_sum - half_diff)
+fn lower_unitary2(matrix: &Matrix4, qubits: [usize; 2], out: &mut Vec<Node>) {
+    for part in crate::circuit::decompose_unitary2(matrix, qubits) {
+        lower_op_to_cx(part, out);
+    }
+}
+
+fn lower_pauli_rotation(pauli: &PauliString, theta: f64, out: &mut Vec<Node>) {
+    for part in crate::circuit::decompose_pauli_rotation(pauli, theta) {
+        lower_op_to_cx(part, out);
     }
 }
 
@@ -1644,7 +1208,7 @@ fn zyz_from_mat(m: &Matrix2) -> (f64, f64, f64) {
 ///
 /// Parametric gates (whose angles are unbound) cannot be synthesized to a
 /// fixed discrete sequence and are left untouched.
-pub(crate) fn synthesize_segment_clifford_t(seg: &mut Segment, eps: f64) {
+pub(super) fn synthesize_segment_clifford_t(seg: &mut Segment, eps: f64) {
     let eps = if eps.is_finite() && eps > 0.0 {
         eps.clamp(1e-10, 0.5)
     } else {
@@ -1715,11 +1279,7 @@ fn cleanup_clifford_t(seg: &mut Segment) {
             if simp != orig {
                 let mo = sequence_matrix(&orig);
                 let ms = sequence_matrix(&simp);
-                let tr = ms[0][0].conj() * mo[0][0]
-                    + ms[1][0].conj() * mo[1][0]
-                    + ms[0][1].conj() * mo[0][1]
-                    + ms[1][1].conj() * mo[1][1];
-                *phase += tr.arg();
+                *phase += recover_phase_mat(&mo, &ms);
             }
             for g in simp {
                 out.push(Node {
@@ -1740,7 +1300,7 @@ fn cleanup_clifford_t(seg: &mut Segment) {
             pending[target].push(ct);
             continue;
         }
-        for q in node.op.qubits() {
+        for q in node.op.qubits_iter() {
             flush_qubit(q, &mut pending, &mut out, &mut phase);
         }
         out.push(node);

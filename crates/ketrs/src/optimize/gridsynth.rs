@@ -5,7 +5,7 @@
 //! phase) using `~3.02 · log₂(1 / eps) + O(1)` T gates in sub-millisecond time
 //! with zero external dependencies and stack-allocated `i128` arithmetic.
 
-use super::clifford_t::CTGate;
+use super::clifford_t::{CTGate, push_z_power, recover_phase, recover_phase_mat, sequence_matrix};
 use crate::gate::Matrix2;
 use num_complex::Complex64 as C64;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, FRAC_PI_8, SQRT_2, TAU};
@@ -233,7 +233,7 @@ impl ZRoot2 {
         self.conj_sqrt2().to_dd().to_f64()
     }
 
-    /// Exact integer positivity check `a + b·√2 > 0` without float rounding error.
+    /// Exact integer non-negativity check `a + b·√2 >= 0` without float rounding error.
     #[inline]
     fn is_nonneg(self) -> bool {
         if self.a >= 0 && self.b >= 0 {
@@ -671,29 +671,12 @@ fn sqrt_mod_prime(a: u128, p: u128) -> Option<u128> {
     Some(r)
 }
 
-fn isqrt_u128(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let shift = (128 - n.leading_zeros()).div_ceil(2);
-    let mut x = 1u128 << shift;
-    loop {
-        let nx = (x + n / x) >> 1;
-        if nx >= x {
-            return x;
-        }
-        x = nx;
-    }
-}
-
-/// Overflow-free Cornacchia/Euclidean splitting of an odd prime `p ≡ ±1 (mod 8)`
-/// in `Z[√2]` given `s² ≡ 2 (mod p)`: returns `π = x + y√2` with `|x² - 2y²| = p`
-/// and `|x|, |y| <= O(√p)` (works for any prime up to `2^125`).
-fn split_prime_zroot2(p: u128, s: u128) -> Option<ZRoot2> {
-    let lim = isqrt_u128(p) as i128;
-    let s = s.min(p - s) as i128;
+/// Half-Euclidean Cornacchia reduction for `(p, root)` stopping at `r1 <= ⌊√p⌋`.
+/// Returns `(r1, t1)` satisfying `r1 ≡ t1 · root (mod p)`.
+fn cornacchia_reduce(p: u128, root: u128) -> (i128, i128) {
+    let lim = p.isqrt() as i128;
     let mut r0 = p as i128;
-    let mut r1 = s;
+    let mut r1 = root.min(p - root) as i128;
     let mut t0 = 0i128;
     let mut t1 = 1i128;
     while r1 > lim {
@@ -705,6 +688,14 @@ fn split_prime_zroot2(p: u128, s: u128) -> Option<ZRoot2> {
         t0 = t1;
         t1 = nt;
     }
+    (r1, t1)
+}
+
+/// Overflow-free Cornacchia/Euclidean splitting of an odd prime `p ≡ ±1 (mod 8)`
+/// in `Z[√2]` given `s² ≡ 2 (mod p)`: returns `π = x + y√2` with `|x² - 2y²| = p`
+/// and `|x|, |y| <= O(√p)` (works for any prime up to `2^125`).
+fn split_prime_zroot2(p: u128, s: u128) -> Option<ZRoot2> {
+    let (r1, t1) = cornacchia_reduce(p, s);
     let pi = ZRoot2::new(r1, t1);
     let n = pi.norm()?;
     if n.unsigned_abs() == p {
@@ -718,21 +709,7 @@ fn split_prime_zroot2(p: u128, s: u128) -> Option<ZRoot2> {
 /// given `h² ≡ -1 (mod p)`: returns `x + y·i ∈ Z[ω]` with `x² + y² = p` and
 /// `|x|, |y| < √p` (works for any prime up to `2^125`).
 fn split_prime_zi(p: u128, h: u128) -> Option<ZOmega> {
-    let lim = isqrt_u128(p) as i128;
-    let h = h.min(p - h) as i128;
-    let mut r0 = p as i128;
-    let mut r1 = h;
-    let mut t0 = 0i128;
-    let mut t1 = 1i128;
-    while r1 > lim {
-        let q = r0 / r1;
-        let nr = r0 - q * r1;
-        let nt = t0 - q * t1;
-        r0 = r1;
-        r1 = nr;
-        t0 = t1;
-        t1 = nt;
-    }
+    let (r1, t1) = cornacchia_reduce(p, h);
     let sum = (r1 as u128)
         .checked_mul(r1 as u128)?
         .checked_add(t1.unsigned_abs().checked_mul(t1.unsigned_abs())?)?;
@@ -746,21 +723,7 @@ fn split_prime_zi(p: u128, h: u128) -> Option<ZOmega> {
 /// Overflow-free Cornacchia splitting of an odd prime `p ≡ 3 (mod 8)` in `Z[i√2]`
 /// given `h² ≡ -2 (mod p)`: returns `x + y·i√2 ∈ Z[ω]` with `x² + 2y² = p`.
 fn split_prime_zisqrt2(p: u128, h: u128) -> Option<ZOmega> {
-    let lim = isqrt_u128(p) as i128;
-    let h = h.min(p - h) as i128;
-    let mut r0 = p as i128;
-    let mut r1 = h;
-    let mut t0 = 0i128;
-    let mut t1 = 1i128;
-    while r1 > lim {
-        let q = r0 / r1;
-        let nr = r0 - q * r1;
-        let nt = t0 - q * t1;
-        r0 = r1;
-        r1 = nr;
-        t0 = t1;
-        t1 = nt;
-    }
+    let (r1, t1) = cornacchia_reduce(p, h);
     let sum = (r1 as u128).checked_mul(r1 as u128)?.checked_add(
         t1.unsigned_abs()
             .checked_mul(t1.unsigned_abs())?
@@ -779,7 +742,7 @@ fn split_prime_zisqrt2(p: u128, h: u128) -> Option<ZOmega> {
 }
 
 /// Solve `|t|² = xi` in `Z[ω]` for a doubly non-negative `xi ∈ Z[√2]` when
-/// `N(xi)` factors easily (small primes + at most one large prime `p ≡ 1 (mod 4)`).
+/// `N(xi)` factors easily (small primes + at most one large prime `p ≡ 1 (mod 8)`).
 /// Returns `None` quickly if `N(xi)` is not easy or `xi` is not a norm.
 fn solve_norm_equation(xi: ZRoot2) -> Option<ZOmega> {
     if !xi.is_doubly_nonneg() {
@@ -796,10 +759,10 @@ fn solve_norm_equation(xi: ZRoot2) -> Option<ZOmega> {
 
     // Extract small prime factors first (reject immediately if an unsolvable odd
     // exponent of p ≡ 7 (mod 8) or odd exponent of inert p ≡ 3, 5 (mod 8) occurs).
-    let mut factors: Vec<(u128, u32)> = Vec::new();
+    let mut factors: Vec<u128> = Vec::new();
     let tz = n.trailing_zeros();
     if tz > 0 {
-        factors.push((2, tz));
+        factors.push(2);
         n >>= tz;
     }
     // Small primes up to 500 catch almost all smooth cofactors cheaply.
@@ -820,7 +783,7 @@ fn solve_norm_equation(xi: ZRoot2) -> Option<ZOmega> {
             if ((p & 7) == 3 || (p & 7) == 5) && (e & 1) == 1 {
                 return None;
             }
-            factors.push((p, e));
+            factors.push(p);
         }
         p += 2;
     }
@@ -831,14 +794,14 @@ fn solve_norm_equation(xi: ZRoot2) -> Option<ZOmega> {
         if (n & 7) != 1 || !is_probable_prime(n) {
             return None;
         }
-        factors.push((n, 1));
+        factors.push(n);
     }
 
     // Now build `t` factor by factor in `Z[ω]`.
     let mut rem = xi;
     let mut t = ZOmega::ONE;
 
-    for (prime, _exp) in factors {
+    for prime in factors {
         let p_i = prime as i128;
         if prime == 2 {
             // Pull out factors of `2 = |1 + i|²` and `2 + √2 = |1 + ω|²`.
@@ -1599,26 +1562,6 @@ fn synthesize_exact_zomega(u: ZOmega, t: ZOmega, k: u32) -> Option<Vec<CTGate>> 
     Some(left_ops)
 }
 
-fn push_z_power(k: u8, out: &mut Vec<CTGate>) {
-    match k & 7 {
-        0 => {}
-        1 => out.push(CTGate::T),
-        2 => out.push(CTGate::S),
-        3 => {
-            out.push(CTGate::S);
-            out.push(CTGate::T);
-        }
-        4 => out.push(CTGate::Z),
-        5 => {
-            out.push(CTGate::Z);
-            out.push(CTGate::T);
-        }
-        6 => out.push(CTGate::Sdg),
-        7 => out.push(CTGate::Tdg),
-        _ => unreachable!(),
-    }
-}
-
 /// Search for `(u, t, k)` approximating `Rz(theta)` to operator-norm accuracy
 /// `<= eps` using Ross–Selinger's uprighted 2D grid enumeration.
 fn find_solution(theta: f64, eps: f64) -> Option<(ZOmega, ZOmega, u32)> {
@@ -1828,13 +1771,13 @@ pub(super) fn synthesize_rz_gridsynth(theta: f64, eps: f64) -> Option<(Vec<CTGat
     if rem <= eps {
         let mut gates = Vec::with_capacity(2);
         push_z_power(q, &mut gates);
-        let gamma = exact_phase_rz(theta, &gates);
+        let gamma = recover_phase(&rz_matrix(theta), &gates);
         return Some((gates, gamma));
     }
     if (FRAC_PI_4 - rem) <= eps {
         let mut gates = Vec::with_capacity(2);
         push_z_power((q + 1) & 7, &mut gates);
-        let gamma = exact_phase_rz(theta, &gates);
+        let gamma = recover_phase(&rz_matrix(theta), &gates);
         return Some((gates, gamma));
     }
 
@@ -1892,12 +1835,8 @@ pub(super) fn synthesize_rz_gridsynth(theta: f64, eps: f64) -> Option<(Vec<CTGat
 
     // Final exact verification of operator-norm error!
     let target_m = rz_matrix(theta);
-    let synth_m = eval_matrix(&gates);
-    let tr = synth_m[0][0].conj() * target_m[0][0]
-        + synth_m[1][0].conj() * target_m[1][0]
-        + synth_m[0][1].conj() * target_m[0][1]
-        + synth_m[1][1].conj() * target_m[1][1];
-    let gamma = tr.arg();
+    let synth_m = sequence_matrix(&gates);
+    let gamma = recover_phase_mat(&target_m, &synth_m);
     let ph = C64::cis(gamma);
     let op_err = op_norm_diff(&target_m, &synth_m, ph);
     if op_err <= eps * (1.0 + 1e-9) {
@@ -1912,37 +1851,6 @@ fn rz_matrix(theta: f64) -> Matrix2 {
         [C64::cis(-theta * 0.5), C64::new(0.0, 0.0)],
         [C64::new(0.0, 0.0), C64::cis(theta * 0.5)],
     ]
-}
-
-fn eval_matrix(gates: &[CTGate]) -> Matrix2 {
-    let mut m: Matrix2 = [
-        [C64::new(1.0, 0.0), C64::new(0.0, 0.0)],
-        [C64::new(0.0, 0.0), C64::new(1.0, 0.0)],
-    ];
-    for &g in gates {
-        let gm = g.to_gate().matrix();
-        m = [
-            [
-                gm[0][0] * m[0][0] + gm[0][1] * m[1][0],
-                gm[0][0] * m[0][1] + gm[0][1] * m[1][1],
-            ],
-            [
-                gm[1][0] * m[0][0] + gm[1][1] * m[1][0],
-                gm[1][0] * m[0][1] + gm[1][1] * m[1][1],
-            ],
-        ];
-    }
-    m
-}
-
-fn exact_phase_rz(theta: f64, gates: &[CTGate]) -> f64 {
-    let target_m = rz_matrix(theta);
-    let synth_m = eval_matrix(gates);
-    let tr = synth_m[0][0].conj() * target_m[0][0]
-        + synth_m[1][0].conj() * target_m[1][0]
-        + synth_m[0][1].conj() * target_m[0][1]
-        + synth_m[1][1].conj() * target_m[1][1];
-    tr.arg()
 }
 
 fn op_norm_diff(a: &Matrix2, b: &Matrix2, phase: C64) -> f64 {
@@ -2018,7 +1926,7 @@ mod tests {
                     .count();
                 total_t += t_cnt;
                 let target_m = rz_matrix(a);
-                let synth_m = eval_matrix(&gates);
+                let synth_m = sequence_matrix(&gates);
                 let err = op_norm_diff(&target_m, &synth_m, C64::cis(gamma));
                 assert!(
                     err <= eps * (1.0 + 1e-9),
@@ -2049,7 +1957,7 @@ mod tests {
             let (gates, gamma) = synthesize_rz_gridsynth(a, eps)
                 .unwrap_or_else(|| panic!("gridsynth edge failed for a={a}, eps={eps}"));
             let target_m = rz_matrix(a);
-            let synth_m = eval_matrix(&gates);
+            let synth_m = sequence_matrix(&gates);
             let err = op_norm_diff(&target_m, &synth_m, C64::cis(gamma));
             assert!(
                 err <= eps * (1.0 + 1e-9),

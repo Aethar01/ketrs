@@ -33,6 +33,7 @@ mod gbs_sampler;
 mod gpu;
 mod hafnian;
 mod hybrid;
+mod linalg;
 mod mixture;
 mod mps;
 mod noise;

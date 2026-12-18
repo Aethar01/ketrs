@@ -88,9 +88,6 @@ impl Mps {
     /// enlarge every bond's left basis with the directions of `H|ψ⟩`,
     /// leaving the state the same and left-canonical with the centre at the
     /// last site. Returns the total number of directions added across all bonds.
-    // The chain needs each site's index as well as its tensor, which is
-    // replaced as the loop goes.
-    #[allow(clippy::needless_range_loop)]
     pub(super) fn expand_left_bases(&mut self, mpo: &Mpo, envs: &Envs) -> Result<usize, Error> {
         if self.symmetry.is_some() {
             return Ok(self.expand_left_symmetric(mpo));
@@ -101,8 +98,8 @@ impl Mps {
         let mut chain = chain(envs)?;
         let mut added = 0;
         let mut added_total = 0;
-        for i in 0..n - 1 {
-            let ket = &self.tensors[i];
+        for (i, slot) in self.tensors[..n - 1].iter_mut().enumerate() {
+            let ket = &*slot;
             let (l, r) = (ket.left + added, ket.right);
             let padded = pad_left(ket, l);
             // Transposed, ψ's orthonormal columns are orthonormal rows.
@@ -124,7 +121,7 @@ impl Mps {
             });
             let expanded = Tensor::from_matrix(expanded.as_ref(), l, r + k);
             chain.advance_left(&expanded)?;
-            self.tensors[i] = expanded;
+            *slot = expanded;
             added = k;
         }
         if added > 0 {
@@ -259,7 +256,7 @@ fn useful(i: usize, n: usize, max_bond: usize) -> usize {
 }
 
 /// `t` with zero rows appended on its left bond, up to `left`.
-fn pad_left(t: &Tensor, left: usize) -> Tensor {
+pub(super) fn pad_left(t: &Tensor, left: usize) -> Tensor {
     let mut data = t.data.clone();
     data.resize(left * 2 * t.right, C64::new(0.0, 0.0));
     Tensor {
@@ -270,17 +267,18 @@ fn pad_left(t: &Tensor, left: usize) -> Tensor {
 }
 
 /// `t` with zero columns appended on its right bond, up to `right`.
-fn pad_right(t: &Tensor, right: usize) -> Tensor {
-    let mut data = vec![C64::new(0.0, 0.0); t.left * 2 * right];
-    for lp in 0..t.left * 2 {
-        data[lp * right..lp * right + t.right]
-            .copy_from_slice(&t.data[lp * t.right..(lp + 1) * t.right]);
-    }
-    Tensor {
+pub(super) fn pad_right(t: &Tensor, right: usize) -> Tensor {
+    let mut out = Tensor {
         left: t.left,
         right,
-        data,
+        data: vec![C64::new(0.0, 0.0); t.left * 2 * right],
+    };
+    for l in 0..t.left {
+        for p in 0..2 {
+            out.row_slice_mut(l, p)[..t.right].copy_from_slice(t.row_slice(l, p));
+        }
     }
+    out
 }
 
 /// Up to `room` orthonormal rows spanning the most of `rows` outside the
