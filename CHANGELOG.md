@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.5.0 (2026-12-18)
+
+### Reliability, Safety & Bug Fixes
+
+- **Core, MPS & Stabilizer correctness:**
+  - Fixed `NaN` validation bypasses in `Channel::from_kraus`, `Channel::amplitude_damping`/`phase_damping`, and `stabilizer::verify_unitary2`.
+  - Fixed `Operator::is_real` returning `false` for real `SparseOperator`s.
+  - Wired `eps` in `QuditMps::enrich_krylov` / `QuditTdvpOptions::gse_eps` as the relative singular-value cutoff on orthogonal Krylov enrichment directions (previously ignored).
+  - Fixed nested Rayon parallelism in `mps/periodic/expand` and `mps/qudit/effective`, and fixed `f64` QR/SVD scratch reuse and Gram EVD ordering in `mps/linalg`.
+  - Fixed premature fixed-point exit in Clifford+T sequence simplification, OpenQASM negative register sizes / parameterized `cu` 4th angle / custom `gate` recursion depth / unterminated lexer tokens, `Circuit::check_block` parameter bounds, `adjoint_gradient` qudit/unitary validation, `trajectory::binomial` zero-weight `NaN`, and empty-sector / zero-shot sampling guards.
+- **GPU & shader build safety:**
+  - Fixed chunk-boundary OOB reads in `GpuStatevector::download_ranges_with`, upfront real-GPU `NoiseModel` validation, zero-probability Kraus guards, pre-reallocation descriptor binding in `GpuStatevector::evolve`, poison-safe `Drop` cleanup, and CV pipeline error propagation.
+  - Fixed incremental shader rebuild tracking in `build.rs` (per-file `cargo:rerun-if-changed`) and parallelized `glslc` compilation; removed 4 duplicate `lanczos.comp` SPIR-V variants and unreachable `cv_perm_16.spv`.
+- **Python bindings & framework bridges:**
+  - Fixed 0-qubit `MPS`/`PeriodicMPS.from_circuit` FFI panics, shift-overflow guards in `Statevector`/`DensityMatrix`, `GpuStatevector` non-contiguous `from_amplitudes` + `__deepcopy__`, `PyGaussianState.symplectic` error formatting, `ketrs.cv` `__module__` metadata on all 16 CV classes, and missing GIL releases (`py.detach`) across `StabilizerState`, `Statevector`, `MPS`, `Operator`, and `QASM`.
+  - Fixed `ketrs.pennylane` 0-wire `PauliSum([])`, complex scalar rejection, SymPy `.expand()` before `free_symbols`, CUDA/grad PyTorch tensors in `QubitUnitary`, 0-D control values, and QNode `device.wires` preservation; fixed `ketrs.jax` state aliasing, JIT `GpuStatevector` guard, and explicit `NotImplementedError` on second-order differentiation; fixed `ketrs.qiskit` parametric control-flow blocks.
+  - Added NumPy array support directly in `Circuit.{cunitary, multi_controlled, unitary2}` and Python sequence support in `Statevector.from_amplitudes`.
+
+### Maintainability & Performance
+
+- **Architecture & deduplication:**
+  - Decomposed monolithic source files into cohesive submodule trees (`cv/{window,fock,hybrid,hafnian}`, `mps/periodic/{window,transfer}`, `mps/qudit`, `scalar`, `qasm`, `optimize/passes`, and `ketrs-py/src/cv`), eliminated all `too_many_arguments` / `type_complexity` / `needless_range_loop` / `large_enum_variant` suppressions in `ketrs`, and consolidated shared Krylov/MGS, SplitMix64/shot fan-out (`util.rs`), CV Cholesky (`cv/linalg.rs`), homodyne/heterodyne grid sampling, `PushBuf` (eliminating all 5 `unsafe` push-constant casts in `cv/gpu.rs`), GLSL workgroup reductions, `ketrs-py/src/numpy_ext.rs`, and `python/ketrs/_autodiff.py`.
+  - Boxed `Matrix4` in `Operation::Unitary2` (shrinking `Operation` from 280 B to 112 B) and added stack-backed `Operation::qubits_iter()`, speeding up `Level3` circuit optimization by ~30–49%.
+  - Consolidated 21 Rust integration test binaries into 2 harness crates (`tests/integration` and `tests/gpu`), tightened `[workspace.lints]` (`unsafe_op_in_unsafe_fn`, `unreachable_pub`, `undocumented_unsafe_blocks`, `redundant_clone`, `large_enum_variant`), and added `--no-default-features` Rust CI + `ruff` lint/format CI.
+
+### Breaking Changes
+
+- **Rust:**
+  - `Operation::Unitary2` now stores `matrix: Box<Matrix4>`.
+  - Added `#[non_exhaustive]` to `Error`, `Gate`, `Expr`, `Instruction`, `QuditRotationKind`, `cv::CvBackend`, `cv::CvState`, and `cv::HybridOp`.
+  - Aligned `cv::HybridState::measure_homodyne` argument order to `(mode, phi, rng)` matching all other Rust CV state engines.
+- **Python:**
+  - Changed `SparseOperator.is_real` and `truncation_error` on CV/hybrid states (`FockState`, `FockDensityMatrix`, `GpuFockState`, `BosonicMps`, `HybridState`) from methods to `@property` getters (matching `Operator.is_real`, `MPS.is_real`, and `MPS.truncation_error`).
+  - Mapped `Error::Gpu` and `Error::NotConverged` to `RuntimeError` instead of `ValueError`.
+  - Aligned `StabilizerState.sample` dtype to `uintp` (matching all other discrete engines) and `MPS.product_state` default `cutoff` to `1e-14`.
+  - Bumped optional `ketrs[jax]` floor to `jax>=0.4.35` (required by `vmap_method="expand_dims"`).
+
 ## 0.4.0 (2026-12-16)
 
 ### Stabilizer / Clifford Engine (`StabilizerState`)
