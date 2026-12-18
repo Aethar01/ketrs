@@ -9,3 +9,12 @@ todo.md
 /site
 python/ketrs/libMoltenVK.dylib
 python/ketrs/LICENSE-MoltenVK
+*.pyd
+*.dylib
+*.dll
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
