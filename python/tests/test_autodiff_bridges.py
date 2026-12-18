@@ -5,10 +5,9 @@ ketrs.pennylane / ketrs.jax / ketrs.torch / ketrs.qiskit bridges.
 
 from __future__ import annotations
 
+import ketrs
 import numpy as np
 import pytest
-
-import ketrs
 from ketrs.pennylane import from_pennylane, pauli_sum_from_pennylane
 
 
@@ -57,7 +56,9 @@ def test_multi_parameter_arithmetic_and_properties():
     p0, p1 = c2.parameters(2)
     c2.ry(p0, 0).cx(0, 1).rz(p1, 1)
     v_arr, g_arr = sv.expectation_gradient(c2, np.array([0.3, -0.5]), "ZZ")
-    v_lst, g_lst = sv.expectation_gradient(c2, [np.float64(0.3), np.float64(-0.5)], "ZZ")
+    v_lst, g_lst = sv.expectation_gradient(
+        c2, [np.float64(0.3), np.float64(-0.5)], "ZZ"
+    )
     assert v_lst == pytest.approx(v_arr, abs=1e-12)
     np.testing.assert_allclose(g_lst, g_arr, atol=1e-12)
 
@@ -97,8 +98,12 @@ def test_uniform_gradients_statevector_and_mps():
     for eng in (sv_b, dm_b, mps_b):
         pair = eng.expectation([h0, h1])
         assert pair.shape == (2,)
-        np.testing.assert_allclose(pair, [sv_b.expectation(h0), sv_b.expectation(h1)], atol=1e-11)
-    np.testing.assert_allclose(stab.expectation(["ZZI", "IZZ", "XXX"]), [1.0, 1.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(
+            pair, [sv_b.expectation(h0), sv_b.expectation(h1)], atol=1e-11
+        )
+    np.testing.assert_allclose(
+        stab.expectation(["ZZI", "IZZ", "XXX"]), [1.0, 1.0, 1.0], atol=1e-12
+    )
 
     # Unified expectation_gradient: all 4 (1D|2D) x (single|list) combinations!
     v_sv, g_sv = sv.expectation_gradient(circ, params, h0)
@@ -146,10 +151,9 @@ def test_uniform_gradients_statevector_and_mps():
 
 
 def test_qiskit_multi_parameter_linear_expression():
+    from ketrs.qiskit import from_qiskit
     from qiskit import QuantumCircuit
     from qiskit.circuit import Parameter as QParam
-
-    from ketrs.qiskit import from_qiskit
 
     a, b = QParam("a"), QParam("b")
     qc = QuantumCircuit(2)
@@ -169,8 +173,18 @@ def test_qiskit_multi_parameter_linear_expression():
 # --- Lightweight PennyLane duck-type fakes so ketrs.pennylane is tested
 #     even when pennylane isn't installed in the dev venv. ---
 
+
 class _FakeOp:
-    def __init__(self, name, wires, parameters=(), hyperparameters=None, base=None, control_wires=None, control_values=None):
+    def __init__(
+        self,
+        name,
+        wires,
+        parameters=(),
+        hyperparameters=None,
+        base=None,
+        control_wires=None,
+        control_values=None,
+    ):
         self.name = name
         self.wires = list(wires)
         self.parameters = list(parameters)
@@ -185,7 +199,9 @@ class _FakeOp:
 
 class Adjoint(_FakeOp):
     def __init__(self, base):
-        super().__init__(f"Adjoint({base.name})", base.wires, base.parameters, base=base)
+        super().__init__(
+            f"Adjoint({base.name})", base.wires, base.parameters, base=base
+        )
 
 
 class Controlled(_FakeOp):
@@ -238,9 +254,13 @@ def test_from_pennylane_and_observable_conversion():
             _FakeOp("Hadamard", ["a"]),
             _FakeOp("CNOT", ["a", "b"]),
             _FakeOp("Rot", ["b"], [0.2, 0.5, -0.3]),
-            _FakeOp("PauliRot", ["a", "b"], [0.4], hyperparameters={"pauli_word": "XZ"}),
+            _FakeOp(
+                "PauliRot", ["a", "b"], [0.4], hyperparameters={"pauli_word": "XZ"}
+            ),
             Adjoint(_FakeOp("T", ["a"])),
-            Controlled(_FakeOp("RY", ["b"], [0.6]), control_wires=["a"], control_values=[0]),
+            Controlled(
+                _FakeOp("RY", ["b"], [0.6]), control_wires=["a"], control_values=[0]
+            ),
         ],
         wires=["a", "b"],
     )
@@ -273,7 +293,9 @@ def test_from_pennylane_and_observable_conversion():
     )
     int_circ = from_pennylane(int_tape)
     z2 = pauli_sum_from_pennylane(_FakeOp("PauliZ", [2]))
-    assert ketrs.Statevector.from_circuit(int_circ).expectation(z2) == pytest.approx(-1.0)
+    assert ketrs.Statevector.from_circuit(int_circ).expectation(z2) == pytest.approx(
+        -1.0
+    )
 
     # Non-integer observable wires require explicit `wires=`.
     with pytest.raises(ValueError, match="wires="):
@@ -288,8 +310,12 @@ def test_from_pennylane_and_observable_conversion():
         from_pennylane([_FakeOp("ResetError", [0], [0.1, 0.2])])
 
     # control_values handles bitstrings ("01") and numpy bool/int arrays.
-    mcx_str = _FakeOp("MultiControlledX", [0, 1, 2], hyperparameters={"control_values": "01"})
-    mcx_arr = _FakeOp("MultiControlledX", [0, 1, 2], control_values=np.array([False, True]))
+    mcx_str = _FakeOp(
+        "MultiControlledX", [0, 1, 2], hyperparameters={"control_values": "01"}
+    )
+    mcx_arr = _FakeOp(
+        "MultiControlledX", [0, 1, 2], control_values=np.array([False, True])
+    )
     c_str = from_pennylane([_FakeOp("PauliX", [1]), mcx_str], wires=[0, 1, 2])
     c_arr = from_pennylane([_FakeOp("PauliX", [1]), mcx_arr], wires=[0, 1, 2])
     np.testing.assert_allclose(
@@ -297,11 +323,15 @@ def test_from_pennylane_and_observable_conversion():
         ketrs.Statevector.from_circuit(c_arr).amplitudes(),
         atol=1e-12,
     )
-    assert ketrs.Statevector.from_circuit(c_str).expectation("ZII") == pytest.approx(-1.0)
+    assert ketrs.Statevector.from_circuit(c_str).expectation("ZII") == pytest.approx(
+        -1.0
+    )
 
     # PauliRot word/wire length mismatch raises ValueError.
     with pytest.raises(ValueError, match="length"):
-        from_pennylane([_FakeOp("PauliRot", [0, 1], [0.5], hyperparameters={"pauli_word": "X"})])
+        from_pennylane(
+            [_FakeOp("PauliRot", [0, 1], [0.5], hyperparameters={"pauli_word": "X"})]
+        )
 
 
 def test_from_pennylane_parametric_conversion():
@@ -327,13 +357,17 @@ def test_from_pennylane_parametric_conversion():
     )
     val, grad = ketrs.Statevector(2).expectation_gradient(pcirc, vals, "ZZ")
     assert grad.shape == (3,)
-    assert val == pytest.approx(ketrs.Statevector.from_circuit(bound_ref).expectation("ZZ"), abs=1e-12)
+    assert val == pytest.approx(
+        ketrs.Statevector.from_circuit(bound_ref).expectation("ZZ"), abs=1e-12
+    )
 
     # 2. Auto mode preserves requires_grad=True scalars and ketrs.Parameter expressions.
     class _TrainableScalar:
         requires_grad = True
+
         def __init__(self, v):
             self._v = float(v)
+
         def __array__(self, dtype=None):
             return np.asarray(self._v, dtype=dtype)
 
@@ -365,7 +399,9 @@ def test_from_pennylane_parametric_conversion():
         wires=[0, 1],
     )
     assert sym_circ.n_parameters == 2
-    ref_sym = ketrs.Circuit(2).ry(2.0 * 0.4 - 0.5 * (-0.7) + 0.1, 0).cx(0, 1).rz(0.4 - 0.7, 1)
+    ref_sym = (
+        ketrs.Circuit(2).ry(2.0 * 0.4 - 0.5 * (-0.7) + 0.1, 0).cx(0, 1).rz(0.4 - 0.7, 1)
+    )
     np.testing.assert_allclose(
         ketrs.Statevector.from_circuit(sym_circ.bind([0.4, -0.7])).amplitudes(),
         ketrs.Statevector.from_circuit(ref_sym).amplitudes(),
@@ -394,6 +430,7 @@ def test_from_pennylane_parametric_conversion():
 
     # 6. _ParamBox / _ParamArray support left-hand NumPy scaling without ufunc hijacking.
     from ketrs.pennylane import _ParamArray, _ParamBox
+
     pa = _ParamArray(np.array([_ParamBox(a), _ParamBox(b)], dtype=object))
     scaled = np.array([2.0, -3.0]) * pa
     assert isinstance(scaled, _ParamArray)

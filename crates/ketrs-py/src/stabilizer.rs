@@ -1,12 +1,13 @@
 //! Python bindings for [`StabilizerState`].
 
 use super::{
-    Observable, ObservableInput, PyCircuit, PyStatevector, State, clbit_string_counts, pick_rng,
-    rng_from_seed, to_py_err,
+    IntoPyResult, Observable, ObservableInput, PyCircuit, PyStatevector, State, copy_rng, pick_rng,
+    rng_from_seed, sample_counts_dict, to_py_err,
 };
 use crate::density::PyNoiseModel;
 use ketrs::StabilizerState;
 use numpy::PyArray1;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rand::rngs::StdRng;
@@ -28,9 +29,9 @@ impl PyStabilizerState {
     /// Create the `|0…0⟩` stabilizer state on `n_qubits` qubits.
     #[new]
     #[pyo3(signature = (n_qubits, seed=None))]
-    fn new(n_qubits: usize, seed: Option<u64>) -> Self {
+    fn new(py: Python<'_>, n_qubits: usize, seed: Option<u64>) -> Self {
         PyStabilizerState {
-            inner: StabilizerState::zero(n_qubits),
+            inner: py.detach(|| StabilizerState::zero(n_qubits)),
             rng: rng_from_seed(seed),
         }
     }
@@ -72,23 +73,20 @@ impl PyStabilizerState {
 
     /// Independent copy of this stabilizer state.
     #[pyo3(signature = (seed=None))]
-    fn copy(&self, seed: Option<u64>) -> Self {
-        let rng = match seed {
-            Some(s) => rng_from_seed(Some(s)),
-            None => self.rng.clone(),
-        };
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         PyStabilizerState {
-            inner: self.inner.clone(),
-            rng,
+            inner: py.detach(|| self.inner.clone()),
+            rng: copy_rng(&self.rng, seed),
         }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy(None)
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy(None)
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
+        self.copy(py, None)
     }
 
     /// Apply a bound Clifford `circuit` in place, optionally with Pauli
@@ -123,24 +121,27 @@ impl PyStabilizerState {
 
     /// Measure `qubit` in the computational basis, collapsing in place. Returns `0` or `1`.
     #[pyo3(signature = (qubit, seed=None))]
-    fn measure(&mut self, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+    fn measure(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<usize> {
+        let Self { inner, rng } = self;
         let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let one = self.inner.measure(qubit, rng).map_err(to_py_err)?;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let one = py.detach(|| inner.measure(qubit, r)).map_err(to_py_err)?;
         Ok(usize::from(one))
     }
 
     /// Reset `qubit` to `|0⟩`.
     #[pyo3(signature = (qubit, seed=None))]
-    fn reset(&mut self, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+    fn reset(&mut self, py: Python<'_>, qubit: usize, seed: Option<u64>) -> PyResult<()> {
+        let Self { inner, rng } = self;
         let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        self.inner.reset(qubit, rng).map_err(to_py_err)
+        let r = pick_rng(rng, seed, &mut local_rng);
+        py.detach(|| inner.reset(qubit, r)).map_err(to_py_err)
     }
 
     /// Exact probability of measuring `1` on `qubit` (`0.0`, `0.5`, or `1.0`).
-    fn probability_one(&self, qubit: usize) -> PyResult<f64> {
-        self.inner.probability_one(qubit).map_err(to_py_err)
+    fn probability_one(&self, py: Python<'_>, qubit: usize) -> PyResult<f64> {
+        py.detach(|| self.inner.probability_one(qubit))
+            .map_err(to_py_err)
     }
 
     /// Exact expectation value `⟨ψ|H|ψ⟩` for a single observable (`float`) or
@@ -165,13 +166,13 @@ impl PyStabilizerState {
     }
 
     /// The `n` signed stabilizer generators (qubit 0 rightmost).
-    fn stabilizers(&self) -> Vec<String> {
-        self.inner.stabilizers()
+    fn stabilizers(&self, py: Python<'_>) -> Vec<String> {
+        py.detach(|| self.inner.stabilizers())
     }
 
     /// The `n` signed destabilizer generators (qubit 0 rightmost).
-    fn destabilizers(&self) -> Vec<String> {
-        self.inner.destabilizers()
+    fn destabilizers(&self, py: Python<'_>) -> Vec<String> {
+        py.detach(|| self.inner.destabilizers())
     }
 
     /// Convert to an exact `Statevector` (up to global phase; `n_qubits <= 24`).
@@ -181,24 +182,30 @@ impl PyStabilizerState {
         Ok(PyStatevector::wrap(State::Complex(sv), self.rng.clone()))
     }
 
-    /// Draw `shots` computational-basis bitstring indices (`n_qubits <= 64`).
+    /// Draw `shots` computational-basis bitstring indices (`n_qubits <= usize::BITS`).
     #[pyo3(signature = (shots, seed=None))]
     fn sample<'py>(
         &mut self,
         py: Python<'py>,
         shots: usize,
         seed: Option<u64>,
-    ) -> PyResult<Bound<'py, PyArray1<u64>>> {
-        let mut local_rng;
-        let rng = match seed {
-            Some(s) => {
-                local_rng = rng_from_seed(Some(s));
-                &mut local_rng
-            }
-            None => &mut self.rng,
-        };
-        let state = &self.inner;
-        let samples = py.detach(|| state.sample(shots, rng)).map_err(to_py_err)?;
+    ) -> PyResult<Bound<'py, PyArray1<usize>>> {
+        if self.inner.n_qubits() > usize::BITS as usize {
+            return Err(PyValueError::new_err(format!(
+                "sampling is limited to {} qubits",
+                usize::BITS
+            )));
+        }
+        let Self { inner, rng } = self;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let samples = py
+            .detach(|| {
+                inner
+                    .sample(shots, r)
+                    .map(|v| v.into_iter().map(|x| x as usize).collect::<Vec<usize>>())
+            })
+            .py_err()?;
         Ok(PyArray1::from_vec(py, samples))
     }
 
@@ -212,13 +219,8 @@ impl PyStabilizerState {
         shots: usize,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let state = &self.inner;
-        let counts = py
-            .detach(|| state.sample_counts(shots, rng))
-            .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        let Self { inner, rng } = self;
+        sample_counts_dict(py, rng, seed, |r| inner.sample_counts(shots, r))
     }
 
     /// Run `circuit` `shots` times from this state (unchanged), optionally with
@@ -233,18 +235,13 @@ impl PyStabilizerState {
         noise: Option<PyRef<'_, PyNoiseModel>>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let state = &self.inner;
-        let circ = &circuit.inner;
+        let Self { inner, rng } = self;
+        let (state, circ) = (&*inner, &circuit.inner);
         let noise_ref = noise.as_ref().map(|n| &n.inner);
-        let counts = py
-            .detach(|| match noise_ref {
-                Some(nm) => state.sample_noisy(circ, nm, shots, rng),
-                None => state.sample_circuit(circ, shots, rng),
-            })
-            .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        sample_counts_dict(py, rng, seed, |r| match noise_ref {
+            Some(nm) => state.sample_noisy(circ, nm, shots, r),
+            None => state.sample_circuit(circ, shots, r),
+        })
     }
 
     fn __repr__(&self) -> String {

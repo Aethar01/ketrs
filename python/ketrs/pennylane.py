@@ -9,10 +9,10 @@ Wire ordering: each PennyLane wire ``wires[i]`` maps to ketrs qubit ``i``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import sys
-from typing import Any, Literal
 import warnings
+from collections.abc import Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -83,10 +83,14 @@ class _ParamBox:
             return other
         arr = np.asarray(other)
         if arr.ndim > 0:
-            raise TypeError("cannot combine scalar _ParamBox with non-scalar array directly")
+            raise TypeError(
+                "cannot combine scalar _ParamBox with non-scalar array directly"
+            )
         return float(arr.astype(np.float64).item())
 
-    def _binop_maybe_array(self, other: Any, scalar_fn, array_fn) -> _ParamBox | _ParamArray:
+    def _binop_maybe_array(
+        self, other: Any, scalar_fn, array_fn
+    ) -> _ParamBox | _ParamArray:
         if isinstance(other, _ParamArray):
             return array_fn(other)
         if isinstance(other, np.ndarray) and other.ndim > 0:
@@ -116,21 +120,47 @@ class _ParamBox:
             other, lambda x: _ParamBox(x - self.expr), lambda a: a.__sub__(self)
         )
 
+    @staticmethod
+    def _require_scalar_factor(x: Parameter | float, op: str) -> float:
+        if isinstance(x, Parameter):
+            raise TypeError(
+                f"{op} of symbolic parameters is not affine; ketrs supports affine parameter expressions only"
+            )
+        return float(x)
+
     def __mul__(self, other: Any) -> _ParamBox | _ParamArray:
         return self._binop_maybe_array(
-            other, lambda x: _ParamBox(self.expr * x), lambda a: a.__rmul__(self)
+            other,
+            lambda x: _ParamBox(
+                self.expr * self._require_scalar_factor(x, "multiplication")
+            ),
+            lambda a: a.__rmul__(self),
         )
 
     def __rmul__(self, other: Any) -> _ParamBox | _ParamArray:
         return self._binop_maybe_array(
-            other, lambda x: _ParamBox(x * self.expr), lambda a: a.__mul__(self)
+            other,
+            lambda x: _ParamBox(
+                self._require_scalar_factor(x, "multiplication") * self.expr
+            ),
+            lambda a: a.__mul__(self),
         )
 
     def __truediv__(self, other: Any) -> _ParamBox | _ParamArray:
         return self._binop_maybe_array(
             other,
-            lambda x: _ParamBox(self.expr / float(x)),
-            lambda _a: (_ for _ in ()).throw(TypeError("division by symbolic parameter is not affine")),
+            lambda x: _ParamBox(self.expr / self._require_scalar_factor(x, "division")),
+            lambda _a: (_ for _ in ()).throw(
+                TypeError(
+                    "division by symbolic parameter is not affine; ketrs supports affine parameter expressions only"
+                )
+            ),
+        )
+
+    def __rtruediv__(self, other: Any) -> _ParamBox:
+        _ = other
+        raise TypeError(
+            "division by symbolic parameter is not affine; ketrs supports affine parameter expressions only"
         )
 
     def __neg__(self) -> _ParamBox:
@@ -171,7 +201,8 @@ class _ParamArray:
     def copy(self) -> _ParamArray:
         return _ParamArray(self._arr.copy())
 
-    def astype(self, _dtype: Any, copy: bool = True) -> _ParamArray:
+    def astype(self, dtype: Any, copy: bool = True) -> _ParamArray:
+        _ = dtype
         return self.copy() if copy else self
 
     def __len__(self) -> int:
@@ -229,6 +260,9 @@ class _ParamArray:
     def __truediv__(self, other: Any) -> Any:
         return self._binop(other, lambda a, b: a / b)
 
+    def __rtruediv__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: b / a)
+
     def __neg__(self) -> _ParamArray:
         return _ParamArray(-self._arr)
 
@@ -243,7 +277,9 @@ def _wire_list(wires: Any) -> list[Any]:
 
 
 def _is_sympy_expr(val: Any) -> bool:
-    return hasattr(val, "free_symbols") and hasattr(val, "diff") and hasattr(val, "subs")
+    return (
+        hasattr(val, "free_symbols") and hasattr(val, "diff") and hasattr(val, "subs")
+    )
 
 
 def _is_trainable_value(val: Any) -> bool:
@@ -312,10 +348,14 @@ def _symbolize_arg(
             boxes[i] = _ParamBox(p)
         return _ParamArray(boxes.reshape(arr.shape))
     if isinstance(val, list):
-        return [_symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state) for v in val]
+        return [
+            _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state)
+            for v in val
+        ]
     if isinstance(val, tuple):
         return tuple(
-            _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state) for v in val
+            _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state)
+            for v in val
         )
     return val
 
@@ -355,8 +395,8 @@ def _get_pennylane_queuing_candidates(source: Any = None) -> list[tuple[Any, Any
             ts_cls = getattr(getattr(qml, "tape", None), "QuantumScript", None)
             if q_cls is not None:
                 out.append((q_cls, ts_cls))
-        except Exception:
-            pass
+        except ImportError:
+            continue
     return out
 
 
@@ -379,7 +419,8 @@ def _trace_callable_symbolically(
     alloc_circ = Circuit(1)
     state = {"did_symbolize": False}
     sym_args = tuple(
-        _symbolize_arg(a, alloc_circ, all_numeric=all_numeric, state=state) for a in args
+        _symbolize_arg(a, alloc_circ, all_numeric=all_numeric, state=state)
+        for a in args
     )
     sym_kwargs = {
         k: _symbolize_arg(v, alloc_circ, all_numeric=all_numeric, state=state)
@@ -388,6 +429,10 @@ def _trace_callable_symbolically(
     if not state["did_symbolize"]:
         return None
 
+    dev = getattr(source, "device", None)
+    dev_wires_raw = getattr(dev, "wires", None)
+    dev_wires = _wire_list(dev_wires_raw) if dev_wires_raw is not None else []
+
     last_res: tuple[list[Any], list[Any], int] | None = None
     for q_cls, ts_cls in candidates:
         with q_cls() as q:
@@ -395,10 +440,19 @@ def _trace_callable_symbolically(
         if ts_cls is not None and hasattr(ts_cls, "from_queue"):
             tape = ts_cls.from_queue(q)
             ops = list(tape.operations)
-            wires = _wire_list(tape.wires) if hasattr(tape, "wires") else _infer_wires(ops)
+            op_wires = (
+                _wire_list(tape.wires) if hasattr(tape, "wires") else _infer_wires(ops)
+            )
         else:
             ops = [op for op in q.queue if not _is_measurement_process(op)]
-            wires = _infer_wires(ops)
+            op_wires = _infer_wires(ops)
+        if dev_wires:
+            wires = list(dev_wires)
+            for w in op_wires:
+                if w not in wires:
+                    wires.append(w)
+        else:
+            wires = op_wires
         last_res = (ops, wires, alloc_circ.n_parameters)
         if ops:
             return last_res
@@ -431,7 +485,9 @@ def _extract_operations(
     kwargs = kwargs or {}
     if hasattr(source, "operations"):
         ops = list(source.operations)
-        wires = _wire_list(source.wires) if hasattr(source, "wires") else _infer_wires(ops)
+        wires = (
+            _wire_list(source.wires) if hasattr(source, "wires") else _infer_wires(ops)
+        )
         return ops, wires
     if callable(source):
         # Prefer PennyLane >= 0.37 / 2.0 workflow.construct_tape for QNodes.
@@ -445,7 +501,7 @@ def _extract_operations(
                     construct_tape = getattr(
                         getattr(qml, "workflow", None), "construct_tape", None
                     )
-                except Exception:
+                except ImportError:
                     construct_tape = None
                 if construct_tape is not None:
                     tape = construct_tape(source)(*args, **kwargs)
@@ -484,7 +540,9 @@ def _is_nonneg_int(w: Any) -> bool:
     return isinstance(w, (int, np.integer)) and not isinstance(w, bool) and int(w) >= 0
 
 
-def _default_wire_order(inferred: list[Any], *, require_explicit_non_int: bool) -> list[Any]:
+def _default_wire_order(
+    inferred: list[Any], *, require_explicit_non_int: bool
+) -> list[Any]:
     if not inferred:
         return []
     if all(_is_nonneg_int(w) for w in inferred):
@@ -518,8 +576,7 @@ def _max_existing_param_index(ops: Sequence[Any]) -> int:
             val = val.expr
         if isinstance(val, Parameter):
             for idx, _ in val.terms:
-                if idx > max_idx:
-                    max_idx = idx
+                max_idx = max(max_idx, idx)
         elif isinstance(val, _ParamArray):
             for item in val._arr.flat:
                 _visit_val(item)
@@ -539,7 +596,15 @@ def _max_existing_param_index(ops: Sequence[Any]) -> int:
 def _scalar(val: Any) -> float:
     if hasattr(val, "detach"):
         val = val.detach().cpu().numpy()
-    return float(np.asarray(val, dtype=np.float64).item())
+    arr = np.asarray(val)
+    if arr.ndim != 0:
+        arr = arr.reshape(())
+    item = arr.item()
+    if isinstance(item, (complex, np.complexfloating)):
+        if abs(item.imag) > 1e-12:
+            raise ValueError(f"expected real scalar, got complex value {item!r}")
+        return float(item.real)
+    return float(item)
 
 
 def _sympy_real_float(expr: Any) -> float:
@@ -566,23 +631,29 @@ def _angle(
     """Convert a PennyLane gate angle into a float or affine ``ketrs.Parameter``."""
     if isinstance(val, _ParamBox):
         if param_mode == "none":
-            raise ValueError("cannot bind symbolic ketrs.Parameter with parametric=False")
+            raise ValueError(
+                "cannot bind symbolic ketrs.Parameter with parametric=False"
+            )
         _ensure_param_capacity(circ, val.expr)
         return val.expr
     if isinstance(val, Parameter):
         if param_mode == "none":
-            raise ValueError("cannot bind symbolic ketrs.Parameter with parametric=False")
+            raise ValueError(
+                "cannot bind symbolic ketrs.Parameter with parametric=False"
+            )
         _ensure_param_capacity(circ, val)
         return val
     # SymPy-style symbolic expressions: convert any affine expression (including
     # symbolic constants like `pi * x + sqrt(2)`) to affine ketrs.Parameters.
     if _is_sympy_expr(val):
-        free = sorted(val.free_symbols, key=lambda s: str(s))
-        if not free:
-            return _sympy_real_float(val)
-        if param_mode == "none":
-            raise ValueError(f"cannot bind symbolic expression {val!r} with parametric=False")
         expanded = val.expand() if hasattr(val, "expand") else val
+        free = sorted(getattr(expanded, "free_symbols", ()), key=lambda s: str(s))
+        if not free:
+            return _sympy_real_float(expanded)
+        if param_mode == "none":
+            raise ValueError(
+                f"cannot bind symbolic expression {val!r} with parametric=False"
+            )
         const_expr = expanded.subs({s: 0 for s in free})
         if const_expr.free_symbols:
             raise TypeError(
@@ -602,7 +673,11 @@ def _angle(
             if sym not in sym_map:
                 sym_map[sym] = circ.parameter()
             acc = acc + sym_map[sym] * cf
-        residual = (expanded - reconstructed).simplify() if hasattr(expanded, "simplify") else (expanded - reconstructed)
+        residual = (
+            (expanded - reconstructed).simplify()
+            if hasattr(expanded, "simplify")
+            else (expanded - reconstructed)
+        )
         if residual != 0:
             raise TypeError(
                 f"nonlinear symbolic angle {val!r} is not supported; ketrs supports affine parameter expressions"
@@ -619,13 +694,19 @@ def _normalize_control_values(raw: Any, n_controls: int) -> list[bool]:
     """Normalize PennyLane ``control_values`` (None, bool/int, bitstring, list, or ndarray)."""
     if raw is None:
         return [True] * n_controls
+    if isinstance(raw, np.ndarray) and raw.ndim == 0:
+        raw = raw.item()
     if isinstance(raw, str):
         if len(raw) != n_controls or any(ch not in ("0", "1") for ch in raw):
-            raise ValueError(f"invalid control_values bitstring {raw!r} for {n_controls} controls")
+            raise ValueError(
+                f"invalid control_values bitstring {raw!r} for {n_controls} controls"
+            )
         return [ch == "1" for ch in raw]
     if isinstance(raw, (bool, int, np.bool_, np.integer)):
         if n_controls != 1:
-            raise ValueError(f"scalar control_values {raw!r} does not match {n_controls} controls")
+            raise ValueError(
+                f"scalar control_values {raw!r} does not match {n_controls} controls"
+            )
         return [bool(raw)]
     vals = list(raw)
     if len(vals) != n_controls:
@@ -668,13 +749,16 @@ def _append_op(
             if sub.n_parameters > circ.n_parameters:
                 circ.parameters(sub.n_parameters - circ.n_parameters)
             if not sub.is_unitary:
-                raise ValueError(f"cannot take Adjoint of non-unitary PennyLane operation {name!r}")
+                raise ValueError(
+                    f"cannot take Adjoint of non-unitary PennyLane operation {name!r}"
+                )
             circ.extend(sub.inverse())
             return
 
     # Controlled wrapper: delegate to Circuit.control with optional 0-control X wrappers.
     if (
-        type(op).__name__ in ("Controlled", "ControlledOp", "Controlled2", "ControlledOp2")
+        type(op).__name__
+        in ("Controlled", "ControlledOp", "Controlled2", "ControlledOp2")
         and hasattr(op, "base")
         and hasattr(op, "control_wires")
     ):
@@ -755,7 +839,10 @@ def _append_op(
         return
 
     if name == "QubitUnitary" and len(params) == 1 and len(wires) in (1, 2):
-        mat = np.asarray(params[0], dtype=complex)
+        raw_mat = params[0]
+        if hasattr(raw_mat, "detach"):
+            raw_mat = raw_mat.detach().cpu().numpy()
+        mat = np.asarray(raw_mat, dtype=complex)
         if len(wires) == 1:
             circ.unitary(mat.tolist(), wires[0])
         else:
@@ -777,7 +864,9 @@ def _append_op(
                 _append_op(circ, sub_op, wire_map, param_mode, sym_map)
             return
 
-    raise NotImplementedError(f"unsupported PennyLane operation {name!r} on wires {wires}")
+    raise NotImplementedError(
+        f"unsupported PennyLane operation {name!r} on wires {wires}"
+    )
 
 
 def from_pennylane(
@@ -818,12 +907,18 @@ def from_pennylane(
           ``ValueError`` if symbolic parameters with no numeric value appear).
     """
     if parametric not in ("auto", True, False):
-        raise ValueError(f"parametric must be 'auto', True, or False, got {parametric!r}")
+        raise ValueError(
+            f"parametric must be 'auto', True, or False, got {parametric!r}"
+        )
     kwargs = kwargs or {}
 
     prealloc_params = 0
     traced_symbolically = False
-    if callable(source) and not hasattr(source, "operations") and parametric is not False:
+    if (
+        callable(source)
+        and not hasattr(source, "operations")
+        and parametric is not False
+    ):
         want_symbolic = (
             parametric is True
             or any(_is_trainable_value(a) for a in args)
@@ -992,8 +1087,6 @@ def pauli_sum_from_pennylane(
     else:
         wire_order = list(wires)
     n = len(wire_order)
-    if n == 0:
-        return PauliSum()
     wire_map = {w: i for i, w in enumerate(wire_order)}
     pairs: list[tuple[str, float]] = []
     for coeff, mapping in terms:

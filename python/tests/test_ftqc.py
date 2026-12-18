@@ -1,11 +1,8 @@
 """Tests for automatic repeat subroutines, resource estimation, and Clifford+T synthesis."""
 
-import math
+import ketrs
 import numpy as np
 import pytest
-
-import ketrs
-
 
 ALLOWED_CLIFFORD_T = {"h", "s", "sdg", "t", "tdg", "x", "y", "z", "cx"}
 

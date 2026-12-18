@@ -2,9 +2,9 @@
 
 use super::density::PyNoiseModel;
 use super::{
-    Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State, clbit_string_counts,
-    extract_params_input, grads_to_array3, is_writeable, matrix_to_array2, maybe_lower_circuit,
-    pick_rng, rng_from_seed, to_py_err,
+    IntoPyResult, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State,
+    copy_rng, extract_params_input, grads_to_array3, is_writeable, matrix_to_array2,
+    maybe_lower_circuit, pick_rng, rng_from_seed, sample_counts_dict, to_py_err,
 };
 use ketrs::{
     Circuit, Complex32 as C32, Complex64 as C64, GpuContext, GpuPrecision, GpuStatevector, PauliSum,
@@ -138,13 +138,10 @@ impl PyGpuStatevector {
     ) -> PyResult<Self> {
         let ctx = py.detach(context)?;
         if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C64>>() {
-            let amps: Cow<'_, [C64]> = {
-                let slice = arr.as_slice()?;
-                if is_writeable(&arr) {
-                    Cow::Owned(slice.to_vec())
-                } else {
-                    Cow::Borrowed(slice)
-                }
+            let amps: Cow<'_, [C64]> = match arr.as_slice() {
+                Ok(slice) if !is_writeable(&arr) => Cow::Borrowed(slice),
+                Ok(slice) => Cow::Owned(slice.to_vec()),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
             };
             let prec = precision(&ctx, dtype)?;
             let inner = py
@@ -156,17 +153,23 @@ impl PyGpuStatevector {
             });
         }
         if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C32>>() {
-            let amps: Vec<C64> = arr
-                .as_slice()?
-                .iter()
-                .map(|c| C64::new(c.re as f64, c.im as f64))
-                .collect();
+            let raw: Cow<'_, [C32]> = match arr.as_slice() {
+                Ok(slice) if !is_writeable(&arr) => Cow::Borrowed(slice),
+                Ok(slice) => Cow::Owned(slice.to_vec()),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            };
             let prec = match dtype {
                 None => GpuPrecision::Single,
                 Some(_) => precision(&ctx, dtype)?,
             };
             let inner = py
-                .detach(|| GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, prec))
+                .detach(|| {
+                    let amps: Vec<C64> = raw
+                        .iter()
+                        .map(|c| C64::new(c.re as f64, c.im as f64))
+                        .collect();
+                    GpuStatevector::from_amplitudes_with_precision(&ctx, &amps, prec)
+                })
                 .map_err(to_py_err)?;
             return Ok(PyGpuStatevector {
                 inner,
@@ -174,13 +177,10 @@ impl PyGpuStatevector {
             });
         }
         if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f64>>() {
-            let amps: Cow<'_, [f64]> = {
-                let slice = arr.as_slice()?;
-                if is_writeable(&arr) {
-                    Cow::Owned(slice.to_vec())
-                } else {
-                    Cow::Borrowed(slice)
-                }
+            let amps: Cow<'_, [f64]> = match arr.as_slice() {
+                Ok(slice) if !is_writeable(&arr) => Cow::Borrowed(slice),
+                Ok(slice) => Cow::Owned(slice.to_vec()),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
             };
             let prec = match dtype {
                 None if ctx.supports_f64() => GpuPrecision::RealDouble,
@@ -196,13 +196,20 @@ impl PyGpuStatevector {
             });
         }
         if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f32>>() {
-            let amps: Vec<f64> = arr.as_slice()?.iter().map(|&v| v as f64).collect();
+            let raw: Cow<'_, [f32]> = match arr.as_slice() {
+                Ok(slice) if !is_writeable(&arr) => Cow::Borrowed(slice),
+                Ok(slice) => Cow::Owned(slice.to_vec()),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            };
             let prec = match dtype {
                 None => GpuPrecision::RealSingle,
                 Some(_) => precision(&ctx, dtype)?,
             };
             let inner = py
-                .detach(|| GpuStatevector::from_real_amplitudes_with_precision(&ctx, &amps, prec))
+                .detach(|| {
+                    let amps: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
+                    GpuStatevector::from_real_amplitudes_with_precision(&ctx, &amps, prec)
+                })
                 .map_err(to_py_err)?;
             return Ok(PyGpuStatevector {
                 inner,
@@ -287,18 +294,13 @@ impl PyGpuStatevector {
         noise: Option<PyRef<'_, PyNoiseModel>>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (state, circ) = (&self.inner, &circuit.inner);
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let counts = match noise {
-            Some(noise) => {
-                let nm = &noise.inner;
-                py.detach(|| state.sample_noisy(circ, nm, shots, rng))
-            }
-            None => py.detach(|| state.sample_circuit(circ, shots, rng)),
-        }
-        .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        let Self { inner, rng } = self;
+        let (state, circ) = (&*inner, &circuit.inner);
+        let noise_ref = noise.as_ref().map(|n| &n.inner);
+        sample_counts_dict(py, rng, seed, |r| match noise_ref {
+            Some(nm) => state.sample_noisy(circ, nm, shots, r),
+            None => state.sample_circuit(circ, shots, r),
+        })
     }
 
     /// Download the amplitudes in the state's native dtype (`complex128`,
@@ -400,15 +402,19 @@ impl PyGpuStatevector {
     #[pyo3(signature = (seed=None))]
     fn copy(&self, py: Python<'_>, seed: Option<u64>) -> PyResult<Self> {
         let state = &self.inner;
-        let cloned = py.detach(|| state.try_clone()).map_err(to_py_err)?;
-        let rng = match seed {
-            Some(s) => rng_from_seed(Some(s)),
-            None => self.rng.clone(),
-        };
-        Ok(PyGpuStatevector { inner: cloned, rng })
+        let cloned = py.detach(|| state.try_clone()).py_err()?;
+        Ok(PyGpuStatevector {
+            inner: cloned,
+            rng: copy_rng(&self.rng, seed),
+        })
     }
 
     fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
+        self.copy(py, None)
+    }
+
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let _ = memo;
         self.copy(py, None)
     }
 
@@ -546,15 +552,9 @@ impl PyGpuStatevector {
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyArray1<usize>>> {
         let (state, rng) = (&mut self.inner, &mut self.rng);
-        let mut local_rng;
-        let r = match seed {
-            Some(sd) => {
-                local_rng = rng_from_seed(Some(sd));
-                &mut local_rng
-            }
-            None => rng,
-        };
-        let samples = py.detach(|| state.sample(shots, r)).map_err(to_py_err)?;
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
+        let samples = py.detach(|| state.sample(shots, r)).py_err()?;
         Ok(PyArray1::from_vec(py, samples))
     }
 
@@ -567,12 +567,7 @@ impl PyGpuStatevector {
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (state, rng) = (&mut self.inner, &mut self.rng);
-        let mut local_rng = None;
-        let r = pick_rng(rng, seed, &mut local_rng);
-        let counts = py
-            .detach(|| state.sample_counts(shots, r))
-            .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        sample_counts_dict(py, rng, seed, |r| state.sample_counts(shots, r))
     }
 }
 

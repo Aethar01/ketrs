@@ -2,9 +2,8 @@
 //!
 //! The Python-facing API mirrors the Rust one; `python/ketrs` re-exports it.
 
-use ketrs::gate::{Matrix2, Matrix4};
 /// Counts of arbitrary-width bitstrings as a Python dict.
-pub(crate) fn clbit_string_counts(
+fn clbit_string_counts(
     py: Python<'_>,
     counts: std::collections::BTreeMap<String, usize>,
 ) -> PyResult<Bound<'_, PyDict>> {
@@ -27,6 +26,31 @@ pub(crate) fn pick_rng<'a>(
     }
 }
 
+/// Clone an engine's RNG, or re-seed it when `seed` is provided.
+pub(crate) fn copy_rng(rng: &StdRng, seed: Option<u64>) -> StdRng {
+    match seed {
+        Some(s) => StdRng::seed_from_u64(s),
+        None => rng.clone(),
+    }
+}
+
+/// Run a detached bitstring-count sampler with `pick_rng` and format the
+/// resulting counts as a Python dict.
+pub(crate) fn sample_counts_dict<'py, F>(
+    py: Python<'py>,
+    engine_rng: &mut StdRng,
+    seed: Option<u64>,
+    f: F,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    F: FnOnce(&mut StdRng) -> Result<std::collections::BTreeMap<String, usize>, Error> + Send,
+{
+    let mut local_rng = None;
+    let rng = pick_rng(engine_rng, seed, &mut local_rng);
+    let counts = py.detach(|| f(rng)).py_err()?;
+    clbit_string_counts(py, counts)
+}
+
 /// Run `$body` with `$s` bound to the state of whatever dtype `$state`
 /// holds, for a dtype enum `$kind` (`State` or the sector `Kind`).
 macro_rules! dispatch {
@@ -36,6 +60,20 @@ macro_rules! dispatch {
             $kind::Real($s) => $body,
             $kind::Complex32($s) => $body,
             $kind::Real32($s) => $body,
+        }
+    };
+}
+
+/// Run `$body` on a complex dtype of `$kind` (`State` or sector `Kind`),
+/// rejecting real dtypes with a `ValueError` for `evolve`.
+macro_rules! dispatch_complex {
+    ($kind:ident, $state:expr, $s:ident => $body:expr) => {
+        match $state {
+            $kind::Complex($s) => $body,
+            $kind::Complex32($s) => $body,
+            $kind::Real(_) | $kind::Real32(_) => Err(PyValueError::new_err(
+                "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
+            )),
         }
     };
 }
@@ -92,12 +130,17 @@ macro_rules! by_dtype {
 
 mod cv;
 mod density;
+mod error;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod mps;
+mod numpy_ext;
 mod qudit;
 mod sector;
 mod stabilizer;
+
+pub(crate) use error::{IntoPyResult, to_py_err};
+pub(crate) use numpy_ext::is_writeable;
 
 use ketrs::SectorState;
 use ketrs::statevector::EigenOptions;
@@ -122,27 +165,6 @@ use rand::{Rng, SeedableRng};
 use sector::Kind as SectorKind;
 use sector::{PySectorBasis, PySectorStatevector};
 use std::sync::Arc;
-
-fn to_py_err(e: Error) -> PyErr {
-    PyValueError::new_err(e.to_string())
-}
-
-/// Returns whether a NumPy array has the `NPY_ARRAY_WRITEABLE` flag set.
-///
-/// Only arrays without this flag may be borrowed across `py.detach`; writable
-/// arrays must be copied while holding the GIL to avoid concurrent mutation
-/// from another Python thread.
-pub(crate) fn is_writeable<T: numpy::Element, D: numpy::ndarray::Dimension>(
-    arr: &numpy::PyReadonlyArray<'_, T, D>,
-) -> bool {
-    // SAFETY: `arr` holds a valid, GIL-bound `PyArrayObject` pointer; reading
-    // its `flags` field matches `numpy::PyUntypedArrayMethods::is_c_contiguous`.
-    unsafe {
-        (*numpy::npyffi::_PyArray_GET_ITEM_DATA(arr.as_array_ptr().cast_const())).flags
-            & numpy::npyffi::NPY_ARRAY_WRITEABLE
-            != 0
-    }
-}
 
 /// Flatten a `rows × cols` matrix into a 2-D NumPy array.
 pub(crate) fn matrix_to_array2<'py>(
@@ -206,15 +228,19 @@ pub(crate) fn extract_params_input(
                 "circuit has {expected_cols} parameters, got batch with {cols} columns"
             )));
         }
-        let view = arr.as_array();
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let mut row = Vec::with_capacity(cols);
-            for c in 0..cols {
-                row.push(view[(r, c)]);
-            }
-            out.push(row);
-        }
+        let out = if cols == 0 {
+            vec![Vec::new(); rows]
+        } else if arr.is_c_contiguous()
+            && let Ok(slice) = arr.as_slice()
+        {
+            slice.chunks_exact(cols).map(<[f64]>::to_vec).collect()
+        } else {
+            arr.as_array()
+                .rows()
+                .into_iter()
+                .map(|row| row.to_vec())
+                .collect()
+        };
         return Ok(ParamsInput::Batch(out));
     }
     // Any other array-like with `.ndim` (e.g. float32 / int64 NumPy array).
@@ -448,8 +474,19 @@ impl Clbits {
     }
 }
 
+const MAX_EXPR_DEPTH: usize = 256;
+
 /// A classical expression from nested tuples (see `Circuit.if_expr`).
 fn parse_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    parse_expr_depth(obj, 0)
+}
+
+fn parse_expr_depth(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Expr> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(PyValueError::new_err(format!(
+            "classical expression exceeds maximum nesting depth ({MAX_EXPR_DEPTH})"
+        )));
+    }
     let bad = || {
         PyValueError::new_err(format!(
             "expected an expression tuple such as ('bit', 0) or ('and', a, b), got {obj}"
@@ -458,7 +495,11 @@ fn parse_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
     let tuple = obj.cast::<PyTuple>().map_err(|_| bad())?;
     let tag: String = tuple.get_item(0).map_err(|_| bad())?.extract()?;
     let arg = |k: usize| tuple.get_item(k).map_err(|_| bad());
-    let sub = |k: usize| arg(k).and_then(|e| parse_expr(&e)).map(Box::new);
+    let sub = |k: usize| {
+        arg(k)
+            .and_then(|e| parse_expr_depth(&e, depth + 1))
+            .map(Box::new)
+    };
     Ok(match (tag.as_str(), tuple.len()) {
         ("bit", 2) => Expr::Bit(arg(1)?.extract()?),
         ("register", 2) => Expr::Register(arg(1)?.extract()?),
@@ -930,7 +971,8 @@ impl PyCircuit {
         self.clone()
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
         self.clone()
     }
 
@@ -1143,16 +1185,15 @@ impl PyCircuit {
     /// The circuit as an OpenQASM 3 program (qubits `q`, bits `c`,
     /// parameters `input float[64] p0;` …), readable by `from_qasm` and by
     /// Qiskit's `qasm3.loads`.
-    fn to_qasm(&self) -> PyResult<String> {
-        self.inner.to_qasm().map_err(to_py_err)
+    fn to_qasm(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.inner.to_qasm()).py_err()
     }
 
     /// This circuit applied only where every one of `controls` (qubits it
     /// doesn't act on) is `|1⟩`. Parameters carry over.
-    fn control(&self, controls: Vec<usize>) -> PyResult<Self> {
-        Ok(PyCircuit {
-            inner: self.inner.control(&controls).map_err(to_py_err)?,
-        })
+    fn control(&self, py: Python<'_>, controls: Vec<usize>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.control(&controls)).py_err()?;
+        Ok(PyCircuit { inner })
     }
 
     /// Append every operation of `other`, which must have the same width.
@@ -1259,14 +1300,13 @@ impl PyCircuit {
         matrix: &Bound<'py, PyAny>,
         qubit: usize,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let d = slf.inner.site_dim(qubit).map_err(to_py_err)?;
-        if d == 2
-            && let Ok(m2) = matrix.extract::<Matrix2>()
-        {
+        let d = slf.inner.site_dim(qubit).py_err()?;
+        if d == 2 {
+            let m2 = numpy_ext::extract_matrix2(matrix)?;
             return Self::gate(slf, Gate::Unitary(m2), qubit);
         }
-        let data = qudit::extract_2d_c64(matrix, d)?;
-        slf.inner.qudit_unitary(data, qubit).map_err(to_py_err)?;
+        let data = numpy_ext::extract_2d_c64(matrix, d)?;
+        slf.inner.qudit_unitary(data, qubit).py_err()?;
         Ok(slf)
     }
 
@@ -1364,14 +1404,15 @@ impl PyCircuit {
             c.crz(a, control, target);
         })
     }
-    /// Controlled arbitrary single-qubit unitary.
-    fn cunitary(
-        slf: PyRefMut<'_, Self>,
-        matrix: Matrix2,
+    /// Controlled arbitrary single-qubit unitary (`2 × 2` array or nested sequence).
+    fn cunitary<'py>(
+        slf: PyRefMut<'py, Self>,
+        matrix: &Bound<'py, PyAny>,
         control: usize,
         target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        Self::controlled(slf, Gate::Unitary(matrix), control, target)
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let m2 = numpy_ext::extract_matrix2(matrix)?;
+        Self::controlled(slf, Gate::Unitary(m2), control, target)
     }
     fn swap(slf: PyRefMut<'_, Self>, a: usize, b: usize) -> PyResult<PyRefMut<'_, Self>> {
         Self::push(slf, Operation::Swap(a, b))
@@ -1400,18 +1441,19 @@ impl PyCircuit {
             },
         )
     }
-    /// An arbitrary single-qubit unitary on `target`, applied when every one
-    /// of `controls` is `|1⟩`.
-    fn multi_controlled(
-        slf: PyRefMut<'_, Self>,
-        matrix: Matrix2,
+    /// An arbitrary single-qubit unitary (`2 × 2` array or nested sequence) on
+    /// `target`, applied when every one of `controls` is `|1⟩`.
+    fn multi_controlled<'py>(
+        slf: PyRefMut<'py, Self>,
+        matrix: &Bound<'py, PyAny>,
         controls: Vec<usize>,
         target: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let m2 = numpy_ext::extract_matrix2(matrix)?;
         Self::push(
             slf,
             Operation::MultiControlled {
-                gate: Gate::Unitary(matrix),
+                gate: Gate::Unitary(m2),
                 controls,
                 target,
             },
@@ -1514,18 +1556,20 @@ impl PyCircuit {
         Ok(slf)
     }
 
-    /// Arbitrary two-qubit unitary. The matrix basis index is
-    /// `2·b(q1) + b(q0)`, as for Qiskit's `UnitaryGate` on `[q0, q1]`.
-    fn unitary2(
-        slf: PyRefMut<'_, Self>,
-        matrix: Matrix4,
+    /// Arbitrary two-qubit unitary (`4 × 4` array or nested sequence). The
+    /// matrix basis index is `2·b(q1) + b(q0)`, as for Qiskit's `UnitaryGate`
+    /// on `[q0, q1]`.
+    fn unitary2<'py>(
+        slf: PyRefMut<'py, Self>,
+        matrix: &Bound<'py, PyAny>,
         q0: usize,
         q1: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let m4 = numpy_ext::extract_matrix4(matrix)?;
         Self::push(
             slf,
             Operation::Unitary2 {
-                matrix,
+                matrix: Box::new(m4),
                 qubits: [q0, q1],
             },
         )
@@ -1539,10 +1583,10 @@ impl PyCircuit {
         a: usize,
         b: usize,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let da = slf.inner.site_dim(a).map_err(to_py_err)?;
-        let db = slf.inner.site_dim(b).map_err(to_py_err)?;
-        let data = qudit::extract_2d_c64(matrix, da * db)?;
-        slf.inner.two_site_unitary(data, a, b).map_err(to_py_err)?;
+        let da = slf.inner.site_dim(a).py_err()?;
+        let db = slf.inner.site_dim(b).py_err()?;
+        let data = numpy_ext::extract_2d_c64(matrix, da * db)?;
+        slf.inner.two_site_unitary(data, a, b).py_err()?;
         Ok(slf)
     }
 
@@ -1667,7 +1711,7 @@ impl PyPauliSum {
 ///
 /// For operators that are sparse as matrices but long as Pauli sums, such as
 /// hops whose amplitude depends on the whole configuration.
-/// `Statevector.expectation`, `apply_pauli_sum` and `evolve` accept one in
+/// `Statevector.expectation`, `apply_operator` and `evolve` accept one in
 /// place of a `PauliSum`.
 #[pyclass(name = "SparseOperator", module = "ketrs", frozen, from_py_object)]
 #[derive(Clone)]
@@ -1753,6 +1797,7 @@ impl PySparseOperator {
     }
 
     /// Whether every entry is real.
+    #[getter]
     fn is_real(&self) -> bool {
         self.inner.is_real()
     }
@@ -1782,7 +1827,7 @@ impl Observable {
         match self {
             Observable::Sparse(_) => Err(PyValueError::new_err(
                 "a SparseOperator is accepted only by Statevector.expectation, \
-                 apply_pauli_sum and evolve; use a PauliSum here",
+                 apply_operator and evolve; use a PauliSum here",
             )),
             Observable::Op(o) => {
                 if let Some(s) = o.inner.as_pauli_sum() {
@@ -2168,6 +2213,15 @@ impl PyStatevector {
     }
 }
 
+fn check_statevector_qubits(n: usize) -> PyResult<()> {
+    if n >= usize::BITS as usize {
+        return Err(PyValueError::new_err(format!(
+            "n_qubits ({n}) is too large for a dense Statevector (statevector dimension overflow)"
+        )));
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl PyStatevector {
     /// The all-zero state `|0…0⟩` on `n_qubits` qubits (default `d = 2`) or
@@ -2184,11 +2238,13 @@ impl PyStatevector {
         let dt = DType::parse(dtype)?;
         let inner = match (n_qubits, dims) {
             (Some(CircuitSpec::Count(n)), None) => {
+                check_statevector_qubits(n)?;
                 SvInner::Qubit(by_dtype!(State, dt, T => py.detach(|| DenseState::<T>::zero(n))))
             }
             (Some(CircuitSpec::Dims(d)), None) | (None, Some(d)) => {
                 if d.iter().all(|&x| x == 2) {
                     let n = d.len();
+                    check_statevector_qubits(n)?;
                     SvInner::Qubit(
                         by_dtype!(State, dt, T => py.detach(|| DenseState::<T>::zero(n))),
                     )
@@ -2239,13 +2295,16 @@ impl PyStatevector {
         let circ = &circuit.inner;
         let mut rng = rng_from_seed(seed);
         if circ.is_qubit_only() {
+            check_statevector_qubits(circ.n_qubits())?;
             if let Some(noise) = noise {
                 let nm = &noise.inner;
-                let state = by_dtype!(State, dt, T => {
-                    let mut st = DenseState::<T>::zero(circ.n_qubits());
-                    py.detach(|| st.run_noisy(circ, nm, &mut rng)).map_err(to_py_err)?;
-                    st
-                });
+                let state = by_dtype!(State, dt, T => py
+                    .detach(|| {
+                        let mut st = DenseState::<T>::zero(circ.n_qubits());
+                        st.run_noisy(circ, nm, &mut rng)?;
+                        Ok::<_, ketrs::Error>(st)
+                    })
+                    .map_err(to_py_err)?);
                 return Ok(Self::wrap(state, rng));
             }
             let state = by_dtype!(State, dt, T => py
@@ -2282,6 +2341,7 @@ impl PyStatevector {
         seed: Option<u64>,
     ) -> PyResult<Self> {
         if !dims.is_empty() && dims.iter().all(|&d| d == 2) {
+            check_statevector_qubits(dims.len())?;
             if indices.len() != dims.len() {
                 return Err(PyValueError::new_err(format!(
                     "expected {} basis indices, got {}",
@@ -2314,9 +2374,9 @@ impl PyStatevector {
     /// For mixed dimensions, pass `dims=[d_0, d_1, ...]`.
     #[staticmethod]
     #[pyo3(signature = (amplitudes, seed=None, dims=None))]
-    fn from_amplitudes(
-        py: Python<'_>,
-        amplitudes: &Bound<'_, PyAny>,
+    fn from_amplitudes<'py>(
+        py: Python<'py>,
+        amplitudes: &Bound<'py, PyAny>,
         seed: Option<u64>,
         dims: Option<Vec<usize>>,
     ) -> PyResult<Self> {
@@ -2343,7 +2403,7 @@ impl PyStatevector {
         }
         let expected = if let Some(dims) = dims {
             if dims.is_empty() || !dims.iter().all(|&d| d == 2) {
-                let sv = qudit::extract_qudit_sv_from_amplitudes(&dims, amplitudes)?;
+                let sv = numpy_ext::extract_qudit_sv_from_amplitudes(py, &dims, amplitudes)?;
                 return Ok(Self::wrap_qudit(sv, rng_from_seed(seed)));
             }
             let exp = 1usize
@@ -2353,7 +2413,15 @@ impl PyStatevector {
         } else {
             None
         };
-        let amps: Amplitudes<'_> = amplitudes.extract()?;
+        let amps: Amplitudes<'py> = match amplitudes.extract() {
+            Ok(a) => a,
+            Err(_) => {
+                let np = py.import("numpy")?;
+                let c128 = np.getattr("complex128")?;
+                let converted = np.call_method1("asarray", (amplitudes, c128))?;
+                Amplitudes::Complex(converted.extract()?)
+            }
+        };
         let state = match amps {
             Amplitudes::Complex(a) => build_state!(a, Statevector, Complex, expected),
             Amplitudes::Real(a) => build_state!(a, RealStatevector, Real, expected),
@@ -2390,9 +2458,36 @@ impl PyStatevector {
                 Ok((energy, Self::wrap_qudit(sv, rng_from_seed(Some(seed)))))
             }
             Observable::Op(op) => {
-                if !op.inner.is_qubit()
-                    || (op.inner.as_pauli_sum().is_none() && op.inner.as_sparse().is_none())
+                if op.inner.is_qubit()
+                    && let Some(sp) = op.inner.as_sparse()
                 {
+                    let found = py
+                        .detach(|| Statevector::lowest_eigenstates_sparse(sp, 1, &opts))
+                        .map_err(to_py_err)?;
+                    let e = found
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| PyValueError::new_err("no eigenstate found"))?;
+                    Ok((
+                        e.energy,
+                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                    ))
+                } else if op.inner.is_qubit()
+                    && let Some(sum) = op.inner.as_pauli_sum()
+                {
+                    let n = op.inner.n_sites();
+                    let found = py
+                        .detach(|| Statevector::lowest_eigenstates(sum, n, 1, &opts))
+                        .map_err(to_py_err)?;
+                    let e = found
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| PyValueError::new_err("no eigenstate found"))?;
+                    Ok((
+                        e.energy,
+                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
+                    ))
+                } else {
                     let (energy, sv) = py
                         .detach(|| {
                             let mpo = op.inner.mpo()?;
@@ -2400,33 +2495,16 @@ impl PyStatevector {
                         })
                         .map_err(to_py_err)?;
                     Ok((energy, Self::wrap_qudit(sv, rng_from_seed(Some(seed)))))
-                } else if let Some(sp) = op.inner.as_sparse() {
-                    let mut found = py
-                        .detach(|| Statevector::lowest_eigenstates_sparse(sp, 1, &opts))
-                        .map_err(to_py_err)?;
-                    let e = found.remove(0);
-                    Ok((
-                        e.energy,
-                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
-                    ))
-                } else {
-                    let n = op.inner.n_sites();
-                    let sum = op.inner.as_pauli_sum().unwrap();
-                    let mut found = py
-                        .detach(|| Statevector::lowest_eigenstates(sum, n, 1, &opts))
-                        .map_err(to_py_err)?;
-                    let e = found.remove(0);
-                    Ok((
-                        e.energy,
-                        Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
-                    ))
                 }
             }
             Observable::Sparse(sp) => {
-                let mut found = py
+                let found = py
                     .detach(|| Statevector::lowest_eigenstates_sparse(&sp.inner, 1, &opts))
                     .map_err(to_py_err)?;
-                let e = found.remove(0);
+                let e = found
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| PyValueError::new_err("no eigenstate found"))?;
                 Ok((
                     e.energy,
                     Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
@@ -2441,10 +2519,13 @@ impl PyStatevector {
                          use lowest_eigenstates(H, n_qubits=...) instead",
                     ));
                 }
-                let mut found = py
+                let found = py
                     .detach(|| Statevector::lowest_eigenstates(&sum, n, 1, &opts))
                     .map_err(to_py_err)?;
-                let e = found.remove(0);
+                let e = found
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| PyValueError::new_err("no eigenstate found"))?;
                 Ok((
                     e.energy,
                     Self::wrap(State::Complex(e.state), rng_from_seed(Some(seed))),
@@ -2483,22 +2564,20 @@ impl PyStatevector {
     }
 
     #[pyo3(signature = (seed=None))]
-    fn copy(&self, seed: Option<u64>) -> Self {
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         PyStatevector {
-            state: self.state.clone(),
-            rng: match seed {
-                Some(_) => rng_from_seed(seed),
-                None => self.rng.clone(),
-            },
+            state: py.detach(|| self.state.clone()),
+            rng: copy_rng(&self.rng, seed),
         }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy(None)
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy(None)
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
+        self.copy(py, None)
     }
 
     fn __repr__(&self) -> String {
@@ -2530,7 +2609,7 @@ impl PyStatevector {
         if needs_qudit {
             if noise.is_some() {
                 return Err(PyValueError::new_err(
-                    "NoiseModel trajectories require qubit (d=2) circuits; use apply_kraus() \
+                    "NoiseModel trajectories require qubit (d=2) circuits; use apply_channel() \
                      for mixed-dimension single-site channels",
                 ));
             }
@@ -2585,27 +2664,18 @@ impl PyStatevector {
             }
             let q = self.state.to_qudit();
             let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
-            let rows = py
-                .detach(|| q.sample_circuit(circ, shots, sd))
-                .map_err(to_py_err)?;
-            return qudit::qudit_clval_counts(py, rows);
+            let rows = py.detach(|| q.sample_circuit(circ, shots, sd)).py_err()?;
+            return qudit::tuple_counts(py, rows);
         }
-        let SvInner::Qubit(ref state) = self.state else {
+        let Self { state, rng } = self;
+        let SvInner::Qubit(state) = state else {
             unreachable!()
         };
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let counts = match noise {
-            Some(noise) => {
-                let noise = &noise.inner;
-                dispatch!(State, state, s => py.detach(|| s.sample_noisy(circ, noise, shots, rng)))
-            }
-            None => {
-                dispatch!(State, state, s => py.detach(|| s.sample_circuit(circ, shots, rng)))
-            }
-        }
-        .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        let noise_ref = noise.as_ref().map(|n| &n.inner);
+        sample_counts_dict(py, rng, seed, |r| match noise_ref {
+            Some(nm) => dispatch!(State, state, s => s.sample_noisy(circ, nm, shots, r)),
+            None => dispatch!(State, state, s => s.sample_circuit(circ, shots, r)),
+        })
     }
 
     /// A copy of the amplitudes, as an array of the state's dtype.
@@ -2821,69 +2891,39 @@ impl PyStatevector {
         match &mut self.state {
             SvInner::Qudit(q) => {
                 let mpo = hamiltonian.into_mpo(py, q.dims())?;
-                py.detach(|| q.evolve(&mpo, time)).map_err(to_py_err)
+                py.detach(|| q.evolve(&mpo, time)).py_err()
             }
             SvInner::Qubit(state) => match hamiltonian {
                 Observable::Sparse(op) => {
                     let op = &op.inner;
-                    match state {
-                        State::Complex(s) => {
-                            py.detach(|| s.evolve_sparse(op, time)).map_err(to_py_err)
-                        }
-                        State::Complex32(s) => {
-                            py.detach(|| s.evolve_sparse(op, time)).map_err(to_py_err)
-                        }
-                        State::Real(_) | State::Real32(_) => Err(PyValueError::new_err(
-                            "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
-                        )),
-                    }
+                    dispatch_complex!(State, state, s => {
+                        py.detach(|| s.evolve_sparse(op, time)).py_err()
+                    })
                 }
                 Observable::Mpo(mpo) => {
                     let q = self.state.promote_to_qudit();
-                    py.detach(|| q.evolve(&mpo.inner, time)).map_err(to_py_err)
+                    py.detach(|| q.evolve(&mpo.inner, time)).py_err()
                 }
                 Observable::Op(op) => {
                     if let Some(sum) = op.inner.as_pauli_sum() {
-                        match state {
-                            State::Complex(s) => {
-                                py.detach(|| s.evolve(sum, time)).map_err(to_py_err)
-                            }
-                            State::Complex32(s) => {
-                                py.detach(|| s.evolve(sum, time)).map_err(to_py_err)
-                            }
-                            State::Real(_) | State::Real32(_) => Err(PyValueError::new_err(
-                                "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
-                            )),
-                        }
+                        dispatch_complex!(State, state, s => {
+                            py.detach(|| s.evolve(sum, time)).py_err()
+                        })
                     } else if let Some(sp) = op.inner.as_sparse() {
-                        match state {
-                            State::Complex(s) => {
-                                py.detach(|| s.evolve_sparse(sp, time)).map_err(to_py_err)
-                            }
-                            State::Complex32(s) => {
-                                py.detach(|| s.evolve_sparse(sp, time)).map_err(to_py_err)
-                            }
-                            State::Real(_) | State::Real32(_) => Err(PyValueError::new_err(
-                                "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
-                            )),
-                        }
+                        dispatch_complex!(State, state, s => {
+                            py.detach(|| s.evolve_sparse(sp, time)).py_err()
+                        })
                     } else {
-                        let mpo = py.detach(|| op.inner.mpo().cloned()).map_err(to_py_err)?;
+                        let mpo = py.detach(|| op.inner.mpo().cloned()).py_err()?;
                         let q = self.state.promote_to_qudit();
-                        py.detach(|| q.evolve(&mpo, time)).map_err(to_py_err)
+                        py.detach(|| q.evolve(&mpo, time)).py_err()
                     }
                 }
                 other => {
                     let sum = other.into_sum()?;
-                    match state {
-                        State::Complex(s) => py.detach(|| s.evolve(&sum, time)).map_err(to_py_err),
-                        State::Complex32(s) => {
-                            py.detach(|| s.evolve(&sum, time)).map_err(to_py_err)
-                        }
-                        State::Real(_) | State::Real32(_) => Err(PyValueError::new_err(
-                            "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
-                        )),
-                    }
+                    dispatch_complex!(State, state, s => {
+                        py.detach(|| s.evolve(&sum, time)).py_err()
+                    })
                 }
             },
         }
@@ -3095,23 +3135,18 @@ impl PyStatevector {
         shots: usize,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        match &self.state {
+        let Self { state, rng } = self;
+        match state {
             SvInner::Qubit(s) => {
-                let mut local_rng;
-                let rng = match seed {
-                    Some(sd) => {
-                        local_rng = StdRng::seed_from_u64(sd);
-                        &mut local_rng
-                    }
-                    None => &mut self.rng,
-                };
-                let samples = dispatch!(State, s, x => py.detach(|| x.sample(shots, rng)));
+                let mut local_rng = None;
+                let r = pick_rng(rng, seed, &mut local_rng);
+                let samples = dispatch!(State, s, x => py.detach(|| x.sample(shots, r)));
                 Ok(PyArray1::from_vec(py, samples).into_any())
             }
             SvInner::Qudit(q) => {
-                let sd = seed.unwrap_or_else(|| self.rng.random());
+                let sd = seed.unwrap_or_else(|| rng.random());
                 let n_sites = q.n_sites();
-                let cfg = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
+                let cfg = py.detach(|| q.sample(shots, sd)).py_err()?;
                 Ok(qudit::qudit_samples_to_array(py, cfg, n_sites)?.into_any())
             }
         }
@@ -3126,26 +3161,15 @@ impl PyStatevector {
         shots: usize,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        match &self.state {
-            SvInner::Qubit(s) => {
-                let mut local_rng = None;
-                let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-                let counts = dispatch!(State, s, x => py.detach(|| x.sample_counts(shots, rng)));
-                clbit_string_counts(py, counts)
-            }
+        let Self { state, rng } = self;
+        match state {
+            SvInner::Qubit(s) => sample_counts_dict(py, rng, seed, |r| {
+                Ok(dispatch!(State, s, x => x.sample_counts(shots, r)))
+            }),
             SvInner::Qudit(q) => {
-                let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
-                let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
-                let mut counts: std::collections::BTreeMap<Vec<usize>, usize> =
-                    std::collections::BTreeMap::new();
-                for c in cfgs {
-                    *counts.entry(c).or_insert(0) += 1;
-                }
-                let dict = PyDict::new(py);
-                for (cfg, count) in counts {
-                    dict.set_item(PyTuple::new(py, cfg)?, count)?;
-                }
-                Ok(dict)
+                let sd: u64 = seed.unwrap_or_else(|| rng.random());
+                let cfgs = py.detach(|| q.sample(shots, sd)).py_err()?;
+                qudit::tuple_counts(py, cfgs)
             }
         }
     }
@@ -3503,10 +3527,9 @@ fn eigenstates<T: Scalar>(
 /// modifiers, measurement, reset, `if`, `while` and `for`. Errors name the
 /// line.
 #[pyfunction]
-fn from_qasm(source: &str) -> PyResult<PyCircuit> {
-    Ok(PyCircuit {
-        inner: ketrs::qasm::parse(source).map_err(to_py_err)?,
-    })
+fn from_qasm(py: Python<'_>, source: &str) -> PyResult<PyCircuit> {
+    let inner = py.detach(|| ketrs::qasm::parse(source)).py_err()?;
+    Ok(PyCircuit { inner })
 }
 
 /// The name of the GPU ketrs would use, or None: this build has no GPU

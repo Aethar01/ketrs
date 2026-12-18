@@ -2,10 +2,9 @@
 
 import math
 
+import ketrs
 import numpy as np
 import pytest
-
-import ketrs
 
 
 def test_mode_circuit_parameters_and_feedforward():
@@ -45,7 +44,9 @@ def test_gaussian_fock_and_threshold_probabilities():
     st = ketrs.cv.GaussianState.from_circuit(c)
 
     assert st.purity() == pytest.approx(1.0, abs=1e-11)
-    assert st.vacuum_probability() == pytest.approx(st.fock_probability([0, 0]), abs=1e-12)
+    assert st.vacuum_probability() == pytest.approx(
+        st.fock_probability([0, 0]), abs=1e-12
+    )
 
     # Sum of all 4 threshold probabilities is 1.
     th = [st.threshold_probability([bool(i & 1), bool(i & 2)]) for i in range(4)]
@@ -53,7 +54,9 @@ def test_gaussian_fock_and_threshold_probabilities():
     assert th[0] == pytest.approx(st.vacuum_probability(), abs=1e-12)
 
     # Reduced state vacuum probability matches sum over the traced-out mode.
-    assert st.reduced([0]).vacuum_probability() == pytest.approx(th[0] + th[2], abs=1e-11)
+    assert st.reduced([0]).vacuum_probability() == pytest.approx(
+        th[0] + th[2], abs=1e-11
+    )
 
 
 def test_gaussian_sample_circuit_moments():
@@ -146,7 +149,9 @@ def test_gaussian_loss_and_wigner():
     assert st.mean_photons(0) == pytest.approx(0.5, abs=1e-12)
     # Loss on a coherent state stays a pure coherent state |α/√2⟩!
     assert st.purity() == pytest.approx(1.0, abs=1e-12)
-    assert st.wigner([math.sqrt(2.0)], [0.0]) == pytest.approx(1.0 / (2.0 * math.pi), abs=1e-12)
+    assert st.wigner([math.sqrt(2.0)], [0.0]) == pytest.approx(
+        1.0 / (2.0 * math.pi), abs=1e-12
+    )
 
 
 def test_fixed_n_and_fock_match_on_kerr_interferometer():
@@ -162,7 +167,7 @@ def test_fixed_n_and_fock_match_on_kerr_interferometer():
 
     assert fn.n_photons == 4
     assert fn.dim == ketrs.cv.FixedNFockState.basis_dim(3, 4)
-    assert fk.truncation_error() == pytest.approx(0.0, abs=1e-12)
+    assert fk.truncation_error == pytest.approx(0.0, abs=1e-12)
     for pat in fn.basis():
         assert fn.amplitude(pat) == pytest.approx(fk.amplitude(pat), abs=1e-11)
         assert fn.probability(pat) == pytest.approx(fk.probability(pat), abs=1e-11)
@@ -174,7 +179,7 @@ def test_fock_state_and_density_matrix_match_gaussian_with_noise():
 
     g = ketrs.cv.GaussianState.from_circuit(c)
     f = ketrs.cv.FockState.from_circuit(c, cutoff=28)
-    assert f.truncation_error() < 1e-9
+    assert f.truncation_error < 1e-9
     assert f.mean_x(0) == pytest.approx(g.mean_x(0), abs=1e-7)
     assert f.mean_p(0) == pytest.approx(g.mean_p(0), abs=1e-7)
     for n in range(6):
@@ -186,7 +191,7 @@ def test_fock_state_and_density_matrix_match_gaussian_with_noise():
 
     dm = ketrs.cv.FockDensityMatrix.from_state(f)
     dm.apply_channel(ch_th, 0).apply_channel(ch_add, 0)
-    assert dm.truncation_error() < 1e-6
+    assert dm.truncation_error < 1e-6
     assert dm.purity() == pytest.approx(g.purity(), abs=1e-5)
     assert dm.mean_photons(0) == pytest.approx(g.mean_photons(0), abs=1e-5)
     for n in range(5):
@@ -229,7 +234,12 @@ def test_boson_sampling_gbs_and_window_samplers():
     assert not np.any((bs_samples[:, 0] == 1) & (bs_samples[:, 1] == 1))
 
     # GBS threshold & PNR sampling on 2-mode squeezed + displaced state
-    c = ketrs.cv.ModeCircuit(2).squeeze(0.45, 0.2, 0).beam_splitter(0.7, 0.3, 0, 1).displace(0.3, 0.0, 0)
+    c = (
+        ketrs.cv.ModeCircuit(2)
+        .squeeze(0.45, 0.2, 0)
+        .beam_splitter(0.7, 0.3, 0, 1)
+        .displace(0.3, 0.0, 0)
+    )
     st = ketrs.cv.GaussianState.from_circuit(c, seed=7)
     th_samples = st.sample_threshold(6000)
     assert th_samples.shape == (6000, 2)
@@ -279,20 +289,24 @@ def test_gaussian_mixture_cat_gkp_and_qec():
 
     mix = ketrs.cv.GaussianMixture.from_circuit(c)
     fock = ketrs.cv.FockState.from_circuit(c, cutoff=30)
-    assert fock.truncation_error() < 1e-6
+    assert fock.truncation_error < 1e-6
     assert mix.n_modes == 2
     assert mix.n_terms == 16
     for mode in (0, 1):
         assert mix.mean_x(mode) == pytest.approx(fock.mean_x(mode), abs=1e-5)
         assert mix.mean_p(mode) == pytest.approx(fock.mean_p(mode), abs=1e-5)
-        assert mix.mean_photons(mode) == pytest.approx(fock.mean_photons(mode), abs=1e-5)
+        assert mix.mean_photons(mode) == pytest.approx(
+            fock.mean_photons(mode), abs=1e-5
+        )
 
     # Fock |n⟩ Wigner negativity & exact mean_photons across small and higher n
     for n in (1, 5, 6, 8):
         cf = ketrs.cv.ModeCircuit(1).set_input(0, ketrs.cv.ModeState.fock(n))
         mf = ketrs.cv.GaussianMixture.from_circuit(cf)
         sign = 1.0 if n % 2 == 0 else -1.0
-        assert mf.wigner([0.0], [0.0]) == pytest.approx(sign / (2.0 * math.pi), abs=1e-5)
+        assert mf.wigner([0.0], [0.0]) == pytest.approx(
+            sign / (2.0 * math.pi), abs=1e-5
+        )
         assert mf.mean_photons(0) == pytest.approx(float(n), abs=1e-5)
 
     # GKP |0_ε⟩ cross-check against FockState + logical X_L / H_L
@@ -301,7 +315,7 @@ def test_gaussian_mixture_cat_gkp_and_qec():
     cg = ketrs.cv.ModeCircuit(1).set_input(0, ketrs.cv.ModeState.gkp(eps))
     mg = ketrs.cv.GaussianMixture.from_circuit(cg)
     fg = ketrs.cv.FockState.from_circuit(cg, cutoff=55)
-    assert fg.truncation_error() < 1e-5
+    assert fg.truncation_error < 1e-5
     assert mg.mean_photons(0) == pytest.approx(fg.mean_photons(0), abs=1e-4)
     assert mg.homodyne_pdf(0.0, 0.0, 0) > 0.4
     assert mg.homodyne_pdf(0.0, d_grid, 0) < 1e-3
@@ -365,16 +379,22 @@ def test_bosonic_mps_planner_and_gpu():
         c16.beam_splitter(0.35, 0.2, i, i + 1)
     mps16 = ketrs.cv.BosonicMps.from_circuit(c16, cutoff=8, max_bond=24)
     assert mps16.max_bond_dim <= 24
-    assert mps16.truncation_error() < 1e-3
+    assert mps16.truncation_error < 1e-3
 
     # Automatic planner routes each class and honors explicit overrides
     g = ketrs.cv.ModeCircuit(4).squeeze(0.5, 0.0, 0).beam_splitter(0.7, 0.0, 0, 1)
     assert ketrs.cv.plan_circuit(g).backend == "gaussian"
-    assert ketrs.cv.plan_circuit(g, prefer_backend="bosonic_mps").backend == "bosonic_mps"
+    assert (
+        ketrs.cv.plan_circuit(g, prefer_backend="bosonic_mps").backend == "bosonic_mps"
+    )
     assert ketrs.cv.plan_circuit(c, cutoff=10).backend == "fock"
     assert ketrs.cv.plan_circuit(c16, cutoff=10).backend == "bosonic_mps"
 
-    cat_c = ketrs.cv.ModeCircuit(2).set_input(0, ketrs.cv.ModeState.cat(2.0)).beam_splitter(0.7, 0.0, 0, 1)
+    cat_c = (
+        ketrs.cv.ModeCircuit(2)
+        .set_input(0, ketrs.cv.ModeState.cat(2.0))
+        .beam_splitter(0.7, 0.0, 0, 1)
+    )
     assert ketrs.cv.plan_circuit(cat_c).backend == "gaussian_mixture"
 
     hom = (
@@ -394,7 +414,9 @@ def test_bosonic_mps_planner_and_gpu():
         assert np.allclose(gf.amplitudes(), fock.amplitudes(), atol=1e-11)
 
         rng = np.random.default_rng(7)
-        mat = rng.normal(scale=0.3, size=(14, 14)) + 1j * rng.normal(scale=0.3, size=(14, 14))
+        mat = rng.normal(scale=0.3, size=(14, 14)) + 1j * rng.normal(
+            scale=0.3, size=(14, 14)
+        )
         p_cpu = ketrs.cv.permanent(mat)
         p_gpu = ketrs.cv.permanent_gpu(mat)
         assert abs(p_gpu - p_cpu) / max(abs(p_cpu), 1.0) < 1e-11
@@ -408,6 +430,7 @@ def test_hybrid_qubit_qumode_circuits():
     assert st.probability(1, [0]) == pytest.approx(math.cos(theta) ** 2, abs=1e-12)
     assert st.probability(0, [1]) == pytest.approx(math.sin(theta) ** 2, abs=1e-12)
     assert st.mean_photons(0) == pytest.approx(math.sin(theta) ** 2, abs=1e-12)
+    assert st.truncation_error == pytest.approx(0.0, abs=1e-12)
 
     # Cat state synthesis via H -> CD(α) -> H + postselect qubit
     r = 1.5
@@ -467,7 +490,11 @@ def test_hybrid_qubit_qumode_circuits():
 
 def test_cv_validation_and_planner_edge_cases():
     # Planner routes mixed + non-Gaussian to fock_density_matrix
-    th_kerr = ketrs.cv.ModeCircuit(1).set_input(0, ketrs.cv.ModeState.thermal(0.5)).kerr(0.2, 0)
+    th_kerr = (
+        ketrs.cv.ModeCircuit(1)
+        .set_input(0, ketrs.cv.ModeState.thermal(0.5))
+        .kerr(0.2, 0)
+    )
     assert ketrs.cv.plan_circuit(th_kerr).backend == "fock_density_matrix"
 
     # Non-finite bind / NaN passive / non-unitary boson_sample / asymmetric hafnian rejected
@@ -477,7 +504,9 @@ def test_cv_validation_and_planner_edge_cases():
     with pytest.raises(ValueError):
         c.bind([float("nan")])
     with pytest.raises(ValueError):
-        ketrs.cv.ModeCircuit(2).passive([0, 1], np.full((2, 2), float("nan"), dtype=np.complex128))
+        ketrs.cv.ModeCircuit(2).passive(
+            [0, 1], np.full((2, 2), float("nan"), dtype=np.complex128)
+        )
     with pytest.raises(ValueError):
         ketrs.cv.boson_sample(2.0 * np.eye(2, dtype=np.complex128), [1, 0], 10)
     with pytest.raises(ValueError):
@@ -604,7 +633,11 @@ def test_tbi_builders_pseudo_pnr_and_banded_gbs():
 
 def test_cv_unified_api_auto_cutoff_and_run_cv():
     # Instance run() returns None on measurement-free circuits and ndarray on measured ones
-    c_u = ketrs.cv.ModeCircuit(2).displace(0.5, 0.0, 0).beam_splitter(math.pi / 4, 0.0, 0, 1)
+    c_u = (
+        ketrs.cv.ModeCircuit(2)
+        .displace(0.5, 0.0, 0)
+        .beam_splitter(math.pi / 4, 0.0, 0, 1)
+    )
     g = ketrs.cv.GaussianState(2)
     assert g.run(c_u) is None
     assert g.mean_photons(0) == pytest.approx(0.125, abs=1e-12)
@@ -632,7 +665,12 @@ def test_cv_unified_api_auto_cutoff_and_run_cv():
     assert res is not None and res.shape == (1,)
 
     # Optional auto-estimated cutoff across FockState, BosonicMps, FockDensityMatrix
-    c_kerr = ketrs.cv.ModeCircuit(2).displace(0.8, 0.0, 0).kerr(0.2, 0).beam_splitter(0.4, 0.0, 0, 1)
+    c_kerr = (
+        ketrs.cv.ModeCircuit(2)
+        .displace(0.8, 0.0, 0)
+        .kerr(0.2, 0)
+        .beam_splitter(0.4, 0.0, 0, 1)
+    )
     f_auto = ketrs.cv.FockState.from_circuit(c_kerr)
     bm_auto = ketrs.cv.BosonicMps.from_circuit(c_kerr)
     dm_auto = ketrs.cv.FockDensityMatrix.from_circuit(c_kerr)
@@ -650,7 +688,11 @@ def test_cv_unified_api_auto_cutoff_and_run_cv():
     assert st_bm.mean_photons(0) == pytest.approx(st_f.mean_photons(0), abs=1e-8)
 
     # sample_cv works end-to-end including GBS & BosonSampler & unified (circuit, shots) order
-    c_gbs = ketrs.cv.ModeCircuit(2).squeeze(0.4, 0.0, 0).beam_splitter(math.pi / 4, 0.0, 0, 1)
+    c_gbs = (
+        ketrs.cv.ModeCircuit(2)
+        .squeeze(0.4, 0.0, 0)
+        .beam_splitter(math.pi / 4, 0.0, 0, 1)
+    )
     c_gbs.measure_photons(0)
     c_gbs.measure_photons(1)
     s_gbs = ketrs.cv.sample_cv(c_gbs, 200, seed=19)
@@ -722,13 +764,20 @@ def test_hybrid_parameters_feedforward_noise_and_bridges():
     np.testing.assert_allclose(sv.amplitudes(), st.amplitudes(), atol=1e-15)
 
     # Bridge: BosonicMps <-> unified MPS
-    mc = ketrs.cv.ModeCircuit(3).displace(0.5, 0.0, 0).beam_splitter(0.4, 0.0, 0, 1).kerr(0.2, 1)
+    mc = (
+        ketrs.cv.ModeCircuit(3)
+        .displace(0.5, 0.0, 0)
+        .beam_splitter(0.4, 0.0, 0, 1)
+        .kerr(0.2, 1)
+    )
     bm = ketrs.cv.BosonicMps.from_circuit(mc, cutoff=8)
     mps = bm.to_mps()
     assert mps.dims == [8, 8, 8]
     assert mps.amplitude([1, 0, 0]) == pytest.approx(bm.amplitude([1, 0, 0]), abs=1e-12)
     bm_back = ketrs.cv.BosonicMps.from_mps(mps)
-    assert bm_back.amplitude([1, 0, 0]) == pytest.approx(bm.amplitude([1, 0, 0]), abs=1e-12)
+    assert bm_back.amplitude([1, 0, 0]) == pytest.approx(
+        bm.amplitude([1, 0, 0]), abs=1e-12
+    )
 
 
 def test_cv_auto_cutoff_tolerance_warnings_and_planner_edge_cases():
@@ -744,7 +793,7 @@ def test_cv_auto_cutoff_tolerance_warnings_and_planner_edge_cases():
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             st = ketrs.cv.FockState.from_circuit(c)
-        assert st.truncation_error() <= 1e-6
+        assert st.truncation_error <= 1e-6
         assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
     # Extreme squeezing capped at MAX_AUTO_CUTOFF emits RuntimeWarning when auto-estimated
@@ -762,7 +811,7 @@ def test_cv_auto_cutoff_tolerance_warnings_and_planner_edge_cases():
     assert plan.tolerance == pytest.approx(1e-6)
     st_bound = plan.run(pc.bind([3.0]))
     assert isinstance(st_bound, ketrs.cv.FockState)
-    assert st_bound.truncation_error() <= 1e-6
+    assert st_bound.truncation_error <= 1e-6
 
     # Repeated terminal measurement on the same mode emits 0.0 on the second column
     rep = ketrs.cv.ModeCircuit(2).squeeze(1.0, 0.0, 0)
@@ -772,6 +821,3 @@ def test_cv_auto_cutoff_tolerance_warnings_and_planner_edge_cases():
     assert samples.shape == (64, 2)
     assert np.any(samples[:, 0] > 0.0)
     assert np.all(samples[:, 1] == 0.0)
-
-
-

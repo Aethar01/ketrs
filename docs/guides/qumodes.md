@@ -155,7 +155,7 @@ for i in range(15):
 
 # 16 modes at cutoff 8 (8^16 ≈ 2.8e14 dense amplitudes) runs in < 1 ms as an MPS
 mps = ketrs.cv.BosonicMps.from_circuit(c, cutoff=8, max_bond=24)
-print("max bond:", mps.max_bond_dim, "truncation error:", mps.truncation_error())
+print("max bond:", mps.max_bond_dim, "truncation error:", mps.truncation_error)
 
 # Bridge directly to unified MPS for DMRG, TDVP, or MPO expectations
 unified_mps = mps.to_mps()

@@ -7,10 +7,9 @@ import sysconfig
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import ketrs
 import numpy as np
 import pytest
-
-import ketrs
 
 THREADS = 8
 
@@ -65,7 +64,9 @@ def test_shared_state_reads():
     want = (state.expectation(observable), state.probabilities())
 
     def read(_):
-        return [(state.expectation(observable), state.probabilities()) for _ in range(20)]
+        return [
+            (state.expectation(observable), state.probabilities()) for _ in range(20)
+        ]
 
     for results in run_together(read):
         for value, probs in results:

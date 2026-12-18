@@ -43,8 +43,8 @@ def from_qiskit(qc: QuantumCircuit) -> Circuit:
 
     Qiskit parameters become ketrs parameters in the order of
     ``qc.parameters``, so ``circuit.bind(values)`` takes the same values as
-    ``qc.assign_parameters(values)``. Gate angles may be any expression
-    linear in one parameter, such as ``2*θ + 1``.
+    ``qc.assign_parameters(values)``. Gate angles may be any affine expression
+    in the circuit parameters, such as ``2*θ - 0.5*φ + 1``.
 
     Measurements, resets, ``if_test`` and ``while_loop`` blocks (conditioned
     on a bit, a register or a classical expression on them), ``break_loop``,
@@ -56,14 +56,20 @@ def from_qiskit(qc: QuantumCircuit) -> Circuit:
     """
     circ = Circuit(qc.num_qubits, qc.num_clbits)
     parameters = dict(zip(qc.parameters, circ.parameters(len(qc.parameters))))
-    phase = _append_all(circ, qc, list(range(qc.num_qubits)), list(range(qc.num_clbits)), parameters)
+    phase = _append_all(
+        circ, qc, list(range(qc.num_qubits)), list(range(qc.num_clbits)), parameters
+    )
     # Add rather than assign: Pauli evolutions may already have added phase.
     circ.global_phase += phase
     return circ
 
 
 def _append_all(
-    circ: Circuit, qc: QuantumCircuit, qubit_map: list[int], clbit_map: list[int], parameters: dict
+    circ: Circuit,
+    qc: QuantumCircuit,
+    qubit_map: list[int],
+    clbit_map: list[int],
+    parameters: dict,
 ) -> float:
     """Append every instruction of ``qc``, whose qubit and classical bit k are
     ``qubit_map[k]`` and ``clbit_map[k]`` in ``circ``. Returns the total
@@ -77,15 +83,19 @@ def _append_all(
     return phase
 
 
-def _append(circ: Circuit, op: Instruction, qubits: list[int], clbits: list[int], context) -> float:
-    qc, clbit_map, parameters = context
+def _append(
+    circ: Circuit, op: Instruction, qubits: list[int], clbits: list[int], context
+) -> float:
+    _, _, parameters = context
     name = op.name
     if name in _IGNORED or name.startswith("save_"):
         return 0.0
     if name in _DIRECT and len(op.params) == _DIRECT[name]:
         angles = [_angle(p, parameters) for p in op.params]
         if name == "u" and any(isinstance(a, Parameter) for a in angles):
-            raise NotImplementedError("parametric u gates are not supported; use rx/ry/rz")
+            raise NotImplementedError(
+                "parametric u gates are not supported; use rx/ry/rz"
+            )
         getattr(circ, name)(*angles, *qubits)
         return 0.0
     if name == "unitary" and len(qubits) in (1, 2):
@@ -113,13 +123,18 @@ def _append(circ: Circuit, op: Instruction, qubits: list[int], clbits: list[int]
         return 0.0
     if name == "while_loop":
         condition = _condition(op.condition, context)
-        circ.while_loop(condition, _block(circ, op.params[0], qubits, clbits, parameters))
+        circ.while_loop(
+            condition, _block(circ, op.params[0], qubits, clbits, parameters)
+        )
         return 0.0
     if name == "for_loop":
         # Unrolled, binding the loop parameter on each pass.
         indices, loop_parameter, body = op.params
         blocks = [
-            body if loop_parameter is None else body.assign_parameters({loop_parameter: index}) for index in indices
+            body
+            if loop_parameter is None
+            else body.assign_parameters({loop_parameter: index})
+            for index in indices
         ]
         if _breaks(body):
             circ.for_loop([_block(circ, b, qubits, clbits, parameters) for b in blocks])
@@ -145,19 +160,27 @@ def _breaks(body: QuantumCircuit) -> bool:
         name = inst.operation.name
         if name in ("break_loop", "continue_loop"):
             return True
-        if name == "if_else" and any(b is not None and _breaks(b) for b in inst.operation.params):
+        if name == "if_else" and any(
+            b is not None and _breaks(b) for b in inst.operation.params
+        ):
             return True
     return False
 
 
-def _append_if_else(circ: Circuit, op: Instruction, qubits: list[int], clbits: list[int], context) -> None:
+def _append_if_else(
+    circ: Circuit, op: Instruction, qubits: list[int], clbits: list[int], context
+) -> None:
     """An ``if_test`` block. Its branches use only the qubits and classical
     bits of the instruction; its condition names bits of the enclosing
     circuit."""
     _, _, parameters = context
     true_body, false_body = op.params
     then = _block(circ, true_body, qubits, clbits, parameters)
-    otherwise = None if false_body is None else _block(circ, false_body, qubits, clbits, parameters)
+    otherwise = (
+        None
+        if false_body is None
+        else _block(circ, false_body, qubits, clbits, parameters)
+    )
     circ.if_expr(_condition(op.condition, context), then, otherwise)
 
 
@@ -169,13 +192,23 @@ def _append_store(circ: Circuit, op: Instruction, context) -> None:
     qc, clbit_map, _ = context
     target = op.lvalue.var if isinstance(op.lvalue, expr.Var) else None
     if not isinstance(target, Clbit):
-        raise NotImplementedError(f"can only store into single classical bits, not {op.lvalue!r}")
+        raise NotImplementedError(
+            f"can only store into single classical bits, not {op.lvalue!r}"
+        )
     circ.assign(clbit_map[qc.find_bit(target).index], _condition(op.rvalue, context))
 
 
-def _block(circ: Circuit, body: QuantumCircuit, qubits: list[int], clbits: list[int], parameters) -> Circuit:
+def _block(
+    circ: Circuit,
+    body: QuantumCircuit,
+    qubits: list[int],
+    clbits: list[int],
+    parameters,
+) -> Circuit:
     """A control-flow block as a circuit on all of ``circ``'s bits."""
     out = Circuit(circ.n_qubits, circ.n_clbits)
+    if circ.n_parameters > 0:
+        out.parameters(circ.n_parameters)
     out.global_phase += _append_all(out, body, qubits, clbits, parameters)
     return out
 
@@ -183,7 +216,7 @@ def _block(circ: Circuit, body: QuantumCircuit, qubits: list[int], clbits: list[
 def _condition(condition, context) -> tuple:
     """A Qiskit condition (a ``(bit or register, value)`` pair or a
     classical expression) as a ketrs expression tuple."""
-    from qiskit.circuit import Clbit, ClassicalRegister
+    from qiskit.circuit import ClassicalRegister, Clbit
     from qiskit.circuit.classical import expr
 
     qc, clbit_map, _ = context
@@ -245,7 +278,9 @@ def pauli_sum_from_qiskit(
     terms = []
     for label, coeff in op.to_list():
         if abs(complex(coeff).imag) > 1e-12:
-            raise ValueError(f"coefficient {coeff} of {label} is not real; PauliSum is Hermitian")
+            raise ValueError(
+                f"coefficient {coeff} of {label} is not real; PauliSum is Hermitian"
+            )
         chars = ["I"] * width
         for k, ch in enumerate(reversed(label)):
             chars[width - 1 - qubits[k]] = ch
@@ -287,7 +322,9 @@ def noise_model_from_aer(noise_model: AerNoiseModel) -> NoiseModel:
     def channel(k):
         if k not in channels:
             return None
-        return Channel.from_kraus([np.asarray(m, dtype=complex) for m in channels[k][1].data])
+        return Channel.from_kraus(
+            [np.asarray(m, dtype=complex) for m in channels[k][1].data]
+        )
 
     readout = None
     if noise_model._default_readout_error is not None:
@@ -309,6 +346,7 @@ def _append_controlled(circ: Circuit, op: Instruction, qubits: list[int]) -> boo
     an ``AnnotatedOperation`` with one control modifier) as a ketrs
     multi-controlled gate or swap. Returns False if it isn't one."""
     from qiskit.circuit import AnnotatedOperation, ControlledGate, ControlModifier
+    from qiskit.exceptions import QiskitError
 
     if isinstance(op, ControlledGate):
         base, k, state = op.base_gate, op.num_ctrl_qubits, op.ctrl_state
@@ -317,7 +355,11 @@ def _append_controlled(circ: Circuit, op: Instruction, qubits: list[int]) -> boo
         and len(op.modifiers) == 1
         and isinstance(op.modifiers[0], ControlModifier)
     ):
-        base, k, state = op.base_op, op.modifiers[0].num_ctrl_qubits, op.modifiers[0].ctrl_state
+        base, k, state = (
+            op.base_op,
+            op.modifiers[0].num_ctrl_qubits,
+            op.modifiers[0].ctrl_state,
+        )
     else:
         return False
     if state != (1 << k) - 1 or any(not _is_bound(p) for p in op.params):
@@ -331,16 +373,30 @@ def _append_controlled(circ: Circuit, op: Instruction, qubits: list[int]) -> boo
     # The block of the full matrix where every control is set keeps phases
     # that some gates (such as ``cu``'s γ) carry outside their base gate.
     # Controls are the low bits of the index and the target the next one.
-    try:
-        if op.num_qubits > 8:
-            raise ValueError("too large to build")
-        ones = (1 << k) - 1
-        idx = [ones, ones | 1 << k]
-        matrix = op.to_matrix()[np.ix_(idx, idx)]
-    except Exception:
+    matrix = None
+    if op.num_qubits <= 8:
+        try:
+            ones = (1 << k) - 1
+            idx = [ones, ones | 1 << k]
+            matrix = op.to_matrix()[np.ix_(idx, idx)]
+        except (
+            QiskitError,
+            AttributeError,
+            NotImplementedError,
+            TypeError,
+            ValueError,
+        ):
+            matrix = None
+    if matrix is None:
         try:
             matrix = base.to_matrix()
-        except Exception:
+        except (
+            QiskitError,
+            AttributeError,
+            NotImplementedError,
+            TypeError,
+            ValueError,
+        ):
             return False
     circ.multi_controlled(np.asarray(matrix, dtype=complex).tolist(), controls, rest[0])
     return True
@@ -409,4 +465,6 @@ def _float(value) -> float:
     try:
         return float(value)
     except TypeError:
-        raise ValueError(f"unbound parameter {value!r}; bind parameters first") from None
+        raise ValueError(
+            f"unbound parameter {value!r}; bind parameters first"
+        ) from None

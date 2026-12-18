@@ -1,8 +1,8 @@
 //! Python bindings for density matrices and noise.
 
 use super::{
-    Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner, clbit_string_counts,
-    is_writeable, maybe_lower_circuit, pick_rng, rng_from_seed, to_py_err,
+    Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner, copy_rng, is_writeable,
+    maybe_lower_circuit, pick_rng, rng_from_seed, sample_counts_dict, to_py_err,
 };
 use ketrs::{Channel, Complex64 as C64, DensityMatrix, NoiseModel, PauliString};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -116,8 +116,9 @@ impl PyChannel {
 /// Noise after every gate: `one_qubit` (a 1-qubit `Channel`) on each qubit
 /// of a gate, except that two-qubit gates get `two_qubit` on the pair when
 /// it is given. `readout = (p10, p01)` gives the chances that a measurement
-/// records 1 for outcome 0 and 0 for outcome 1; statevector trajectories
-/// (`Statevector.run`/`sample_circuit` with `noise=`) apply it.
+/// records 1 for outcome 0 and 0 for outcome 1. Supported by
+/// `DensityMatrix`, `Statevector`, `MPS`, `GpuStatevector`, and
+/// `StabilizerState` (`run` / `from_circuit` / `sample_circuit` with `noise=`).
 #[pyclass(name = "NoiseModel", module = "ketrs", frozen)]
 pub(crate) struct PyNoiseModel {
     pub(crate) inner: NoiseModel,
@@ -158,6 +159,15 @@ impl PyNoiseModel {
     }
 }
 
+fn check_density_qubits(n_qubits: usize) -> PyResult<()> {
+    if n_qubits.saturating_mul(2) >= usize::BITS as usize {
+        return Err(PyValueError::new_err(format!(
+            "n_qubits ({n_qubits}) is too large for a DensityMatrix (dimension overflow)"
+        )));
+    }
+    Ok(())
+}
+
 /// A mixed state of `n` qubits as a density matrix: twice the qubits of a
 /// statevector in memory. Runs unitary circuits, channels, and circuits
 /// with a noise model after every gate.
@@ -183,6 +193,7 @@ impl PyDensityMatrix {
         } else {
             n_qubits.extract::<usize>()?
         };
+        check_density_qubits(n)?;
         Ok(PyDensityMatrix {
             inner: py.detach(|| DensityMatrix::zero(n)),
             rng: rng_from_seed(seed),
@@ -203,6 +214,7 @@ impl PyDensityMatrix {
         encoding: Option<&str>,
     ) -> PyResult<Self> {
         let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
+        check_density_qubits(circ.n_qubits())?;
         let inner = match noise {
             Some(noise) => {
                 let n = &noise.inner;
@@ -232,6 +244,7 @@ impl PyDensityMatrix {
                 "density matrices are built from complex128 qubit statevectors",
             ));
         };
+        check_density_qubits(psi.n_qubits())?;
         Ok(PyDensityMatrix {
             inner: py.detach(|| DensityMatrix::from_statevector(psi)),
             rng: rng_from_seed(seed),
@@ -285,23 +298,20 @@ impl PyDensityMatrix {
 
     /// Independent copy of this density matrix.
     #[pyo3(signature = (seed=None))]
-    fn copy(&self, seed: Option<u64>) -> Self {
-        let rng = match seed {
-            Some(s) => rng_from_seed(Some(s)),
-            None => self.rng.clone(),
-        };
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         PyDensityMatrix {
-            inner: self.inner.clone(),
-            rng,
+            inner: py.detach(|| self.inner.clone()),
+            rng: copy_rng(&self.rng, seed),
         }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy(None)
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy(None)
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
+        self.copy(py, None)
     }
 
     /// Apply `circuit` in place (`ρ → UρU†`), optionally with `noise` after
@@ -346,18 +356,13 @@ impl PyDensityMatrix {
         noise: Option<PyRef<'_, PyNoiseModel>>,
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (rho, circ) = (&self.inner, &circuit.inner);
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let counts = match noise {
-            Some(noise) => {
-                let nm = &noise.inner;
-                py.detach(|| rho.sample_noisy(circ, nm, shots, rng))
-            }
-            None => py.detach(|| rho.sample_circuit(circ, shots, rng)),
-        }
-        .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        let Self { inner, rng } = self;
+        let (rho, circ) = (&*inner, &circuit.inner);
+        let noise_ref = noise.as_ref().map(|n| &n.inner);
+        sample_counts_dict(py, rng, seed, |r| match noise_ref {
+            Some(nm) => rho.sample_noisy(circ, nm, shots, r),
+            None => rho.sample_circuit(circ, shots, r),
+        })
     }
 
     /// Apply `channel` to `qubits`.
@@ -374,7 +379,8 @@ impl PyDensityMatrix {
 
     /// The matrix as a 2-D complex array.
     fn to_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<C64>>> {
-        let dim = 1 << self.inner.n_qubits();
+        check_density_qubits(self.inner.n_qubits())?;
+        let dim = 1usize << self.inner.n_qubits();
         let mat = py.detach(|| self.inner.to_matrix());
         PyArray1::from_vec(py, mat).reshape([dim, dim])
     }
@@ -463,14 +469,8 @@ impl PyDensityMatrix {
         seed: Option<u64>,
     ) -> Bound<'py, PyArray1<usize>> {
         let Self { inner, rng } = self;
-        let mut local_rng;
-        let r = match seed {
-            Some(sd) => {
-                local_rng = rng_from_seed(Some(sd));
-                &mut local_rng
-            }
-            None => rng,
-        };
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         let samples = py.detach(|| inner.sample(shots, r));
         PyArray1::from_vec(py, samples)
     }
@@ -485,10 +485,7 @@ impl PyDensityMatrix {
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let Self { inner, rng } = self;
-        let mut local_rng = None;
-        let r = pick_rng(rng, seed, &mut local_rng);
-        let counts = py.detach(|| inner.sample_counts(shots, r));
-        clbit_string_counts(py, counts)
+        sample_counts_dict(py, rng, seed, |r| Ok(inner.sample_counts(shots, r)))
     }
 }
 

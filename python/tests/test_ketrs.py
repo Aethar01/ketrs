@@ -2,16 +2,15 @@
 
 import copy
 
+import ketrs
 import numpy as np
 import pytest
+from ketrs.qiskit import from_qiskit
 from qiskit import QuantumCircuit
 from qiskit.circuit.library import QFTGate
 from qiskit.circuit.random import random_circuit
 from qiskit.quantum_info import SparsePauliOp
 from qiskit.quantum_info import Statevector as QiskitStatevector
-
-import ketrs
-from ketrs.qiskit import from_qiskit
 
 
 def run(qc: QuantumCircuit) -> np.ndarray:
@@ -40,9 +39,13 @@ def test_qft_matches_qiskit_library():
     qc.append(QFTGate(5), range(5))
     np.testing.assert_allclose(run(qc), QiskitStatevector(qc).data, atol=1e-10)
 
-    state = ketrs.Statevector.from_amplitudes(QiskitStatevector.from_label("00101").data)
+    state = ketrs.Statevector.from_amplitudes(
+        QiskitStatevector.from_label("00101").data
+    )
     state.run(ketrs.library.qft(5))
-    np.testing.assert_allclose(state.amplitudes(), QiskitStatevector(qc).data, atol=1e-10)
+    np.testing.assert_allclose(
+        state.amplitudes(), QiskitStatevector(qc).data, atol=1e-10
+    )
 
 
 def test_unitary_gates_use_qiskit_ordering():
@@ -93,7 +96,9 @@ def test_multi_controlled_gates_match_qiskit():
     qc.cu(0.3, 0.4, 0.5, 0.6, 2, 5)
     qc.append(UGate(0.2, 0.1, -0.3).control(3, annotated=False), [0, 1, 2, 4])
     # Open controls fall back to Qiskit's definition.
-    qc.append(UGate(0.2, 0.1, -0.3).control(2, ctrl_state="01", annotated=False), [0, 1, 3])
+    qc.append(
+        UGate(0.2, 0.1, -0.3).control(2, ctrl_state="01", annotated=False), [0, 1, 3]
+    )
     qc.append(SwapGate().control(2, annotated=False), [4, 0, 2, 5])
     qc.append(UGate(0.5, 0.2, 0.1).control(2, annotated=True), [5, 3, 0])
     assert np.allclose(run(qc), QiskitStatevector(qc).data, atol=1e-12)
@@ -239,7 +244,9 @@ def test_qiskit_store_into_clbits():
     qc.h(1)
     qc.measure(1, 1)
     with qc.if_test((qc.clbits[0], 1)) as otherwise:
-        qc.store(qc.clbits[2], expr.logic_and(qc.clbits[0], expr.logic_not(qc.clbits[1])))
+        qc.store(
+            qc.clbits[2], expr.logic_and(qc.clbits[0], expr.logic_not(qc.clbits[1]))
+        )
     with otherwise:
         qc.store(qc.clbits[2], True)
     counts = ketrs.Statevector(2, seed=4).sample_circuit(from_qiskit(qc), 400)
@@ -264,11 +271,10 @@ def test_nonlinear_parameter_is_rejected():
 
 # --- Pauli rotations, Hamiltonians, real statevectors --------------------------
 
-from qiskit.circuit.library import PauliEvolutionGate  # noqa: E402
-from qiskit.synthesis import LieTrotter, SuzukiTrotter  # noqa: E402
-from scipy.linalg import expm  # noqa: E402
-
-from ketrs.qiskit import pauli_sum_from_qiskit  # noqa: E402
+from ketrs.qiskit import pauli_sum_from_qiskit
+from qiskit.circuit.library import PauliEvolutionGate
+from qiskit.synthesis import LieTrotter, SuzukiTrotter
+from scipy.linalg import expm
 
 ISING = SparsePauliOp.from_list(
     [("ZZII", -1.0), ("IZZI", -1.0), ("IIZZ", -1.0), ("XIII", -0.7), ("IXII", -0.7),
@@ -285,7 +291,11 @@ def test_two_qubit_rotations_match_qiskit(gate):
 
 @pytest.mark.parametrize(
     "synthesis",
-    [LieTrotter(reps=3), SuzukiTrotter(order=2, reps=2), SuzukiTrotter(order=4, reps=1)],
+    [
+        LieTrotter(reps=3),
+        SuzukiTrotter(order=2, reps=2),
+        SuzukiTrotter(order=4, reps=1),
+    ],
     ids=["lie", "suzuki2", "suzuki4"],
 )
 def test_pauli_evolution_gate_matches_qiskit(synthesis):
@@ -311,9 +321,10 @@ def test_evolve_matches_scipy_expm():
 
 def test_apply_pauli_sum_matches_matrix():
     psi0 = QiskitStatevector(random_circuit(4, depth=4, seed=6)).data
-    got = ketrs.Statevector.from_amplitudes(psi0).apply_operator(pauli_sum_from_qiskit(ISING))
+    got = ketrs.Statevector.from_amplitudes(psi0).apply_operator(
+        pauli_sum_from_qiskit(ISING)
+    )
     np.testing.assert_allclose(got.amplitudes(), ISING.to_matrix() @ psi0, atol=1e-12)
-
 
 
 def random_sparse_hermitian(n_qubits, density, seed):
@@ -334,17 +345,26 @@ def test_sparse_operator_matches_dense_matrix():
     psi0 = QiskitStatevector(random_circuit(5, depth=4, seed=7)).data
     dense = matrix.toarray()
     state = ketrs.Statevector.from_amplitudes(psi0)
-    assert state.expectation(op) == pytest.approx(np.real(psi0.conj() @ dense @ psi0), abs=1e-12)
-    np.testing.assert_allclose(state.apply_operator(op).amplitudes(), dense @ psi0, atol=1e-12)
+    assert state.expectation(op) == pytest.approx(
+        np.real(psi0.conj() @ dense @ psi0), abs=1e-12
+    )
+    np.testing.assert_allclose(
+        state.apply_operator(op).amplitudes(), dense @ psi0, atol=1e-12
+    )
     state.evolve(op, 0.7)
-    np.testing.assert_allclose(state.amplitudes(), expm(-0.7j * dense) @ psi0, atol=1e-10)
+    np.testing.assert_allclose(
+        state.amplitudes(), expm(-0.7j * dense) @ psi0, atol=1e-10
+    )
 
 
 def test_sparse_operator_equals_its_pauli_sum():
     op = ketrs.SparseOperator.from_scipy(ISING.to_matrix(sparse=True))
     h = pauli_sum_from_qiskit(ISING)
     psi0 = QiskitStatevector(random_circuit(4, depth=4, seed=8)).data
-    a, b = ketrs.Statevector.from_amplitudes(psi0), ketrs.Statevector.from_amplitudes(psi0)
+    a, b = (
+        ketrs.Statevector.from_amplitudes(psi0),
+        ketrs.Statevector.from_amplitudes(psi0),
+    )
     a.evolve(op, 1.3)
     b.evolve(h, 1.3)
     np.testing.assert_allclose(a.amplitudes(), b.amplitudes(), atol=1e-10)
@@ -352,16 +372,22 @@ def test_sparse_operator_equals_its_pauli_sum():
 
 def test_sparse_operator_on_real_states():
     real = random_sparse_hermitian(4, 0.2, seed=2).real
-    complex_op = ketrs.SparseOperator.from_scipy(random_sparse_hermitian(4, 0.2, seed=3))
+    complex_op = ketrs.SparseOperator.from_scipy(
+        random_sparse_hermitian(4, 0.2, seed=3)
+    )
     psi0 = np.random.default_rng(4).normal(size=16)
     psi0 /= np.linalg.norm(psi0)
     state = ketrs.Statevector.from_amplitudes(psi0)
     op = ketrs.SparseOperator.from_scipy(real)
-    assert op.is_real()
-    np.testing.assert_allclose(state.apply_operator(op).amplitudes(), real @ psi0, atol=1e-12)
+    assert op.is_real
+    np.testing.assert_allclose(
+        state.apply_operator(op).amplitudes(), real @ psi0, atol=1e-12
+    )
     # The imaginary, antisymmetric part drops out of a real expectation value.
     dense = random_sparse_hermitian(4, 0.2, seed=3).toarray()
-    assert state.expectation(complex_op) == pytest.approx(psi0 @ dense.real @ psi0, abs=1e-12)
+    assert state.expectation(complex_op) == pytest.approx(
+        psi0 @ dense.real @ psi0, abs=1e-12
+    )
     with pytest.raises(ValueError, match="real"):
         state.apply_operator(complex_op)
     with pytest.raises(ValueError, match="complex"):
@@ -381,17 +407,27 @@ def test_sparse_operator_rejects_bad_input():
     with pytest.raises(ValueError, match="SparseOperator"):
         ketrs.lowest_eigenstates(op, 3)
 
-NUMPY_DTYPE = {"complex": "complex128", "real": "float64", "complex64": "complex64", "float32": "float32"}
+
+NUMPY_DTYPE = {
+    "complex": "complex128",
+    "real": "float64",
+    "complex64": "complex64",
+    "float32": "float32",
+}
 
 
 @pytest.mark.parametrize("dtype", ["complex", "real", "complex64", "float32"])
 def test_lowest_eigenstates_match_numpy(dtype):
-    real_ising = SparsePauliOp.from_list([(l, c) for l, c in ISING.to_list() if l != "YYII"])
+    real_ising = SparsePauliOp.from_list(
+        [(l, c) for l, c in ISING.to_list() if l != "YYII"]
+    )
     h = pauli_sum_from_qiskit(real_ising)
     want = np.linalg.eigvalsh(real_ising.to_matrix().real)[:4]
     found = ketrs.lowest_eigenstates(h, 4, k=4, dtype=dtype)
     single = dtype in ("complex64", "float32")
-    np.testing.assert_allclose([e.energy for e in found], want, atol=1e-4 if single else 1e-8)
+    np.testing.assert_allclose(
+        [e.energy for e in found], want, atol=1e-4 if single else 1e-8
+    )
     assert found[0].state.dtype == NUMPY_DTYPE[dtype]
     assert max(e.residual for e in found) < (1e-3 if single else 1e-7)
 
@@ -407,18 +443,24 @@ def test_single_precision():
     np.testing.assert_allclose(single.amplitudes(), double.amplitudes(), atol=1e-5)
 
     h = pauli_sum_from_qiskit(ISING.tensor(SparsePauliOp("II")))
-    value, grad = ketrs.Statevector(6, dtype="complex64").expectation_gradient(circ, x, h)
+    value, grad = ketrs.Statevector(6, dtype="complex64").expectation_gradient(
+        circ, x, h
+    )
     want_value, want_grad = ketrs.Statevector(6).expectation_gradient(circ, x, h)
     assert value == pytest.approx(want_value, abs=1e-4)
     np.testing.assert_allclose(grad, want_grad, atol=1e-4)
 
-    evolved = ketrs.Statevector.from_amplitudes(double.amplitudes().astype(np.complex64))
+    evolved = ketrs.Statevector.from_amplitudes(
+        double.amplitudes().astype(np.complex64)
+    )
     evolved.evolve(h, 1.0)
     want = ketrs.Statevector.from_amplitudes(double.amplitudes())
     want.evolve(h, 1.0)
     np.testing.assert_allclose(evolved.amplitudes(), want.amplitudes(), atol=1e-4)
 
-    real = ketrs.Statevector.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1), dtype="float32")
+    real = ketrs.Statevector.from_circuit(
+        ketrs.Circuit(2).h(0).cx(0, 1), dtype="float32"
+    )
     assert real.amplitudes().dtype == np.float32
     assert real.inner(real) == pytest.approx(1.0, abs=1e-6)
     with pytest.raises(ValueError, match="complex"):
@@ -431,7 +473,9 @@ def test_real_statevector():
     circ = ketrs.Circuit(3).h(0).cx(0, 1).ry(0.4, 2).cz(1, 2)
     real = ketrs.Statevector.from_circuit(circ, dtype="real")
     assert real.amplitudes().dtype == np.float64
-    np.testing.assert_allclose(real.amplitudes(), ketrs.Statevector.from_circuit(circ).amplitudes())
+    np.testing.assert_allclose(
+        real.amplitudes(), ketrs.Statevector.from_circuit(circ).amplitudes()
+    )
     with pytest.raises(ValueError, match="complex"):
         ketrs.Statevector.from_circuit(ketrs.Circuit(1).s(0), dtype="real")
     with pytest.raises(ValueError, match="complex"):
@@ -446,8 +490,8 @@ def test_pauli_sum_round_trip():
 
 # --- Parameters and gradients -------------------------------------------------
 
-from qiskit.circuit import Parameter as QiskitParameter  # noqa: E402
-from qiskit.circuit.library import efficient_su2, real_amplitudes  # noqa: E402
+from qiskit.circuit import Parameter as QiskitParameter
+from qiskit.circuit.library import efficient_su2, real_amplitudes
 
 
 def finite_difference(f, x, h=1e-6):
@@ -490,7 +534,9 @@ def test_expectation_gradient_matches_finite_differences(dtype):
     qc = real_amplitudes(5, reps=3) if dtype == "real" else efficient_su2(5, reps=2)
     circ = from_qiskit(qc)
     h = pauli_sum_from_qiskit(
-        SparsePauliOp.from_list([("ZZIII", 1.0), ("IXXII", -0.6), ("IIZIZ", 0.4), ("XIIIX", 0.3)])
+        SparsePauliOp.from_list(
+            [("ZZIII", 1.0), ("IXXII", -0.6), ("IIZIZ", 0.4), ("XIIIX", 0.3)]
+        )
     )
     x = np.random.default_rng(2).uniform(-2, 2, circ.n_parameters)
     start = ketrs.Statevector(5, dtype=dtype)
@@ -507,7 +553,9 @@ def test_adjoint_gradient_for_overlap_loss():
     circ = from_qiskit(efficient_su2(3, reps=2))
     rng = np.random.default_rng(3)
     x = rng.uniform(-2, 2, circ.n_parameters)
-    phi = ketrs.Statevector.from_circuit(circ.bind(rng.uniform(-2, 2, circ.n_parameters)))
+    phi = ketrs.Statevector.from_circuit(
+        circ.bind(rng.uniform(-2, 2, circ.n_parameters))
+    )
 
     def loss(v):
         return abs(phi.inner(ketrs.Statevector.from_circuit(circ.bind(v)))) ** 2
@@ -532,7 +580,7 @@ def heisenberg_op(n: int) -> SparsePauliOp:
 def test_sector_basis_indexing():
     basis = ketrs.SectorBasis(6, [(range(6), 3)])
     states = basis.states()
-    assert len(basis) == 20 and all(bin(s).count("1") == 3 for s in states)
+    assert len(basis) == 20 and all(int(s).bit_count() == 3 for s in states)
     assert [basis.index(int(s)) for s in states] == list(range(20))
     assert 0b000111 in basis and 0b001111 not in basis
 
@@ -546,14 +594,19 @@ def test_sector_evolution_and_eigenstates_match_full():
 
     # A Trotter circuit, run in the sector and on the full space.
     qc = QuantumCircuit(n)
-    qc.append(PauliEvolutionGate(op, time=0.8, synthesis=SuzukiTrotter(order=2, reps=3)), range(n))
+    qc.append(
+        PauliEvolutionGate(op, time=0.8, synthesis=SuzukiTrotter(order=2, reps=3)),
+        range(n),
+    )
     circ = from_qiskit(qc)
     sector = ketrs.SectorStatevector(basis, neel)
     sector.run(circ)
     full = ketrs.Statevector(n)
     full.run(ketrs.Circuit(n).x(0).x(2).x(4).x(6))
     full.run(circ)
-    np.testing.assert_allclose(sector.to_dense().amplitudes(), full.amplitudes(), atol=1e-10)
+    np.testing.assert_allclose(
+        sector.to_dense().amplitudes(), full.amplitudes(), atol=1e-10
+    )
 
     # The lowest energies match the Hamiltonian restricted to the sector.
     states = basis.states()
@@ -664,13 +717,22 @@ def test_mps_tdvp_matches_exact_evolution():
     terms += [("X", [q], 0.7) for q in range(n)]
     op = SparsePauliOp.from_sparse_list(terms, num_qubits=n)
     h = pauli_sum_from_qiskit(op)
-    mps = ketrs.MPS.from_circuit(from_qiskit(efficient_su2(n, reps=3).assign_parameters(
-        np.random.default_rng(4).uniform(-2, 2, efficient_su2(n, reps=3).num_parameters)
-    )), max_bond=64)
+    mps = ketrs.MPS.from_circuit(
+        from_qiskit(
+            efficient_su2(n, reps=3).assign_parameters(
+                np.random.default_rng(4).uniform(
+                    -2, 2, efficient_su2(n, reps=3).num_parameters
+                )
+            )
+        ),
+        max_bond=64,
+    )
     want = ketrs.Statevector.from_amplitudes(mps.to_statevector().amplitudes())
     mps.tdvp(h, 0.7, steps=4)
     want.evolve(h, 0.7)
-    np.testing.assert_allclose(mps.to_statevector().amplitudes(), want.amplitudes(), atol=1e-9)
+    np.testing.assert_allclose(
+        mps.to_statevector().amplitudes(), want.amplitudes(), atol=1e-9
+    )
 
 
 def test_mps_tebd_matches_trotter_statevector():
@@ -691,11 +753,10 @@ def test_dmrg_ground_state_matches_numpy():
     op = heisenberg_op(n)
     want = np.linalg.eigvalsh(op.to_matrix())[0]
     mps = ketrs.MPS.random(n, bond=8, seed=4)
-    energy, sweeps, converged = mps.dmrg(pauli_sum_from_qiskit(op), max_bond=48)
+    energy, _sweeps, converged = mps.dmrg(pauli_sum_from_qiskit(op), max_bond=48)
     assert converged
     assert energy == pytest.approx(want, abs=1e-8)
     assert mps.expectation(pauli_sum_from_qiskit(op)) == pytest.approx(energy, abs=1e-8)
-
 
 
 def test_mps_four_qubit_hops_from_a_product_state():
@@ -741,6 +802,7 @@ def test_mps_four_qubit_hops_from_a_product_state():
     assert coarse < 3e-3
     assert fine < coarse / 3.5
 
+
 # --- OpenQASM --------------------------------------------------------------------------
 
 
@@ -753,7 +815,9 @@ def test_qasm3_from_qiskit_round_trips():
         # Qiskit's exporter drops the global phase of gate definitions (ecr's
         # −π/4, for one), so compare states up to a phase.
         got = ketrs.Statevector.from_circuit(circ).amplitudes()
-        assert abs(np.vdot(got, QiskitStatevector(qc).data)) == pytest.approx(1.0, abs=1e-10)
+        assert abs(np.vdot(got, QiskitStatevector(qc).data)) == pytest.approx(
+            1.0, abs=1e-10
+        )
 
 
 def test_qasm2_from_qiskit_round_trips():
@@ -763,7 +827,9 @@ def test_qasm2_from_qiskit_round_trips():
         qc = random_circuit(4, depth=6, max_operands=2, seed=seed + 20)
         circ = ketrs.from_qasm(qasm2.dumps(qc))
         np.testing.assert_allclose(
-            ketrs.Statevector.from_circuit(circ).amplitudes(), QiskitStatevector(qc).data, atol=1e-10
+            ketrs.Statevector.from_circuit(circ).amplitudes(),
+            QiskitStatevector(qc).data,
+            atol=1e-10,
         )
     # qelib1's gates on three or more qubits, phases included.
     from qiskit.circuit.library import C3SXGate, C3XGate, C4XGate, RC3XGate, RCCXGate
@@ -780,7 +846,9 @@ def test_qasm2_from_qiskit_round_trips():
     qc.cswap(4, 0, 2)
     circ = ketrs.from_qasm(qasm2.dumps(qc))
     np.testing.assert_allclose(
-        ketrs.Statevector.from_circuit(circ).amplitudes(), QiskitStatevector(qc).data, atol=1e-10
+        ketrs.Statevector.from_circuit(circ).amplitudes(),
+        QiskitStatevector(qc).data,
+        atol=1e-10,
     )
 
 
@@ -793,11 +861,15 @@ def test_to_qasm_round_trips_and_qiskit_reads_it():
     source = circ.to_qasm()
     want = ketrs.Statevector.from_circuit(circ).amplitudes()
     back = ketrs.from_qasm(source)
-    np.testing.assert_allclose(ketrs.Statevector.from_circuit(back).amplitudes(), want, atol=1e-10)
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(back).amplitudes(), want, atol=1e-10
+    )
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit import qasm3
 
-    np.testing.assert_allclose(QiskitStatevector(qasm3.loads(source)).data, want, atol=1e-10)
+    np.testing.assert_allclose(
+        QiskitStatevector(qasm3.loads(source)).data, want, atol=1e-10
+    )
 
 
 def test_qasm3_parameters_and_control_flow():
@@ -820,7 +892,9 @@ def test_qasm3_parameters_and_control_flow():
         qc.reset(0)
         qc.h(0)
         qc.measure(0, 0)
-    counts = ketrs.Statevector(1, seed=3).sample_circuit(ketrs.from_qasm(qasm3.dumps(qc)), 200)
+    counts = ketrs.Statevector(1, seed=3).sample_circuit(
+        ketrs.from_qasm(qasm3.dumps(qc)), 200
+    )
     assert counts == {"1": 200}
     with pytest.raises(ValueError, match="line 2"):
         ketrs.from_qasm("qubit q;\nnosuchgate q;")
@@ -830,7 +904,8 @@ def test_qasm3_parameters_and_control_flow():
 
 
 def test_density_matrix_matches_qiskit_kraus_evolution():
-    from qiskit.quantum_info import DensityMatrix as QiskitDensityMatrix, Kraus
+    from qiskit.quantum_info import DensityMatrix as QiskitDensityMatrix
+    from qiskit.quantum_info import Kraus
 
     qc = random_circuit(3, depth=6, seed=4)
     rho = ketrs.DensityMatrix(3)
@@ -848,13 +923,17 @@ def test_density_matrix_matches_qiskit_kraus_evolution():
     assert rho.purity() == pytest.approx(want.purity().real, abs=1e-10)
     h = pauli_sum_from_qiskit(SparsePauliOp.from_list([("XYZ", 0.4), ("ZIZ", -1.0)]))
     assert rho.expectation(h) == pytest.approx(
-        want.expectation_value(SparsePauliOp.from_list([("XYZ", 0.4), ("ZIZ", -1.0)])).real, abs=1e-10
+        want.expectation_value(
+            SparsePauliOp.from_list([("XYZ", 0.4), ("ZIZ", -1.0)])
+        ).real,
+        abs=1e-10,
     )
 
 
 def test_noisy_circuits_match_aer():
     from qiskit_aer import AerSimulator
-    from qiskit_aer.noise import NoiseModel as AerNoiseModel, depolarizing_error
+    from qiskit_aer.noise import NoiseModel as AerNoiseModel
+    from qiskit_aer.noise import depolarizing_error
 
     qc = QuantumCircuit(3)
     qc.h(0)
@@ -870,7 +949,8 @@ def test_noisy_circuits_match_aer():
     want = sim.run(aer_qc).result().data()["density_matrix"]
 
     noise = ketrs.NoiseModel(
-        one_qubit=ketrs.Channel.depolarizing(0.02), two_qubit=ketrs.Channel.depolarizing(0.05, 2)
+        one_qubit=ketrs.Channel.depolarizing(0.02),
+        two_qubit=ketrs.Channel.depolarizing(0.05, 2),
     )
     rho = ketrs.DensityMatrix(3)
     rho.run(from_qiskit(qc), noise=noise)
@@ -878,11 +958,14 @@ def test_noisy_circuits_match_aer():
 
 
 def test_noise_trajectories_and_aer_import_match_aer():
+    from ketrs.qiskit import noise_model_from_aer
     from qiskit_aer import AerSimulator
     from qiskit_aer.noise import NoiseModel as AerNoiseModel
-    from qiskit_aer.noise import ReadoutError, amplitude_damping_error, depolarizing_error
-
-    from ketrs.qiskit import noise_model_from_aer
+    from qiskit_aer.noise import (
+        ReadoutError,
+        amplitude_damping_error,
+        depolarizing_error,
+    )
 
     qc = QuantumCircuit(3, 3)
     qc.h(0)
@@ -903,14 +986,25 @@ def test_noise_trajectories_and_aer_import_match_aer():
     unitary = qc.remove_final_measurements(inplace=False)
     aer_qc = unitary.copy()
     aer_qc.save_density_matrix()
-    want = AerSimulator(method="density_matrix", noise_model=aer_noise).run(aer_qc).result()
+    want = (
+        AerSimulator(method="density_matrix", noise_model=aer_noise)
+        .run(aer_qc)
+        .result()
+    )
     rho = ketrs.DensityMatrix(3)
     rho.run(from_qiskit(unitary), noise=noise)
-    np.testing.assert_allclose(rho.to_matrix(), np.asarray(want.data()["density_matrix"]), atol=1e-10)
+    np.testing.assert_allclose(
+        rho.to_matrix(), np.asarray(want.data()["density_matrix"]), atol=1e-10
+    )
 
     # Trajectory counts, readout error included, match Aer's within noise.
     shots = 20000
-    aer_counts = AerSimulator(noise_model=aer_noise, seed_simulator=1).run(qc, shots=shots).result().get_counts()
+    aer_counts = (
+        AerSimulator(noise_model=aer_noise, seed_simulator=1)
+        .run(qc, shots=shots)
+        .result()
+        .get_counts()
+    )
     psi = ketrs.Statevector(3, seed=2)
     counts = psi.sample_circuit(from_qiskit(qc), shots, noise=noise)
     for key in set(aer_counts) | set(counts):
@@ -929,7 +1023,9 @@ gpu = pytest.mark.skipif(ketrs.gpu_device() is None, reason="no Vulkan GPU")
 
 
 def _gpu_has_f64() -> bool:
-    return ketrs.gpu_device() is not None and ketrs.GpuStatevector(1).dtype == "complex128"
+    return (
+        ketrs.gpu_device() is not None and ketrs.GpuStatevector(1).dtype == "complex128"
+    )
 
 
 def _gpu_supports_mps() -> bool:
@@ -938,11 +1034,13 @@ def _gpu_supports_mps() -> bool:
     try:
         ketrs.MPS(2).gpu = True
         return True
-    except ValueError:
+    except RuntimeError:
         return False
 
 
-gpu_mps = pytest.mark.skipif(not _gpu_supports_mps(), reason="no Vulkan GPU with 64-bit floats")
+gpu_mps = pytest.mark.skipif(
+    not _gpu_supports_mps(), reason="no Vulkan GPU with 64-bit floats"
+)
 
 
 def _gpu_atol(state: ketrs.GpuStatevector | None = None) -> float:
@@ -971,7 +1069,9 @@ def test_gpu_run_on_uploaded_state_and_expectation():
     cpu.run(circ)
     atol = _gpu_atol(gpu_state)
     np.testing.assert_allclose(gpu_state.amplitudes(), cpu.amplitudes(), atol=atol)
-    assert gpu_state.expectation("ZZIIXI") == pytest.approx(cpu.expectation("ZZIIXI"), abs=atol)
+    assert gpu_state.expectation("ZZIIXI") == pytest.approx(
+        cpu.expectation("ZZIIXI"), abs=atol
+    )
 
 
 @gpu
@@ -1041,10 +1141,14 @@ def test_gpu_real_dtypes():
     c.cz(0, n - 1).swap(1, n - 2).ccx(0, 2, n - 1)
     theta = [0.2 + 0.1 * q for q in range(n)]
     bound = c.bind(theta)
-    h = ketrs.PauliSum([("Z" + "I" * (n - 2) + "Z", -1.0), ("X" + "I" * (n - 2) + "X", 0.5)])
+    h = ketrs.PauliSum(
+        [("Z" + "I" * (n - 2) + "Z", -1.0), ("X" + "I" * (n - 2) + "X", 0.5)]
+    )
 
     cpu = ketrs.Statevector.from_circuit(bound, dtype="float32")
-    want_val, want_grad = ketrs.Statevector(n, dtype="float32").expectation_gradient(c, theta, h)
+    want_val, want_grad = ketrs.Statevector(n, dtype="float32").expectation_gradient(
+        c, theta, h
+    )
 
     dtypes = ["float32"]
     try:
@@ -1086,7 +1190,9 @@ def test_gpu_evolution_matches_cpu():
     gpu_state.evolve(h, 2.0)
     cpu = ketrs.Statevector.from_amplitudes(psi0)
     cpu.evolve(h, 2.0)
-    np.testing.assert_allclose(gpu_state.amplitudes(), cpu.amplitudes(), atol=_gpu_atol(gpu_state))
+    np.testing.assert_allclose(
+        gpu_state.amplitudes(), cpu.amplitudes(), atol=_gpu_atol(gpu_state)
+    )
 
 
 # --- Measurement and classical control ------------------------------------------------
@@ -1121,7 +1227,11 @@ def test_qiskit_teleportation_with_if_test(engine):
     from qiskit import ClassicalRegister, QuantumRegister
 
     theta = 1.3
-    q, m, out = QuantumRegister(3), ClassicalRegister(2, "m"), ClassicalRegister(1, "out")
+    q, m, out = (
+        QuantumRegister(3),
+        ClassicalRegister(2, "m"),
+        ClassicalRegister(1, "out"),
+    )
     qc = QuantumCircuit(q, m, out)
     qc.ry(theta, 0)
     qc.h(1)
@@ -1179,7 +1289,11 @@ def test_mps_copy_keeps_the_gpu_setting():
 @gpu_mps
 def test_mps_sweeps_on_gpu_match_cpu():
     n = 10
-    terms = [("ZZ", [i, j], 1.0 / (j - i)) for i in range(n) for j in range(i + 1, min(n, i + 5))]
+    terms = [
+        ("ZZ", [i, j], 1.0 / (j - i))
+        for i in range(n)
+        for j in range(i + 1, min(n, i + 5))
+    ]
     terms += [("XZZY", [i, i + 1, i + 2, i + 4], 0.3) for i in range(n - 4)]
     terms += [("X", [q], 0.7) for q in range(n)]
     h = pauli_sum_from_qiskit(SparsePauliOp.from_sparse_list(terms, num_qubits=n))
@@ -1232,7 +1346,9 @@ def test_mps_with_charges_matches_dense():
     sym.tdvp(h, 0.4, 4)
     dense.tdvp(h, 0.4, 4)
     np.testing.assert_allclose(
-        sym.to_statevector().amplitudes(), dense.to_statevector().amplitudes(), atol=1e-8
+        sym.to_statevector().amplitudes(),
+        dense.to_statevector().amplitudes(),
+        atol=1e-8,
     )
     assert sym.copy().total_charge == [4, 0]
     with pytest.raises(ValueError, match="to_dense"):
@@ -1252,7 +1368,9 @@ def test_mps_expectations_match_expectation():
     mps.tdvp(_heisenberg(n), 0.5, 4)
     z = lambda *qs: "".join("Z" if q in qs else "I" for q in reversed(range(n)))
     observables = [z(q) for q in range(n)]
-    observables += [[(z(q), 0.5), (z(q, q + 2), -0.25), ("I" * n, 0.25)] for q in range(n - 2)]
+    observables += [
+        [(z(q), 0.5), (z(q, q + 2), -0.25), ("I" * n, 0.25)] for q in range(n - 2)
+    ]
     observables += [_heisenberg(n), ketrs.PauliSum([(z(0, 5), 1.0)])]
     for state in [mps, mps.with_charges([ketrs.Charge.weights([1] * n)])]:
         got = state.expectation(observables)
@@ -1287,7 +1405,9 @@ def test_circuit_optimize_lossless_against_qiskit():
     opt_bridge = bridge.optimize(level=3)
     assert len(opt_bridge) == 2
     ref_b = QuantumCircuit(3)
-    ref_b.cx(0, 1); ref_b.cx(1, 2); ref_b.cx(0, 1)
+    ref_b.cx(0, 1)
+    ref_b.cx(1, 2)
+    ref_b.cx(0, 1)
     np.testing.assert_allclose(
         ketrs.Statevector.from_circuit(opt_bridge).amplitudes(),
         QiskitStatevector(ref_b).data,
@@ -1385,7 +1505,9 @@ def test_periodic_mps_basics_circuits_tebd_sampling():
     assert len(pmps.bond_dimensions) == n
     assert pmps.bond_dimensions[-1] > 1  # non-trivial seam bond
     assert abs(pmps.norm_sqr() - 1.0) < 1e-12
-    np.testing.assert_allclose(pmps.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-12)
+    np.testing.assert_allclose(
+        pmps.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-12
+    )
     assert abs(pmps.amplitude(5) - sv.amplitudes()[5]) < 1e-12
     assert abs(pmps.amplitude("000101") - sv.amplitudes()[5]) < 1e-12
 
@@ -1394,15 +1516,21 @@ def test_periodic_mps_basics_circuits_tebd_sampling():
     seam_zz = ketrs.PauliSum([("Z" + "I" * (n - 2) + "Z", 1.0)])
     assert abs(pmps.expectation(h) - sv.expectation(h)) < 1e-12
     batch = pmps.expectation([h, seam_zz])
-    np.testing.assert_allclose(batch, [sv.expectation(h), sv.expectation(seam_zz)], atol=1e-12)
+    np.testing.assert_allclose(
+        batch, [sv.expectation(h), sv.expectation(seam_zz)], atol=1e-12
+    )
     other = ketrs.PeriodicMPS.random(n, bond=3, seed=11)
-    ov_sv = np.vdot(pmps.to_statevector().amplitudes(), other.to_statevector().amplitudes())
+    ov_sv = np.vdot(
+        pmps.to_statevector().amplitudes(), other.to_statevector().amplitudes()
+    )
     assert abs(pmps.inner(other) - ov_sv) < 1e-12
 
     open_mps = ketrs.MPS.from_circuit(c, max_bond=32, cutoff=0.0)
     from_open = ketrs.PeriodicMPS.from_mps(open_mps)
     np.testing.assert_allclose(
-        from_open.to_statevector().amplitudes(), open_mps.to_statevector().amplitudes(), atol=1e-12
+        from_open.to_statevector().amplitudes(),
+        open_mps.to_statevector().amplitudes(),
+        atol=1e-12,
     )
 
     # Periodic TEBD matches exact Trotter circuit.
@@ -1413,7 +1541,9 @@ def test_periodic_mps_basics_circuits_tebd_sampling():
     pmps_t.tebd(h, 0.3, steps=6, order=2)
     neel.pauli_evolution(h, 0.3, steps=6, order=2)
     sv_t = ketrs.Statevector.from_circuit(neel)
-    np.testing.assert_allclose(pmps_t.to_statevector().amplitudes(), sv_t.amplitudes(), atol=1e-8)
+    np.testing.assert_allclose(
+        pmps_t.to_statevector().amplitudes(), sv_t.amplitudes(), atol=1e-8
+    )
 
     # Projection, sampling, copy, transfer_rank / transfer_cutoff properties.
     cp = pmps.copy(seed=99)
@@ -1438,7 +1568,9 @@ def test_periodic_mps_dmrg_and_charges():
 
     # Dense periodic DMRG.
     dense = ketrs.PeriodicMPS.random(n, bond=4, seed=5)
-    e_dense, sweeps, conv = dense.dmrg(h, max_bond=16, cutoff=1e-13, max_sweeps=10, noise=0.0)
+    e_dense, sweeps, conv = dense.dmrg(
+        h, max_bond=16, cutoff=1e-13, max_sweeps=10, noise=0.0
+    )
     assert conv
     assert len(sweeps) >= 2
     assert abs(e_dense - exact) < 1e-9
@@ -1452,7 +1584,9 @@ def test_periodic_mps_dmrg_and_charges():
     sym = ketrs.PeriodicMPS.from_circuit(neel).with_charges([charge])
     assert sym.total_charge == [n // 2]
     assert len(sym.charges) == 1
-    e_sym, _, _ = sym.dmrg(h, max_bond=16, cutoff=1e-13, max_sweeps=10, noise=1e-3, noise_decay=0.2)
+    e_sym, _, _ = sym.dmrg(
+        h, max_bond=16, cutoff=1e-13, max_sweeps=10, noise=1e-3, noise_decay=0.2
+    )
     assert abs(e_sym - exact) < 1e-9
     assert len(sym.bond_sectors(n - 1)) >= 2  # multi-sector seam bond
     assert abs(sym.to_dense().expectation(h) - exact) < 1e-9
@@ -1471,7 +1605,9 @@ def test_periodic_mps_tdvp_and_gpu():
     pmps = ketrs.PeriodicMPS.from_circuit(neel, max_bond=12, cutoff=1e-14)
     pmps.tdvp(h, 0.3, steps=6)
     assert abs(pmps.norm_sqr() - 1.0) < 1e-9
-    np.testing.assert_allclose(pmps.to_statevector().amplitudes(), sv.amplitudes(), atol=5e-3)
+    np.testing.assert_allclose(
+        pmps.to_statevector().amplitudes(), sv.amplitudes(), atol=5e-3
+    )
 
     sym = ketrs.PeriodicMPS.from_circuit(neel, max_bond=12, cutoff=1e-14).with_charges(
         [ketrs.Charge.weights([1] * n)]
@@ -1489,11 +1625,13 @@ def test_periodic_mps_tdvp_and_gpu():
         assert gpu_pmps.gpu is True
         gpu_pmps.tdvp(h, 0.3, steps=6)
         np.testing.assert_allclose(
-            gpu_pmps.to_statevector().amplitudes(), pmps.to_statevector().amplitudes(), atol=1e-10
+            gpu_pmps.to_statevector().amplitudes(),
+            pmps.to_statevector().amplitudes(),
+            atol=1e-10,
         )
     elif ketrs.gpu_device() is not None:
         gpu_pmps = ketrs.PeriodicMPS.from_circuit(neel, max_bond=12, cutoff=1e-14)
-        with pytest.raises(ValueError, match="64-bit floats"):
+        with pytest.raises(RuntimeError, match="64-bit floats"):
             gpu_pmps.gpu = True
 
 
@@ -1502,13 +1640,18 @@ def test_periodic_mps_tdvp_multisite_long_range_and_wrap_around():
     qc = ketrs.Circuit(nq)
     qc.x(0)
 
-    z_ops = [ketrs.PauliSum([("I" * (nq - 1 - q) + "Z" + "I" * q, 1.0)]) for q in range(nq)]
+    z_ops = [
+        ketrs.PauliSum([("I" * (nq - 1 - q) + "Z" + "I" * q, 1.0)]) for q in range(nq)
+    ]
     cases = [
         ("2q_NN(0,1)", ketrs.PauliSum([("IIIIIIXX", 1.0), ("IIIIIIYY", 1.0)])),
         ("3q_contig(0,1,2)", ketrs.PauliSum([("IIIIIXXX", 1.0), ("IIIIIXYY", 1.0)])),
         ("2q_span4(0,3)", ketrs.PauliSum([("IIIIXIIX", 1.0), ("IIIIYIIY", 1.0)])),
         ("3q_wrap(7,0,1)", ketrs.PauliSum([("XIIIIIXX", 1.0), ("XIIIIIYY", 1.0)])),
-        ("6q_wrap(6,7,0,1,2,3)", ketrs.PauliSum([("XXIIXXXX", 1.0), ("XXIIXXYY", 1.0)])),
+        (
+            "6q_wrap(6,7,0,1,2,3)",
+            ketrs.PauliSum([("XXIIXXXX", 1.0), ("XXIIXXYY", 1.0)]),
+        ),
     ]
     for name, h in cases:
         sv = ketrs.Statevector.from_circuit(qc)
@@ -1524,36 +1667,73 @@ def test_periodic_mps_tdvp_multisite_long_range_and_wrap_around():
         np.testing.assert_allclose(zp, ze, atol=1e-6, err_msg=f"{name} vs exact")
         np.testing.assert_allclose(zp, zo, atol=1e-6, err_msg=f"{name} vs open MPS")
         np.testing.assert_allclose(
-            m_pbc.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-6, err_msg=name
+            m_pbc.to_statevector().amplitudes(),
+            sv.amplitudes(),
+            atol=1e-6,
+            err_msg=name,
         )
 
     # Symmetric U(1) TDVP with 3-qubit JW, span-4, and 5-qubit seam-crossing wrap-around terms.
     qc_sym = ketrs.Circuit(nq)
     qc_sym.x(0)
     qc_sym.x(6)
-    h_sym = ketrs.PauliSum([
-        ("IIIIIXZX", 0.7),
-        ("IIIIIYZY", 0.7),
-        ("IIIIXIIX", 0.6),
-        ("IIIIYIIY", 0.6),
-        ("ZXIIIXZZ", 0.5),
-        ("ZYIIIYZZ", 0.5),
-    ])
+    h_sym = ketrs.PauliSum(
+        [
+            ("IIIIIXZX", 0.7),
+            ("IIIIIYZY", 0.7),
+            ("IIIIXIIX", 0.6),
+            ("IIIIYIIY", 0.6),
+            ("ZXIIIXZZ", 0.5),
+            ("ZYIIIYZZ", 0.5),
+        ]
+    )
     charge = ketrs.Charge.weights([1] * nq)
     sv_s = ketrs.Statevector.from_circuit(qc_sym)
     sv_s.evolve(h_sym, 0.4)
     pbc_dense = ketrs.PeriodicMPS.from_circuit(qc_sym, max_bond=24, cutoff=1e-13)
     pbc_dense.tdvp(h_sym, 0.4, steps=8)
-    pbc_sym = ketrs.PeriodicMPS.from_circuit(qc_sym, max_bond=24, cutoff=1e-13).with_charges(
-        [charge]
-    )
+    pbc_sym = ketrs.PeriodicMPS.from_circuit(
+        qc_sym, max_bond=24, cutoff=1e-13
+    ).with_charges([charge])
     pbc_sym.tdvp(h_sym, 0.4, steps=8)
     np.testing.assert_allclose(
         pbc_dense.to_statevector().amplitudes(), sv_s.amplitudes(), atol=5e-3
     )
     np.testing.assert_allclose(
-        pbc_sym.to_statevector().amplitudes(), pbc_dense.to_statevector().amplitudes(), atol=1e-7
+        pbc_sym.to_statevector().amplitudes(),
+        pbc_dense.to_statevector().amplitudes(),
+        atol=1e-7,
     )
     assert len(pbc_sym.bond_sectors(nq - 1)) >= 2
     assert abs(pbc_sym.expectation(h_sym) - sv_s.expectation(h_sym)) < 5e-3
 
+
+def test_circuit_unitaries_accept_numpy_arrays():
+    x_mat = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+    y_mat = np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128)
+    swap_mat = np.array(
+        [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]],
+        dtype=np.float64,
+    )
+    # Fortran-order (non-C-contiguous) view exercises the strided fallback path.
+    swap_f = np.asfortranarray(swap_mat)
+
+    c_np = (
+        ketrs.Circuit(3)
+        .h(0)
+        .cunitary(x_mat, 0, 1)
+        .multi_controlled(y_mat, [0, 1], 2)
+        .unitary2(swap_f, 1, 2)
+    )
+    c_list = (
+        ketrs.Circuit(3)
+        .h(0)
+        .cunitary(x_mat.tolist(), 0, 1)
+        .multi_controlled(y_mat.tolist(), [0, 1], 2)
+        .unitary2(swap_mat.tolist(), 1, 2)
+    )
+    np.testing.assert_allclose(
+        ketrs.Statevector.from_circuit(c_np).amplitudes(),
+        ketrs.Statevector.from_circuit(c_list).amplitudes(),
+        atol=1e-14,
+    )

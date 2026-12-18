@@ -1,8 +1,8 @@
 //! Python bindings for symmetry-sector simulation.
 
 use super::{
-    DType, Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner,
-    clbit_string_counts, maybe_lower_circuit, pick_rng, rng_from_seed, to_py_err,
+    DType, IntoPyResult, Observable, ObservableInput, PyCircuit, PyStatevector, State, SvInner,
+    copy_rng, maybe_lower_circuit, pick_rng, rng_from_seed, sample_counts_dict, to_py_err,
 };
 use ketrs::statevector::Eigenstate;
 use ketrs::{
@@ -272,18 +272,18 @@ impl PySectorStatevector {
     #[pyo3(signature = (seed=None))]
     fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         let state = convert!(Kind => Kind, &self.state, s => py.detach(|| s.clone()));
-        let rng = match seed {
-            Some(s) => rng_from_seed(Some(s)),
-            None => self.rng.clone(),
-        };
-        PySectorStatevector { state, rng }
+        PySectorStatevector {
+            state,
+            rng: copy_rng(&self.rng, seed),
+        }
     }
 
     fn __copy__(&self, py: Python<'_>) -> Self {
         self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
         self.copy(py, None)
     }
 
@@ -359,13 +359,7 @@ impl PySectorStatevector {
     /// Evolve by `exp(-iHt)` within the sector; needs a complex dtype.
     fn evolve(&mut self, py: Python<'_>, hamiltonian: Observable, time: f64) -> PyResult<()> {
         let sum = hamiltonian.into_sum()?;
-        match &mut self.state {
-            Kind::Complex(s) => py.detach(|| s.evolve(&sum, time)).map_err(to_py_err),
-            Kind::Complex32(s) => py.detach(|| s.evolve(&sum, time)).map_err(to_py_err),
-            Kind::Real(_) | Kind::Real32(_) => Err(PyValueError::new_err(
-                "exp(-iHt) is complex; evolve needs dtype='complex' or 'complex64'",
-            )),
-        }
+        dispatch_complex!(Kind, &mut self.state, s => py.detach(|| s.evolve(&sum, time)).py_err())
     }
 
     /// Draw `shots` full basis-state indices.
@@ -377,14 +371,8 @@ impl PySectorStatevector {
         seed: Option<u64>,
     ) -> Bound<'py, PyArray1<usize>> {
         let Self { state, rng } = self;
-        let mut local_rng;
-        let r = match seed {
-            Some(sd) => {
-                local_rng = rng_from_seed(Some(sd));
-                &mut local_rng
-            }
-            None => rng,
-        };
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         let samples = dispatch!(Kind, state, s => py.detach(|| s.sample(shots, r)));
         PyArray1::from_vec(py, samples)
     }
@@ -398,9 +386,8 @@ impl PySectorStatevector {
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let Self { state, rng } = self;
-        let mut local_rng = None;
-        let r = pick_rng(rng, seed, &mut local_rng);
-        let counts = dispatch!(Kind, state, s => py.detach(|| s.sample_counts(shots, r)));
-        clbit_string_counts(py, counts)
+        sample_counts_dict(py, rng, seed, |r| {
+            Ok(dispatch!(Kind, state, s => s.sample_counts(shots, r)))
+        })
     }
 }

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import ketrs
 import numpy as np
 import pytest
-
-import ketrs
 
 
 def test_stabilizer_bell_and_ghz_match_statevector():
@@ -27,6 +26,9 @@ def test_stabilizer_bell_and_ghz_match_statevector():
     counts = st.sample_counts(1000, seed=0)
     assert set(counts.keys()).issubset({"00", "11"})
     assert sum(counts.values()) == 1000
+    samples = st.sample(16, seed=0)
+    assert samples.dtype == np.dtype(np.uintp)
+    assert set(samples.tolist()).issubset({0, 3})
 
 
 def test_stabilizer_noisy_sampling_and_dynamic_circuit():
@@ -36,7 +38,9 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         two_qubit=ketrs.Channel.depolarizing(0.10, n_qubits=2),
         readout=(0.02, 0.03),
     )
-    counts = ketrs.StabilizerState(2, seed=7).sample_circuit(circ, shots=5000, noise=noise)
+    counts = ketrs.StabilizerState(2, seed=7).sample_circuit(
+        circ, shots=5000, noise=noise
+    )
     assert sum(counts.values()) == 5000
     # Bell pair with small noise still mostly yields 00 / 11.
     assert counts.get("00", 0) + counts.get("11", 0) > 4000
@@ -65,7 +69,9 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
     wcounts = ketrs.StabilizerState(100, seed=7).sample_circuit(wide_stab, shots=500)
     assert set(wcounts.keys()) == {"0" * 100, "1" * 100}
     assert sum(wcounts.values()) == 500
-    wnoisy = ketrs.StabilizerState(100, seed=7).sample_circuit(wide_stab, shots=200, noise=noise)
+    wnoisy = ketrs.StabilizerState(100, seed=7).sample_circuit(
+        wide_stab, shots=200, noise=noise
+    )
     assert all(len(k) == 100 for k in wnoisy)
     assert sum(wnoisy.values()) == 200
 
@@ -116,7 +122,9 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
         for idx, p in enumerate(exact_probs):
             key = f"{idx:02b}"
             emp = got.get(key, 0) / shots
-            assert abs(emp - p) < 0.04, f"{engine}: {key} emp={emp:.4f} vs exact={p:.4f}"
+            assert abs(emp - p) < 0.04, (
+                f"{engine}: {key} emp={emp:.4f} vs exact={p:.4f}"
+            )
 
     # Unified from_circuit(..., noise=...), wide >64q sample_counts, per-call seed=,
     # and Statevector.apply_channel(Channel, qubits).
@@ -157,11 +165,17 @@ def test_stabilizer_noisy_sampling_and_dynamic_circuit():
     bell_u = ketrs.Circuit(2).h(0).cx(0, 1)
     for engine in (
         ketrs.Statevector.from_circuit(bell_u, seed=3),
-        ketrs.DensityMatrix.from_circuit(bell_u, 3),  # positional seed matches all engines
+        ketrs.DensityMatrix.from_circuit(
+            bell_u, 3
+        ),  # positional seed matches all engines
         ketrs.MPS.from_circuit(bell_u, seed=3),
         ketrs.PeriodicMPS.from_circuit(bell_u, seed=3),
         ketrs.StabilizerState.from_circuit(bell_u, seed=3),
-        *([] if ketrs.gpu_device() is None else [ketrs.GpuStatevector.from_circuit(bell_u, seed=3)]),
+        *(
+            []
+            if ketrs.gpu_device() is None
+            else [ketrs.GpuStatevector.from_circuit(bell_u, seed=3)]
+        ),
     ):
         assert engine.probability_one(0) == pytest.approx(0.5, abs=1e-5)
         outcome = engine.measure(0, seed=99)

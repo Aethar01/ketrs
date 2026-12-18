@@ -612,7 +612,7 @@ def bench_gaussian_mixture() -> None:
         t_mix = best_time(lambda: ketrs.cv.GaussianMixture.from_circuit(c).mean_photons(0), 5)
         t_fock = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).mean_photons(0), 3)
         print(
-            f"  {alpha:5.1f} | {d:6d} | {fock.truncation_error():10.2e} | {mix.n_terms:9d} | "
+            f"  {alpha:5.1f} | {d:6d} | {fock.truncation_error:10.2e} | {mix.n_terms:9d} | "
             f"{fmt_ms(t_mix):>10} | {fmt_ms(t_fock):>10} | {t_fock / t_mix:7.2f}x"
         )
 
@@ -638,7 +638,7 @@ def bench_gaussian_mixture() -> None:
         t_fock = best_time(lambda: ketrs.cv.FockState.from_circuit(c, cutoff=d).mean_photons(0), 2)
         lbl = f"{eps:.2f} ({sq_db:.1f})"
         print(
-            f"  {lbl:>11} | {d:6d} | {fock.truncation_error():10.2e} | {mix.n_terms:9d} | "
+            f"  {lbl:>11} | {d:6d} | {fock.truncation_error:10.2e} | {mix.n_terms:9d} | "
             f"{fmt_ms(t_mix):>10} | {fmt_ms(t_fock):>10} | {t_fock / t_mix:7.2f}x"
         )
 
@@ -658,7 +658,7 @@ def bench_m5_mps_and_gpu() -> None:
             lambda: ketrs.cv.BosonicMps.from_circuit(c, cutoff=8, max_bond=24).mean_photons(0), 3
         )
         print(
-            f"  {m:5d} | {mps.max_bond_dim:5d} | {mps.truncation_error():10.2e} | {fmt_ms(t_mps):>10}"
+            f"  {m:5d} | {mps.max_bond_dim:5d} | {mps.truncation_error:10.2e} | {fmt_ms(t_mps):>10}"
         )
 
     dev = ketrs.gpu_device()

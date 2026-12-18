@@ -1,14 +1,14 @@
 //! Python bindings for `Operator`, `QuditMpo`, and shared mixed-dimension helpers.
 
-use super::{PyCircuit, PyPauliSum, PySparseOperator, to_py_err};
+use super::numpy_ext::{
+    RawMpoSite, RawMpsSite, extract_2d_c64, extract_mpo_site, extract_mps_site,
+};
+use super::{IntoPyResult, PyCircuit, PyPauliSum, PySparseOperator};
 use ketrs::{
-    Complex64 as C64, Encoding, LocalChain, Operator, QuditMpo, QuditMpoDenseSite,
-    QuditMpoRealSite, QuditMps, QuditMpsRealSite, QuditMpsSite, QuditStatevector,
+    Complex64 as C64, Encoding, LocalChain, Operator, QuditMpo, QuditMpoDenseSite, QuditMps,
+    QuditMpsSite,
 };
-use numpy::{
-    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-    PyReadonlyArray4, PyUntypedArrayMethods,
-};
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
@@ -35,7 +35,7 @@ impl MpoOrOp {
     pub(crate) fn into_mpo(self, py: Python<'_>) -> PyResult<QuditMpo> {
         match self {
             MpoOrOp::Mpo(m) => Ok(m.inner),
-            MpoOrOp::Op(o) => py.detach(|| o.inner.mpo().cloned()).map_err(to_py_err),
+            MpoOrOp::Op(o) => py.detach(|| o.inner.mpo().cloned()).py_err(),
         }
     }
 }
@@ -56,155 +56,6 @@ impl ScalarArg {
     }
 }
 
-/// Extract a 2D NumPy array (`float64` or `complex128`) as row-major `Vec<C64>`.
-pub(crate) fn extract_2d_c64(obj: &Bound<'_, PyAny>, expected_d: usize) -> PyResult<Vec<C64>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
-        let shape = arr.shape();
-        if shape[0] != expected_d || shape[1] != expected_d {
-            return Err(PyValueError::new_err(format!(
-                "expected ({expected_d}, {expected_d}) operator matrix, got ({}, {})",
-                shape[0], shape[1]
-            )));
-        }
-        let view = arr.as_array();
-        let mut out = Vec::with_capacity(expected_d * expected_d);
-        for i in 0..expected_d {
-            for j in 0..expected_d {
-                out.push(C64::new(view[[i, j]], 0.0));
-            }
-        }
-        return Ok(out);
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, C64>>() {
-        let shape = arr.shape();
-        if shape[0] != expected_d || shape[1] != expected_d {
-            return Err(PyValueError::new_err(format!(
-                "expected ({expected_d}, {expected_d}) operator matrix, got ({}, {})",
-                shape[0], shape[1]
-            )));
-        }
-        let view = arr.as_array();
-        let mut out = Vec::with_capacity(expected_d * expected_d);
-        for i in 0..expected_d {
-            for j in 0..expected_d {
-                out.push(view[[i, j]]);
-            }
-        }
-        return Ok(out);
-    }
-    // Fallback: convert via numpy.asarray(obj, dtype=np.complex128).
-    let py = obj.py();
-    let np = py.import("numpy")?;
-    let c128 = np.getattr("complex128")?;
-    let converted = np.call_method1("asarray", (obj, c128))?;
-    let arr: PyReadonlyArray2<'_, C64> = converted.extract()?;
-    let shape = arr.shape();
-    if shape[0] != expected_d || shape[1] != expected_d {
-        return Err(PyValueError::new_err(format!(
-            "expected ({expected_d}, {expected_d}) operator matrix, got ({}, {})",
-            shape[0], shape[1]
-        )));
-    }
-    let view = arr.as_array();
-    let mut out = Vec::with_capacity(expected_d * expected_d);
-    for i in 0..expected_d {
-        for j in 0..expected_d {
-            out.push(view[[i, j]]);
-        }
-    }
-    Ok(out)
-}
-
-/// Extract a 4D NumPy array `(wL, wR, d, d)` into either real or complex site data.
-enum RawMpoSite {
-    Real(QuditMpoRealSite),
-    Complex(QuditMpoDenseSite),
-}
-
-fn extract_mpo_site(obj: &Bound<'_, PyAny>) -> PyResult<RawMpoSite> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray4<'_, f64>>() {
-        let s = arr.shape();
-        if s[2] != s[3] {
-            return Err(PyValueError::new_err(format!(
-                "MPO tensor physical dimensions must be equal, got ({}, {})",
-                s[2], s[3]
-            )));
-        }
-        let view = arr.as_array();
-        let mut data = Vec::with_capacity(s[0] * s[1] * s[2] * s[3]);
-        for a in 0..s[0] {
-            for b in 0..s[1] {
-                for p in 0..s[2] {
-                    for q in 0..s[3] {
-                        data.push(view[[a, b, p, q]]);
-                    }
-                }
-            }
-        }
-        return Ok(RawMpoSite::Real(QuditMpoRealSite {
-            left: s[0],
-            right: s[1],
-            phys: s[2],
-            data,
-        }));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray4<'_, C64>>() {
-        let s = arr.shape();
-        if s[2] != s[3] {
-            return Err(PyValueError::new_err(format!(
-                "MPO tensor physical dimensions must be equal, got ({}, {})",
-                s[2], s[3]
-            )));
-        }
-        let view = arr.as_array();
-        let mut data = Vec::with_capacity(s[0] * s[1] * s[2] * s[3]);
-        for a in 0..s[0] {
-            for b in 0..s[1] {
-                for p in 0..s[2] {
-                    for q in 0..s[3] {
-                        data.push(view[[a, b, p, q]]);
-                    }
-                }
-            }
-        }
-        return Ok(RawMpoSite::Complex(QuditMpoDenseSite {
-            left: s[0],
-            right: s[1],
-            phys: s[2],
-            data,
-        }));
-    }
-    let py = obj.py();
-    let np = py.import("numpy")?;
-    let c128 = np.getattr("complex128")?;
-    let converted = np.call_method1("asarray", (obj, c128))?;
-    let arr: PyReadonlyArray4<'_, C64> = converted.extract()?;
-    let s = arr.shape();
-    if s[2] != s[3] {
-        return Err(PyValueError::new_err(format!(
-            "MPO tensor physical dimensions must be equal, got ({}, {})",
-            s[2], s[3]
-        )));
-    }
-    let view = arr.as_array();
-    let mut data = Vec::with_capacity(s[0] * s[1] * s[2] * s[3]);
-    for a in 0..s[0] {
-        for b in 0..s[1] {
-            for p in 0..s[2] {
-                for q in 0..s[3] {
-                    data.push(view[[a, b, p, q]]);
-                }
-            }
-        }
-    }
-    Ok(RawMpoSite::Complex(QuditMpoDenseSite {
-        left: s[0],
-        right: s[1],
-        phys: s[2],
-        data,
-    }))
-}
-
 fn build_mpo_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditMpo> {
     let n = tensors.len()?;
     let mut raw = Vec::with_capacity(n);
@@ -217,96 +68,34 @@ fn build_mpo_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditM
         }
         raw.push(site);
     }
-    if all_real {
-        let real_sites = raw
-            .into_iter()
-            .map(|r| match r {
-                RawMpoSite::Real(s) => s,
-                RawMpoSite::Complex(_) => unreachable!(),
-            })
-            .collect();
-        QuditMpo::from_real_tensors(real_sites).map_err(to_py_err)
-    } else {
-        let dense_sites = raw
-            .into_iter()
-            .map(|r| match r {
-                RawMpoSite::Complex(s) => s,
-                RawMpoSite::Real(s) => QuditMpoDenseSite {
-                    left: s.left,
-                    right: s.right,
-                    phys: s.phys,
-                    data: s.data.into_iter().map(|v| C64::new(v, 0.0)).collect(),
-                },
-            })
-            .collect();
-        QuditMpo::from_dense_tensors(dense_sites).map_err(to_py_err)
-    }
-}
-
-/// Extract a 3D NumPy array `(chi_L, d, chi_R)` into either real or complex MPS site data.
-enum RawMpsSite {
-    Real(QuditMpsRealSite),
-    Complex(QuditMpsSite),
-}
-
-fn extract_mps_site(obj: &Bound<'_, PyAny>) -> PyResult<RawMpsSite> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
-        let s = arr.shape();
-        let view = arr.as_array();
-        let mut data = Vec::with_capacity(s[0] * s[1] * s[2]);
-        for l in 0..s[0] {
-            for p in 0..s[1] {
-                for r in 0..s[2] {
-                    data.push(view[[l, p, r]]);
-                }
-            }
+    let py = tensors.py();
+    py.detach(|| {
+        if all_real {
+            let real_sites = raw
+                .into_iter()
+                .map(|r| match r {
+                    RawMpoSite::Real(s) => s,
+                    RawMpoSite::Complex(_) => unreachable!(),
+                })
+                .collect();
+            QuditMpo::from_real_tensors(real_sites)
+        } else {
+            let dense_sites = raw
+                .into_iter()
+                .map(|r| match r {
+                    RawMpoSite::Complex(s) => s,
+                    RawMpoSite::Real(s) => QuditMpoDenseSite {
+                        left: s.left,
+                        right: s.right,
+                        phys: s.phys,
+                        data: s.data.into_iter().map(|v| C64::new(v, 0.0)).collect(),
+                    },
+                })
+                .collect();
+            QuditMpo::from_dense_tensors(dense_sites)
         }
-        return Ok(RawMpsSite::Real(QuditMpsRealSite {
-            left: s[0],
-            phys: s[1],
-            right: s[2],
-            data,
-        }));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, C64>>() {
-        let s = arr.shape();
-        let view = arr.as_array();
-        let mut data = Vec::with_capacity(s[0] * s[1] * s[2]);
-        for l in 0..s[0] {
-            for p in 0..s[1] {
-                for r in 0..s[2] {
-                    data.push(view[[l, p, r]]);
-                }
-            }
-        }
-        return Ok(RawMpsSite::Complex(QuditMpsSite {
-            left: s[0],
-            phys: s[1],
-            right: s[2],
-            data,
-        }));
-    }
-    let py = obj.py();
-    let np = py.import("numpy")?;
-    let c128 = np.getattr("complex128")?;
-    let converted = np.call_method1("asarray", (obj, c128))?;
-    let arr: PyReadonlyArray3<'_, C64> = converted.extract()?;
-    let s = arr.shape();
-    let view = arr.as_array();
-    let mut data = Vec::with_capacity(s[0] * s[1] * s[2]);
-    for l in 0..s[0] {
-        for p in 0..s[1] {
-            for r in 0..s[2] {
-                data.push(view[[l, p, r]]);
-            }
-        }
-    }
-    Ok(RawMpsSite::Complex(QuditMpsSite {
-        left: s[0],
-        phys: s[1],
-        right: s[2],
-        data,
-    }))
+    })
+    .py_err()
 }
 
 pub(crate) fn build_mps_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyResult<QuditMps> {
@@ -321,30 +110,34 @@ pub(crate) fn build_mps_from_py_tensors(tensors: &Bound<'_, PySequence>) -> PyRe
         }
         raw.push(site);
     }
-    if all_real {
-        let real_sites = raw
-            .into_iter()
-            .map(|r| match r {
-                RawMpsSite::Real(s) => s,
-                RawMpsSite::Complex(_) => unreachable!(),
-            })
-            .collect();
-        QuditMps::from_real_tensors(real_sites).map_err(to_py_err)
-    } else {
-        let sites = raw
-            .into_iter()
-            .map(|r| match r {
-                RawMpsSite::Complex(s) => s,
-                RawMpsSite::Real(s) => QuditMpsSite {
-                    left: s.left,
-                    phys: s.phys,
-                    right: s.right,
-                    data: s.data.into_iter().map(|v| C64::new(v, 0.0)).collect(),
-                },
-            })
-            .collect();
-        QuditMps::from_tensors(sites).map_err(to_py_err)
-    }
+    let py = tensors.py();
+    py.detach(|| {
+        if all_real {
+            let real_sites = raw
+                .into_iter()
+                .map(|r| match r {
+                    RawMpsSite::Real(s) => s,
+                    RawMpsSite::Complex(_) => unreachable!(),
+                })
+                .collect();
+            QuditMps::from_real_tensors(real_sites)
+        } else {
+            let sites = raw
+                .into_iter()
+                .map(|r| match r {
+                    RawMpsSite::Complex(s) => s,
+                    RawMpsSite::Real(s) => QuditMpsSite {
+                        left: s.left,
+                        phys: s.phys,
+                        right: s.right,
+                        data: s.data.into_iter().map(|v| C64::new(v, 0.0)).collect(),
+                    },
+                })
+                .collect();
+            QuditMps::from_tensors(sites)
+        }
+    })
+    .py_err()
 }
 
 /// Parse `one_site_ops` from Python:
@@ -540,6 +333,7 @@ impl PyOperator {
     #[staticmethod]
     #[pyo3(signature = (dims, one_site_ops=None, local_chains=None))]
     fn from_terms(
+        py: Python<'_>,
         dims: Vec<usize>,
         one_site_ops: Option<&Bound<'_, PyAny>>,
         local_chains: Option<&Bound<'_, PySequence>>,
@@ -559,35 +353,44 @@ impl PyOperator {
             }
             None => Vec::new(),
         };
-        Ok(PyOperator {
-            inner: Operator::from_terms(dims, h1, chains).map_err(to_py_err)?,
-        })
+        let inner = py
+            .detach(|| Operator::from_terms(dims, h1, chains))
+            .py_err()?;
+        Ok(PyOperator { inner })
     }
 
     /// Wrap a qubit `PauliSum` as an `Operator` on `n_qubits` sites (defaults to
     /// `pauli_sum.n_qubits`).
     #[staticmethod]
     #[pyo3(signature = (pauli_sum, n_qubits=None))]
-    fn from_pauli_sum(pauli_sum: PyRef<'_, PyPauliSum>, n_qubits: Option<usize>) -> PyResult<Self> {
-        let n = n_qubits.unwrap_or_else(|| pauli_sum.inner.min_qubits().max(1));
-        Ok(PyOperator {
-            inner: Operator::from_pauli_sum(pauli_sum.inner.clone(), n).map_err(to_py_err)?,
-        })
+    fn from_pauli_sum(
+        py: Python<'_>,
+        pauli_sum: PyRef<'_, PyPauliSum>,
+        n_qubits: Option<usize>,
+    ) -> PyResult<Self> {
+        let sum = &pauli_sum.inner;
+        let n = n_qubits.unwrap_or_else(|| sum.min_qubits().max(1));
+        let inner = py
+            .detach(|| Operator::from_pauli_sum(sum.clone(), n))
+            .py_err()?;
+        Ok(PyOperator { inner })
     }
 
     /// Wrap a pre-built `MPO` as an `Operator`.
     #[staticmethod]
-    fn from_mpo(mpo: PyRef<'_, PyQuditMpo>) -> Self {
+    fn from_mpo(py: Python<'_>, mpo: PyRef<'_, PyQuditMpo>) -> Self {
+        let m = &mpo.inner;
         PyOperator {
-            inner: Operator::from_mpo(mpo.inner.clone()),
+            inner: py.detach(|| Operator::from_mpo(m.clone())),
         }
     }
 
     /// Wrap a qubit `SparseOperator` as an `Operator`.
     #[staticmethod]
-    fn from_sparse(sparse: PyRef<'_, PySparseOperator>) -> Self {
+    fn from_sparse(py: Python<'_>, sparse: PyRef<'_, PySparseOperator>) -> Self {
+        let sp = &sparse.inner;
         PyOperator {
-            inner: Operator::from_sparse((*sparse.inner).clone()),
+            inner: py.detach(|| Operator::from_sparse((**sp).clone())),
         }
     }
 
@@ -625,9 +428,7 @@ impl PyOperator {
         max_bond: Option<usize>,
     ) -> PyResult<PyQuditMpo> {
         let op = &self.inner;
-        let mpo = py
-            .detach(|| op.to_mpo(compress_tol, max_bond))
-            .map_err(to_py_err)?;
+        let mpo = py.detach(|| op.to_mpo(compress_tol, max_bond)).py_err()?;
         Ok(PyQuditMpo { inner: mpo })
     }
 
@@ -637,9 +438,7 @@ impl PyOperator {
     fn to_pauli_sum(&self, py: Python<'_>, encoding: &str, tol: f64) -> PyResult<PyPauliSum> {
         let enc = parse_encoding(encoding)?;
         let op = &self.inner;
-        let sum = py
-            .detach(|| op.to_pauli_sum_with_tol(enc, tol))
-            .map_err(to_py_err)?;
+        let sum = py.detach(|| op.to_pauli_sum_with_tol(enc, tol)).py_err()?;
         Ok(PyPauliSum { inner: sum })
     }
 
@@ -648,7 +447,7 @@ impl PyOperator {
     /// forward `np.kron(O_0, O_1, ...)` order).
     #[pyo3(signature = (order="lsb"))]
     fn to_matrix<'py>(&self, py: Python<'py>, order: &str) -> PyResult<Bound<'py, PyAny>> {
-        let mpo = self.inner.mpo().map_err(to_py_err)?;
+        let mpo = py.detach(|| self.inner.mpo()).py_err()?;
         mpo_to_py_matrix(py, mpo, order)
     }
 
@@ -667,7 +466,7 @@ impl PyOperator {
         let op = &self.inner;
         let circ = py
             .detach(|| op.trotter_qubit_circuit(time, steps, order, enc))
-            .map_err(to_py_err)?;
+            .py_err()?;
         Ok(PyCircuit { inner: circ })
     }
 
@@ -747,7 +546,7 @@ impl PyQuditMpo {
         };
         let inner = py
             .detach(|| QuditMpo::from_local_terms(&dims, &h1, &chains, compress_tol, max_bond))
-            .map_err(to_py_err)?;
+            .py_err()?;
         Ok(PyQuditMpo { inner })
     }
 
@@ -755,9 +554,7 @@ impl PyQuditMpo {
     #[pyo3(signature = (tol=1e-12, max_bond=None))]
     fn compress(&self, py: Python<'_>, tol: f64, max_bond: Option<usize>) -> PyResult<Self> {
         let mpo = &self.inner;
-        let compressed = py
-            .detach(|| mpo.compress(tol, max_bond))
-            .map_err(to_py_err)?;
+        let compressed = py.detach(|| mpo.compress(tol, max_bond)).py_err()?;
         Ok(PyQuditMpo { inner: compressed })
     }
 
@@ -808,13 +605,15 @@ impl PyQuditMpo {
     fn to_tensors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
         if self.inner.is_real() {
-            for t in self.inner.to_real_tensors() {
+            let tensors = py.detach(|| self.inner.to_real_tensors());
+            for t in tensors {
                 let arr =
                     PyArray1::from_vec(py, t.data).reshape([t.left, t.right, t.phys, t.phys])?;
                 list.append(arr)?;
             }
         } else {
-            for t in self.inner.to_dense_tensors() {
+            let tensors = py.detach(|| self.inner.to_dense_tensors());
+            for t in tensors {
                 let arr =
                     PyArray1::from_vec(py, t.data).reshape([t.left, t.right, t.phys, t.phys])?;
                 list.append(arr)?;
@@ -839,7 +638,8 @@ impl PyQuditMpo {
         self.clone()
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
         self.clone()
     }
 
@@ -864,8 +664,8 @@ fn mpo_to_py_matrix<'py>(
     order: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (dim, data) = match order.to_ascii_lowercase().as_str() {
-        "lsb" => py.detach(|| mpo.to_dense_matrix()).map_err(to_py_err)?,
-        "msb" => py.detach(|| mpo.to_dense_matrix_msb()).map_err(to_py_err)?,
+        "lsb" => py.detach(|| mpo.to_dense_matrix()).py_err()?,
+        "msb" => py.detach(|| mpo.to_dense_matrix_msb()).py_err()?,
         _ => {
             return Err(PyValueError::new_err(format!(
                 "order must be 'lsb' or 'msb', got {order:?}"
@@ -894,11 +694,15 @@ pub(crate) fn extract_kraus_list(
     Ok(mats)
 }
 
-pub(crate) fn qudit_clval_counts<'py>(
+/// Count mixed-dimension outcome rows into a Python `dict[tuple[int, ...], int]`.
+pub(crate) fn tuple_counts<'py, T>(
     py: Python<'py>,
-    rows: Vec<Vec<u64>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut counts: std::collections::BTreeMap<Vec<u64>, usize> = std::collections::BTreeMap::new();
+    rows: Vec<Vec<T>>,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    T: Ord + IntoPyObject<'py>,
+{
+    let mut counts: std::collections::BTreeMap<Vec<T>, usize> = std::collections::BTreeMap::new();
     for row in rows {
         *counts.entry(row).or_insert(0) += 1;
     }
@@ -908,27 +712,6 @@ pub(crate) fn qudit_clval_counts<'py>(
         dict.set_item(key, count)?;
     }
     Ok(dict)
-}
-
-pub(crate) fn extract_qudit_sv_from_amplitudes(
-    dims: &[usize],
-    amplitudes: &Bound<'_, PyAny>,
-) -> PyResult<QuditStatevector> {
-    if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, f64>>() {
-        let data = arr.as_array().iter().copied().collect();
-        return QuditStatevector::from_real_amplitudes(dims, data).map_err(to_py_err);
-    }
-    if let Ok(arr) = amplitudes.extract::<PyReadonlyArray1<'_, C64>>() {
-        let data = arr.as_array().iter().copied().collect();
-        return QuditStatevector::from_amplitudes(dims, data).map_err(to_py_err);
-    }
-    let py = amplitudes.py();
-    let np = py.import("numpy")?;
-    let c128 = np.getattr("complex128")?;
-    let converted = np.call_method1("asarray", (amplitudes, c128))?;
-    let arr: PyReadonlyArray1<'_, C64> = converted.extract()?;
-    let data = arr.as_array().iter().copied().collect();
-    QuditStatevector::from_amplitudes(dims, data).map_err(to_py_err)
 }
 
 pub(crate) fn qudit_samples_to_array<'py>(
@@ -952,12 +735,14 @@ pub(crate) fn qudit_mps_to_py_tensors<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
     if mps.is_real() {
-        for s in mps.to_real_tensors() {
+        let tensors = py.detach(|| mps.to_real_tensors());
+        for s in tensors {
             let arr = PyArray1::from_vec(py, s.data).reshape([s.left, s.phys, s.right])?;
             list.append(arr)?;
         }
     } else {
-        for s in mps.to_tensors() {
+        let tensors = py.detach(|| mps.to_tensors());
+        for s in tensors {
             let arr = PyArray1::from_vec(py, s.data).reshape([s.left, s.phys, s.right])?;
             list.append(arr)?;
         }

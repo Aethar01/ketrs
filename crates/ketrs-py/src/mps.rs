@@ -2,9 +2,9 @@
 
 use super::density::PyNoiseModel;
 use super::{
-    CircuitSpec, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector, State,
-    clbit_string_counts, extract_params_input, grads_to_array3, matrix_to_array2,
-    maybe_lower_circuit, pick_rng, qudit, rng_from_seed, to_py_err,
+    CircuitSpec, IntoPyResult, Observable, ObservableInput, ParamsInput, PyCircuit, PyStatevector,
+    State, copy_rng, extract_params_input, grads_to_array3, matrix_to_array2, maybe_lower_circuit,
+    pick_rng, qudit, rng_from_seed, sample_counts_dict, to_py_err,
 };
 use ketrs::{
     Charge, Complex64 as C64, DmrgOptions, Mps, MpsOptions, PauliSum, PeriodicMps,
@@ -14,7 +14,7 @@ use ketrs::{
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PySequence, PyTuple};
+use pyo3::types::{PyDict, PyList, PySequence};
 use rand::Rng;
 use rand::rngs::StdRng;
 
@@ -154,7 +154,49 @@ fn options(max_bond: usize, cutoff: f64) -> PyResult<MpsOptions> {
     if max_bond == 0 {
         return Err(PyValueError::new_err("max_bond must be at least 1"));
     }
+    if cutoff < 0.0 || cutoff.is_nan() {
+        return Err(PyValueError::new_err(
+            "cutoff must be a non-negative number",
+        ));
+    }
     Ok(MpsOptions { max_bond, cutoff })
+}
+
+fn dmrg_options(
+    max_bond: usize,
+    cutoff: f64,
+    max_sweeps: usize,
+    tolerance: f64,
+    noise: f64,
+    noise_decay: f64,
+) -> PyResult<DmrgOptions> {
+    options(max_bond, cutoff)?;
+    if !(noise >= 0.0 && noise.is_finite() && (0.0..=1.0).contains(&noise_decay)) {
+        return Err(PyValueError::new_err(
+            "noise must be finite and non-negative, and noise_decay in [0, 1]",
+        ));
+    }
+    Ok(DmrgOptions {
+        max_bond,
+        cutoff,
+        max_sweeps,
+        tolerance,
+        noise,
+        noise_decay,
+        ..DmrgOptions::default()
+    })
+}
+
+fn warn_unconverged_dmrg(py: Python<'_>, unconverged_solves: usize, label: &str) -> PyResult<()> {
+    if unconverged_solves > 0 {
+        let message = format!(
+            "{unconverged_solves} {label} did not reach their tolerance; \
+             DMRG went on with their best Ritz pairs"
+        );
+        let message = std::ffi::CString::new(message).expect("no NUL bytes");
+        PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &message, 1)?;
+    }
+    Ok(())
 }
 
 /// Basis configuration given as a Qiskit-style bitstring (qubit 0 rightmost),
@@ -252,6 +294,28 @@ enum Projection {
     Many(Vec<(usize, u8)>),
 }
 
+impl Projection {
+    fn into_outcomes(self, outcome: Option<u8>) -> PyResult<Vec<(usize, bool)>> {
+        let bit = |b: u8| match b {
+            0 | 1 => Ok(b == 1),
+            _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
+        };
+        match (self, outcome) {
+            (Projection::One(qubit), Some(b)) => Ok(vec![(qubit, bit(b)?)]),
+            (Projection::Many(pairs), None) => pairs
+                .into_iter()
+                .map(|(qubit, b)| Ok((qubit, bit(b)?)))
+                .collect(),
+            (Projection::One(_), None) => Err(PyValueError::new_err(
+                "project(qubit, outcome) needs an outcome",
+            )),
+            (Projection::Many(_), Some(_)) => Err(PyValueError::new_err(
+                "give either project(qubit, outcome) or project([(qubit, outcome), ...])",
+            )),
+        }
+    }
+}
+
 #[pymethods]
 impl PyMps {
     /// `|0…0⟩` on `n_qubits` qubits (default `d = 2`) or mixed-dimension sites `dims`.
@@ -324,6 +388,9 @@ impl PyMps {
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = &circuit.inner;
+        if circ.n_qubits() == 0 {
+            return Err(PyValueError::new_err("MPS requires at least one qubit"));
+        }
         let mut rng = rng_from_seed(seed);
         let inner = if circ.is_qubit_only() {
             if let Some(noise) = noise {
@@ -363,7 +430,7 @@ impl PyMps {
     /// Computational-basis product state `|indices[0], …, indices[n-1]⟩` for
     /// arbitrary per-site dimensions `dims`.
     #[staticmethod]
-    #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-12, seed=None, *, gpu=false))]
+    #[pyo3(signature = (dims, indices, max_bond=64, cutoff=1e-14, seed=None, *, gpu=false))]
     fn product_state(
         py: Python<'_>,
         dims: Vec<usize>,
@@ -393,7 +460,9 @@ impl PyMps {
                     circ.x(q);
                 }
             }
-            let mps = Mps::from_circuit(&circ, opts).map_err(to_py_err)?;
+            let mps = py
+                .detach(|| Mps::from_circuit(&circ, opts))
+                .map_err(to_py_err)?;
             let mut out = PyMps {
                 inner: MpsInner::Qubit(mps),
                 rng: rng_from_seed(seed),
@@ -403,8 +472,13 @@ impl PyMps {
             }
             return Ok(out);
         }
-        let mut q = QuditMps::product_state(&dims, &indices).map_err(to_py_err)?;
-        q.set_truncation(max_bond, cutoff).map_err(to_py_err)?;
+        let q = py
+            .detach(|| {
+                let mut q = QuditMps::product_state(&dims, &indices)?;
+                q.set_truncation(max_bond, cutoff)?;
+                Ok::<_, ketrs::Error>(q)
+            })
+            .map_err(to_py_err)?;
         let mut out = PyMps {
             inner: MpsInner::Qudit(q),
             rng: rng_from_seed(seed),
@@ -538,34 +612,17 @@ impl PyMps {
                 .map_err(to_py_err)?;
             return Ok((res.energy, res.sweep_energies, res.converged));
         }
-        if !(noise >= 0.0 && noise.is_finite() && (0.0..=1.0).contains(&noise_decay)) {
-            return Err(PyValueError::new_err(
-                "noise must be finite and non-negative, and noise_decay in [0, 1]",
-            ));
-        }
+        let opts = dmrg_options(max_bond, cutoff, max_sweeps, tolerance, noise, noise_decay)?;
         let sum = hamiltonian.into_sum()?;
-        let opts = DmrgOptions {
-            max_bond,
-            cutoff,
-            max_sweeps,
-            tolerance,
-            noise,
-            noise_decay,
-            ..DmrgOptions::default()
-        };
         let MpsInner::Qubit(ref mut mps) = self.inner else {
             unreachable!()
         };
-        let result = py.detach(|| mps.dmrg(&sum, &opts)).map_err(to_py_err)?;
-        if result.unconverged_solves > 0 {
-            let message = format!(
-                "{} two-site Lanczos solves did not reach their tolerance in 1000 \
-                 iterations; DMRG went on with their best Ritz pairs",
-                result.unconverged_solves
-            );
-            let message = std::ffi::CString::new(message).expect("no NUL bytes");
-            PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &message, 1)?;
-        }
+        let result = py.detach(|| mps.dmrg(&sum, &opts)).py_err()?;
+        warn_unconverged_dmrg(
+            py,
+            result.unconverged_solves,
+            "two-site Lanczos solves in 1000 iterations",
+        )?;
         Ok((result.energy, result.sweep_energies, result.converged))
     }
 
@@ -721,22 +778,20 @@ impl PyMps {
     }
 
     #[pyo3(signature = (seed=None))]
-    fn copy(&self, seed: Option<u64>) -> Self {
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         PyMps {
-            inner: self.inner.clone(),
-            rng: match seed {
-                Some(_) => rng_from_seed(seed),
-                None => self.rng.clone(),
-            },
+            inner: py.detach(|| self.inner.clone()),
+            rng: copy_rng(&self.rng, seed),
         }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy(None)
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy(None)
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
+        self.copy(py, None)
     }
 
     #[pyo3(signature = (qubits, outcome=None))]
@@ -751,28 +806,8 @@ impl PyMps {
                 "project() is currently only implemented for qubit (d=2) MPS",
             ));
         };
-        let bit = |b: u8| match b {
-            0 | 1 => Ok(b == 1),
-            _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
-        };
-        let outcomes = match (qubits, outcome) {
-            (Projection::One(qubit), Some(b)) => vec![(qubit, bit(b)?)],
-            (Projection::Many(pairs), None) => pairs
-                .into_iter()
-                .map(|(qubit, b)| Ok((qubit, bit(b)?)))
-                .collect::<PyResult<_>>()?,
-            (Projection::One(_), None) => {
-                return Err(PyValueError::new_err(
-                    "project(qubit, outcome) needs an outcome",
-                ));
-            }
-            (Projection::Many(_), Some(_)) => {
-                return Err(PyValueError::new_err(
-                    "give either project(qubit, outcome) or project([(qubit, outcome), ...])",
-                ));
-            }
-        };
-        py.detach(|| m.project_all(&outcomes)).map_err(to_py_err)
+        let outcomes = qubits.into_outcomes(outcome)?;
+        py.detach(|| m.project_all(&outcomes)).py_err()
     }
 
     fn __repr__(&self) -> String {
@@ -832,7 +867,7 @@ impl PyMps {
                 inner: MpsInner::Qubit(py.detach(|| m.to_dense())),
                 rng: self.rng.clone(),
             },
-            MpsInner::Qudit(_) => self.copy(None),
+            MpsInner::Qudit(_) => self.copy(py, None),
         }
     }
 
@@ -937,25 +972,18 @@ impl PyMps {
             }
             let q = self.inner.as_qudit_clone()?;
             let sd: u64 = seed.unwrap_or_else(|| self.rng.random());
-            let rows = py
-                .detach(|| q.sample_circuit(circ, shots, sd))
-                .map_err(to_py_err)?;
-            return qudit::qudit_clval_counts(py, rows);
+            let rows = py.detach(|| q.sample_circuit(circ, shots, sd)).py_err()?;
+            return qudit::tuple_counts(py, rows);
         }
-        let MpsInner::Qubit(ref mps) = self.inner else {
+        let Self { inner, rng } = self;
+        let MpsInner::Qubit(mps) = &*inner else {
             unreachable!()
         };
-        let mut local_rng = None;
-        let rng = pick_rng(&mut self.rng, seed, &mut local_rng);
-        let counts = match noise {
-            Some(noise) => {
-                let nm = &noise.inner;
-                py.detach(|| mps.sample_noisy(circ, nm, shots, rng))
-            }
-            None => py.detach(|| mps.sample_circuit(circ, shots, rng)),
-        }
-        .map_err(to_py_err)?;
-        clbit_string_counts(py, counts)
+        let noise_ref = noise.as_ref().map(|n| &n.inner);
+        sample_counts_dict(py, rng, seed, |r| match noise_ref {
+            Some(nm) => mps.sample_noisy(circ, nm, shots, r),
+            None => mps.sample_circuit(circ, shots, r),
+        })
     }
 
     /// TEBD: `steps` Trotter–Suzuki steps of the given order for exp(-iHt).
@@ -1438,21 +1466,15 @@ impl PyMps {
                 if m.n_qubits() > usize::BITS as usize {
                     return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
                 }
-                let mut local_rng;
-                let rng = match seed {
-                    Some(sd) => {
-                        local_rng = rand::SeedableRng::seed_from_u64(sd);
-                        &mut local_rng
-                    }
-                    None => rng,
-                };
-                let samples = py.detach(|| m.sample(shots, rng));
+                let mut local_rng = None;
+                let r = pick_rng(rng, seed, &mut local_rng);
+                let samples = py.detach(|| m.sample(shots, r));
                 Ok(PyArray1::from_vec(py, samples).into_any())
             }
             MpsInner::Qudit(q) => {
                 let sd = seed.unwrap_or_else(|| rng.random());
                 let n_sites = q.n_sites();
-                let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
+                let cfgs = py.detach(|| q.sample(shots, sd)).py_err()?;
                 Ok(qudit::qudit_samples_to_array(py, cfgs, n_sites)?.into_any())
             }
         }
@@ -1514,24 +1536,12 @@ impl PyMps {
         let Self { inner, rng } = self;
         match inner {
             MpsInner::Qubit(m) => {
-                let mut local_rng = None;
-                let r = pick_rng(rng, seed, &mut local_rng);
-                let counts = py.detach(|| m.sample_counts(shots, r));
-                clbit_string_counts(py, counts)
+                sample_counts_dict(py, rng, seed, |r| Ok(m.sample_counts(shots, r)))
             }
             MpsInner::Qudit(q) => {
                 let sd: u64 = seed.unwrap_or_else(|| rng.random());
-                let cfgs = py.detach(|| q.sample(shots, sd)).map_err(to_py_err)?;
-                let mut counts: std::collections::BTreeMap<Vec<usize>, usize> =
-                    std::collections::BTreeMap::new();
-                for c in cfgs {
-                    *counts.entry(c).or_insert(0) += 1;
-                }
-                let dict = PyDict::new(py);
-                for (cfg, count) in counts {
-                    dict.set_item(PyTuple::new(py, cfg)?, count)?;
-                }
-                Ok(dict)
+                let cfgs = py.detach(|| q.sample(shots, sd)).py_err()?;
+                qudit::tuple_counts(py, cfgs)
             }
         }
     }
@@ -1606,6 +1616,11 @@ impl PyPeriodicMps {
     ) -> PyResult<Self> {
         let opts = options(max_bond, cutoff)?;
         let circ = maybe_lower_circuit(&circuit.inner, encoding)?;
+        if circ.n_qubits() == 0 {
+            return Err(PyValueError::new_err(
+                "PeriodicMPS requires at least one qubit",
+            ));
+        }
         let mut pmps = PyPeriodicMps {
             inner: py
                 .detach(|| PeriodicMps::from_circuit(&circ, opts))
@@ -1683,32 +1698,11 @@ impl PyPeriodicMps {
         noise: f64,
         noise_decay: f64,
     ) -> PyResult<(f64, Vec<f64>, bool)> {
-        options(max_bond, cutoff)?;
-        if !(noise >= 0.0 && noise.is_finite() && (0.0..=1.0).contains(&noise_decay)) {
-            return Err(PyValueError::new_err(
-                "noise must be finite and non-negative, and noise_decay in [0, 1]",
-            ));
-        }
+        let opts = dmrg_options(max_bond, cutoff, max_sweeps, tolerance, noise, noise_decay)?;
         let sum = hamiltonian.into_sum()?;
-        let opts = DmrgOptions {
-            max_bond,
-            cutoff,
-            max_sweeps,
-            tolerance,
-            noise,
-            noise_decay,
-            ..DmrgOptions::default()
-        };
         let pmps = &mut self.inner;
-        let result = py.detach(|| pmps.dmrg(&sum, &opts)).map_err(to_py_err)?;
-        if result.unconverged_solves > 0 {
-            let message = format!(
-                "{} periodic local solves did not reach their tolerance; DMRG went on with their best Ritz pairs",
-                result.unconverged_solves
-            );
-            let message = std::ffi::CString::new(message).expect("no NUL bytes");
-            PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &message, 1)?;
-        }
+        let result = py.detach(|| pmps.dmrg(&sum, &opts)).py_err()?;
+        warn_unconverged_dmrg(py, result.unconverged_solves, "periodic local solves")?;
         Ok((result.energy, result.sweep_energies, result.converged))
     }
 
@@ -1953,29 +1947,8 @@ impl PyPeriodicMps {
         qubits: Projection,
         outcome: Option<u8>,
     ) -> PyResult<f64> {
-        let bit = |b: u8| match b {
-            0 | 1 => Ok(b == 1),
-            _ => Err(PyValueError::new_err("an outcome must be 0 or 1")),
-        };
-        let outcomes = match (qubits, outcome) {
-            (Projection::One(qubit), Some(b)) => vec![(qubit, bit(b)?)],
-            (Projection::Many(pairs), None) => pairs
-                .into_iter()
-                .map(|(qubit, b)| Ok((qubit, bit(b)?)))
-                .collect::<PyResult<_>>()?,
-            (Projection::One(_), None) => {
-                return Err(PyValueError::new_err(
-                    "project(qubit, outcome) needs an outcome",
-                ));
-            }
-            (Projection::Many(_), Some(_)) => {
-                return Err(PyValueError::new_err(
-                    "give either project(qubit, outcome) or project([(qubit, outcome), ...])",
-                ));
-            }
-        };
-        py.detach(|| self.inner.project_all(&outcomes))
-            .map_err(to_py_err)
+        let outcomes = qubits.into_outcomes(outcome)?;
+        py.detach(|| self.inner.project_all(&outcomes)).py_err()
     }
 
     #[pyo3(signature = (shots, seed=None))]
@@ -1989,14 +1962,8 @@ impl PyPeriodicMps {
             return Err(PyValueError::new_err("sampling is limited to 64 qubits"));
         }
         let Self { inner, rng } = self;
-        let mut local_rng;
-        let r = match seed {
-            Some(sd) => {
-                local_rng = rng_from_seed(Some(sd));
-                &mut local_rng
-            }
-            None => rng,
-        };
+        let mut local_rng = None;
+        let r = pick_rng(rng, seed, &mut local_rng);
         let samples = py.detach(|| inner.sample(shots, r));
         Ok(PyArray1::from_vec(py, samples))
     }
@@ -2034,29 +2001,24 @@ impl PyPeriodicMps {
         seed: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let Self { inner, rng } = self;
-        let mut local_rng = None;
-        let r = pick_rng(rng, seed, &mut local_rng);
-        let counts = py.detach(|| inner.sample_counts(shots, r));
-        clbit_string_counts(py, counts)
+        sample_counts_dict(py, rng, seed, |r| Ok(inner.sample_counts(shots, r)))
     }
 
     #[pyo3(signature = (seed=None))]
-    fn copy(&self, seed: Option<u64>) -> Self {
+    fn copy(&self, py: Python<'_>, seed: Option<u64>) -> Self {
         PyPeriodicMps {
-            inner: self.inner.clone(),
-            rng: match seed {
-                Some(_) => rng_from_seed(seed),
-                None => self.rng.clone(),
-            },
+            inner: py.detach(|| self.inner.clone()),
+            rng: copy_rng(&self.rng, seed),
         }
     }
 
-    fn __copy__(&self) -> Self {
-        self.copy(None)
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.copy(py, None)
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
-        self.copy(None)
+    fn __deepcopy__(&self, py: Python<'_>, memo: &Bound<'_, PyAny>) -> Self {
+        let _ = memo;
+        self.copy(py, None)
     }
 
     fn __repr__(&self) -> String {

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import copy
 
+import ketrs
 import numpy as np
 import pytest
 from scipy.linalg import expm
-
-import ketrs
 
 
 def spin_x(d: int) -> np.ndarray:
@@ -55,12 +54,26 @@ def build_mixed_mpo(dims: list[int], complex_terms: bool = False) -> ketrs.MPO:
         chains.append((0.6, [(i, spin_z(dims[i])), (i + 1, spin_z(dims[i + 1]))]))
         chains.append((-0.45, i, [spin_x(dims[i]), spin_x(dims[i + 1])]))
     if n >= 3:
-        chains.append((-0.3, [(0, shift_sym(dims[0])), (1, spin_x(dims[1])), (2, shift_sym(dims[2]))]))
+        chains.append(
+            (
+                -0.3,
+                [
+                    (0, shift_sym(dims[0])),
+                    (1, spin_x(dims[1])),
+                    (2, shift_sym(dims[2])),
+                ],
+            )
+        )
     if n >= 4:
         chains.append((-0.55, 0, [shift_sym(dims[i]) for i in range(4)]))
     if n >= 5:
         # Non-contiguous chain with a gap at site 2.
-        chains.append((-0.25, [(1, spin_x(dims[1])), (3, spin_z(dims[3])), (4, shift_sym(dims[4]))]))
+        chains.append(
+            (
+                -0.25,
+                [(1, spin_x(dims[1])), (3, spin_z(dims[3])), (4, shift_sym(dims[4]))],
+            )
+        )
     if complex_terms:
         one_site[0] = one_site[0].astype(np.complex128) + 0.4 * spin_y(dims[0])
         chains.append((0.35, [(0, spin_x(dims[0])), (1, spin_y(dims[1]))]))
@@ -118,7 +131,10 @@ def test_mpo_constructors_and_norm_balancing():
     long_mpo = ketrs.MPO.from_local_terms(
         long_dims,
         one_site_ops=[(i, spin_z(d)) for i, d in enumerate(long_dims)],
-        local_chains=[(0.5, i, [spin_x(long_dims[i]), spin_x(long_dims[i + 1])]) for i in range(24)],
+        local_chains=[
+            (0.5, i, [spin_x(long_dims[i]), spin_x(long_dims[i + 1])])
+            for i in range(24)
+        ],
     )
     norms = [np.linalg.norm(t) for t in long_mpo.to_tensors()]
     assert all(np.isfinite(x) and x > 0 for x in norms)
@@ -149,7 +165,9 @@ def test_mps_utilities_observables_sampling_and_zip_up():
     hpsi = psi.apply_operator(mpo, max_bond=64, cutoff=0.0)
     assert hpsi.is_real
     np.testing.assert_allclose(
-        hpsi.to_statevector().amplitudes(), h_mat @ psi.to_statevector().amplitudes(), atol=1e-11
+        hpsi.to_statevector().amplitudes(),
+        h_mat @ psi.to_statevector().amplitudes(),
+        atol=1e-11,
     )
 
     # Expectation value.
@@ -203,7 +221,7 @@ def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
 
     # 2-site DMRG.
     psi_2s = ketrs.MPS.product_state(dims, [0] * len(dims))
-    e_2s, sweeps_2s, conv_2s = psi_2s.dmrg(
+    e_2s, sweeps_2s, _conv_2s = psi_2s.dmrg(
         mpo,
         max_bond=32,
         cutoff=1e-12,
@@ -221,7 +239,7 @@ def test_dmrg_two_site_and_gse_one_site_vs_ed(complex_terms):
 
     # GSE-1-site DMRG (with explicit gse_mpo).
     psi_1s = ketrs.MPS.product_state(dims, [0] * len(dims))
-    e_1s, sweeps_1s, conv_1s = psi_1s.dmrg(
+    e_1s, sweeps_1s, _conv_1s = psi_1s.dmrg(
         mpo,
         max_bond=32,
         cutoff=1e-12,
@@ -253,15 +271,23 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
 
     # 2-site TDVP.
     psi_2s = psi0.copy()
-    psi_2s.tdvp(mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=3, one_site=False)
-    np.testing.assert_allclose(psi_2s.to_statevector().amplitudes(), exact_sv, atol=1e-6)
+    psi_2s.tdvp(
+        mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=3, one_site=False
+    )
+    np.testing.assert_allclose(
+        psi_2s.to_statevector().amplitudes(), exact_sv, atol=1e-6
+    )
     assert abs(psi_2s.norm() - 1.0) < 1e-12
     assert abs(psi_2s.expectation(mpo) - e0) < 1e-12
 
     # GSE-1-site TDVP.
     psi_1s = psi0.copy()
-    psi_1s.tdvp(mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=4, one_site=True)
-    np.testing.assert_allclose(psi_1s.to_statevector().amplitudes(), exact_sv, atol=1e-5)
+    psi_1s.tdvp(
+        mpo, t_max, steps=20, max_bond=36, cutoff=0.0, gse_steps=4, one_site=True
+    )
+    np.testing.assert_allclose(
+        psi_1s.to_statevector().amplitudes(), exact_sv, atol=1e-5
+    )
     assert abs(psi_1s.norm() - 1.0) < 1e-12
     assert abs(psi_1s.expectation(mpo) - e0) < 1e-12
 
@@ -277,22 +303,34 @@ def test_tdvp_two_site_gse_one_site_and_ramp_vs_expm():
     psi_ramp = psi0.copy()
     for step in range(n_steps):
         s = (step + 0.5) / n_steps
-        one_s = {i: ((1.0 - s) + s * (0.3 + 0.12 * i)) * spin_z(d) for i, d in enumerate(dims)}
-        chains_s = [
-            (s * 0.6, [(i, spin_z(dims[i])), (i + 1, spin_z(dims[i + 1]))]) for i in range(3)
-        ] + [
-            (-s * 0.45, i, [spin_x(dims[i]), spin_x(dims[i + 1])]) for i in range(3)
-        ] + [
-            (-s * 0.3, [(0, shift_sym(2)), (1, spin_x(3)), (2, shift_sym(2))]),
-            (-s * 0.55, 0, [shift_sym(dims[i]) for i in range(4)]),
-        ]
-        mpo_s = ketrs.MPO.from_local_terms(dims, one_site_ops=one_s, local_chains=chains_s)
+        one_s = {
+            i: ((1.0 - s) + s * (0.3 + 0.12 * i)) * spin_z(d)
+            for i, d in enumerate(dims)
+        }
+        chains_s = (
+            [
+                (s * 0.6, [(i, spin_z(dims[i])), (i + 1, spin_z(dims[i + 1]))])
+                for i in range(3)
+            ]
+            + [(-s * 0.45, i, [spin_x(dims[i]), spin_x(dims[i + 1])]) for i in range(3)]
+            + [
+                (-s * 0.3, [(0, shift_sym(2)), (1, spin_x(3)), (2, shift_sym(2))]),
+                (-s * 0.55, 0, [shift_sym(dims[i]) for i in range(4)]),
+            ]
+        )
+        mpo_s = ketrs.MPO.from_local_terms(
+            dims, one_site_ops=one_s, local_chains=chains_s
+        )
         sv_exact = expm(-1j * ((1.0 - s) * ha + s * hb) * dt) @ sv_exact
         if step < 4:
             psi_ramp.enrich_krylov(mpo_s, eps=1e-5, max_bond=36)
-        psi_ramp.tdvp_step(mpo_s, dt, max_bond=36, cutoff=0.0, krylov_dim=14, one_site=True)
+        psi_ramp.tdvp_step(
+            mpo_s, dt, max_bond=36, cutoff=0.0, krylov_dim=14, one_site=True
+        )
 
-    np.testing.assert_allclose(psi_ramp.to_statevector().amplitudes(), sv_exact, atol=1e-4)
+    np.testing.assert_allclose(
+        psi_ramp.to_statevector().amplitudes(), sv_exact, atol=1e-4
+    )
 
 
 def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
@@ -321,7 +359,9 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     sv = ketrs.Statevector.from_circuit(circ)
     mps = ketrs.MPS.from_circuit(circ)
 
-    np.testing.assert_allclose(mps.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-6)
+    np.testing.assert_allclose(
+        mps.to_statevector().amplitudes(), sv.amplitudes(), atol=1e-6
+    )
     assert abs(mps.expectation(mpo) - sv.expectation(mpo)) < 1e-7
     for p_m, p_s in zip(mps.local_probabilities(), sv.local_probabilities()):
         np.testing.assert_allclose(p_m, p_s, atol=1e-7)
@@ -353,7 +393,9 @@ def test_write_one_circuit_run_any_engine_and_zero_config_defaults():
     for _ in range(16):
         sv_ev.evolve(high_mpo, 0.0125)
         mps_ev.tdvp_step(high_mpo, 0.0125)
-    np.testing.assert_allclose(mps_ev.to_statevector().amplitudes(), sv_ev.amplitudes(), atol=1e-4)
+    np.testing.assert_allclose(
+        mps_ev.to_statevector().amplitudes(), sv_ev.amplitudes(), atol=1e-4
+    )
 
 
 def test_unified_default_qubit_circuit_and_hardware_lowering():
@@ -403,7 +445,9 @@ def test_unified_default_qubit_circuit_and_hardware_lowering():
 
         encode = (lambda j: j ^ (j >> 1)) if enc == "gray" else (lambda j: j)
         phys_map = {
-            (encode(p0) | (encode(p1) << 1) | (encode(p2) << 3)): (p0 + dims[0] * (p1 + dims[1] * p2))
+            (encode(p0) | (encode(p1) << 1) | (encode(p2) << 3)): (
+                p0 + dims[0] * (p1 + dims[1] * p2)
+            )
             for p0 in range(dims[0])
             for p1 in range(dims[1])
             for p2 in range(dims[2])
@@ -476,7 +520,9 @@ def test_operator_unified_engines_and_hardware_trotter():
     mps_t = ketrs.MPS.product_state(dims, [1, 2, 0])
     sv_t.evolve(op, 0.3)
     mps_t.tdvp(op, 0.3, steps=15, max_bond=32)
-    np.testing.assert_allclose(mps_t.to_statevector().amplitudes(), sv_t.amplitudes(), atol=1e-6)
+    np.testing.assert_allclose(
+        mps_t.to_statevector().amplitudes(), sv_t.amplitudes(), atol=1e-6
+    )
     assert abs(mps_t.expectation(op) - sv_t.expectation(op)) < 1e-8
 
     # Binary & Gray FWHT PauliSum compilation match exact Operator evolution,
@@ -494,7 +540,9 @@ def test_operator_unified_engines_and_hardware_trotter():
         sv_ps.evolve(ps, 0.3)
         assert abs(sv_ps.expectation(ps) - sv_t.expectation(op)) < 1e-11
 
-        trot = c_init.copy().extend(op.trotter_qubit_circuit(0.3, steps=10, order=2, encoding=enc))
+        trot = c_init.copy().extend(
+            op.trotter_qubit_circuit(0.3, steps=10, order=2, encoding=enc)
+        )
         opt = trot.optimize(2, basis="cx")
         assert "ctrl(" not in opt.to_qasm()
         sv_trot = ketrs.Statevector.from_circuit(opt)
@@ -547,7 +595,7 @@ def test_qudit_parametric_adjoint_gradients_and_dynamic_trajectories():
     mps_counts = ketrs.MPS([3, 2], seed=42).sample_circuit(dyn, 600)
     for counts in (sv_counts, mps_counts):
         assert sum(counts.values()) == 600
-        for (c0, c1), _ in counts.items():
+        for c0, c1 in counts:
             assert c0 in (0, 1, 2)
             assert c1 == (1 if c0 == 2 else 0)
         assert set(counts.keys()) == {(0, 0), (1, 0), (2, 1)}
@@ -618,14 +666,18 @@ def test_unified_discrete_api_and_lowest_eigenstates():
     assert len(es_pauli) == 2
     assert es_pauli[0].energy == pytest.approx(-1.0, abs=1e-9)
 
-    op_mixed = ketrs.Operator.from_terms([2, 3], one_site_ops={0: spin_z(2), 1: spin_z(3)})
+    op_mixed = ketrs.Operator.from_terms(
+        [2, 3], one_site_ops={0: spin_z(2), 1: spin_z(3)}
+    )
     es_mixed = ketrs.lowest_eigenstates(op_mixed, k=2)
     assert len(es_mixed) == 2
     assert es_mixed[0].energy == pytest.approx(-1.5, abs=1e-9)
     assert es_mixed[0].state.dims == [2, 3]
     assert es_mixed[1].energy == pytest.approx(-0.5, abs=1e-9)
 
-    sp = ketrs.SparseOperator.from_scipy(np.diag([1.0, -2.0, 0.5, 3.0]).astype(np.complex128))
+    sp = ketrs.SparseOperator.from_scipy(
+        np.diag([1.0, -2.0, 0.5, 3.0]).astype(np.complex128)
+    )
     es_sp = ketrs.lowest_eigenstates(sp, k=2)
     assert es_sp[0].energy == pytest.approx(-2.0, abs=1e-9)
     assert es_sp[1].energy == pytest.approx(0.5, abs=1e-9)
@@ -648,7 +700,9 @@ def test_review_regressions_statevector_mps_density_and_fusion():
     assert e_str == pytest.approx(-1.0, abs=1e-10)
     assert gs_str.expectation("ZZ") == pytest.approx(-1.0, abs=1e-10)
 
-    e_ps, gs_ps = ketrs.Statevector.ground_state(ketrs.PauliSum([("ZZ", 1.0), ("XI", 0.5)]))
+    e_ps, gs_ps = ketrs.Statevector.ground_state(
+        ketrs.PauliSum([("ZZ", 1.0), ("XI", 0.5)])
+    )
     es_ref = ketrs.lowest_eigenstates(ketrs.PauliSum([("ZZ", 1.0), ("XI", 0.5)]), k=1)
     assert e_ps == pytest.approx(es_ref[0].energy, abs=1e-10)
     assert gs_ps.norm_sqr() == pytest.approx(1.0, abs=1e-12)
@@ -661,7 +715,9 @@ def test_review_regressions_statevector_mps_density_and_fusion():
     assert mps.max_bond == 16
 
     # 5. MPS.expectation(list) supports MPO and mixed Operator on qubit MPS
-    mpo_q = ketrs.MPO.from_local_terms([2, 2], one_site_ops={0: spin_z(2), 1: spin_z(2)})
+    mpo_q = ketrs.MPO.from_local_terms(
+        [2, 2], one_site_ops={0: spin_z(2), 1: spin_z(2)}
+    )
     bell_mps = ketrs.MPS.from_circuit(ketrs.Circuit(2).h(0).cx(0, 1))
     vals = bell_mps.expectation(["ZZ", mpo_q])
     assert vals[0] == pytest.approx(1.0, abs=1e-12)
@@ -678,7 +734,9 @@ def test_review_regressions_statevector_mps_density_and_fusion():
     np.testing.assert_array_equal(pmps.sample(32, seed=9), pmps.sample(32, seed=9))
 
     basis = ketrs.SectorBasis(2, [([0, 1], 1)])
-    sec = ketrs.SectorStatevector.from_circuit(ketrs.Circuit(2).rzz(0.3, 0, 1), basis, 0b01)
+    sec = ketrs.SectorStatevector.from_circuit(
+        ketrs.Circuit(2).rzz(0.3, 0, 1), basis, 0b01
+    )
     np.testing.assert_array_equal(sec.sample(32, seed=9), sec.sample(32, seed=9))
 
     # 7. Mixed-dimension Statevector rejects unsupported non-complex128 dtypes
@@ -686,5 +744,3 @@ def test_review_regressions_statevector_mps_density_and_fusion():
         ketrs.Statevector([2, 3], dtype="float32")
     with pytest.raises(ValueError, match="complex128"):
         ketrs.Statevector.from_circuit(ketrs.Circuit([2, 3]), dtype="float64")
-
-
